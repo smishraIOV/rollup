@@ -208,6 +208,9 @@ func runRollupNode(ctx *cli.Context) error {
 		return fmt.Errorf("op-geth failed to become ready: %w", err)
 	}
 
+	// Start execution layer health monitoring
+	go monitorExecutionLayer(mainCtx, cancel, ctx)
+
 	// Get the engine API endpoint
 	engineEndpoint := fmt.Sprintf("http://%s:%d", ctx.String("l2-auth-addr"), ctx.Int("l2-auth-port"))
 
@@ -437,6 +440,94 @@ func waitForGethReady(ctx context.Context, cliCtx *cli.Context) error {
 			}
 			log.Debug("Waiting for op-geth to be ready...", "endpoint", endpoint)
 			time.Sleep(500 * time.Millisecond)
+		}
+	}
+}
+
+// Add this function after waitForGethReady
+
+func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCtx *cli.Context) {
+	httpAddr := cliCtx.String("l2-http-addr")
+	httpPort := cliCtx.Int("l2-http-port")
+	endpoint := fmt.Sprintf("http://%s:%d", httpAddr, httpPort)
+
+	const (
+		checkInterval = 5 * time.Second
+		maxFailures   = 3
+		checkTimeout  = 2 * time.Second
+	)
+
+	log.Info("Starting execution layer health monitor",
+		"addr", httpAddr,
+		"port", httpPort,
+		"endpoint", endpoint,
+		"interval", checkInterval,
+		"max_failures", maxFailures)
+
+	consecutiveFailures := 0
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			checkCtx, checkCancel := context.WithTimeout(ctx, checkTimeout)
+			client, err := rpc.DialContext(checkCtx, endpoint)
+			if err != nil {
+				checkCancel()
+				consecutiveFailures++
+				log.Warn("Execution layer health check failed",
+					"addr", httpAddr,
+					"port", httpPort,
+					"error", err,
+					"consecutive_failures", consecutiveFailures)
+
+				if consecutiveFailures >= maxFailures {
+					log.Error("Execution layer unresponsive, shutting down",
+						"addr", httpAddr,
+						"port", httpPort,
+						"failures", consecutiveFailures)
+					cancel()
+					return
+				}
+				continue
+			}
+
+			// Optionally verify with an RPC call
+			var blockNumber string
+			err = client.CallContext(checkCtx, &blockNumber, "eth_blockNumber")
+			client.Close()
+			checkCancel()
+
+			if err != nil {
+				consecutiveFailures++
+				log.Warn("Execution layer RPC call failed",
+					"addr", httpAddr,
+					"port", httpPort,
+					"error", err,
+					"consecutive_failures", consecutiveFailures)
+
+				if consecutiveFailures >= maxFailures {
+					log.Error("Execution layer unresponsive, shutting down",
+						"addr", httpAddr,
+						"port", httpPort,
+						"failures", consecutiveFailures)
+					cancel()
+					return
+				}
+				continue
+			}
+
+			// Reset on success
+			if consecutiveFailures > 0 {
+				log.Info("Execution layer health restored",
+					"addr", httpAddr,
+					"port", httpPort,
+					"block", blockNumber)
+			}
+			consecutiveFailures = 0
 		}
 	}
 }
