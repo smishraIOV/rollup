@@ -130,6 +130,10 @@ echo "" >> "${MASTER_LOG}"
 TOTAL_STEPS=11  # Increased to include build steps
 CURRENT_STEP=0
 SCRIPT_START_TIME=$(date +%s)
+TOTAL_GAS_USED=0
+GAS_STEPS_WITH_DATA=0
+GAS_STEPS_WITHOUT_DATA=0
+GAS_MISSING_STEPS=()
 
 print_status "Starting setup process with $TOTAL_STEPS steps..."
 print_status "Master log file: ${MASTER_LOG}"
@@ -167,6 +171,66 @@ show_spinner() {
         printf "\r%*s\r" $(tput cols) "" >&2  # Clear the line
     ) &
     echo $!  # Return spinner PID
+}
+
+# Function to extract total gas used from a log file
+extract_gas_used() {
+    local log_file="$1"
+    if [ ! -f "${log_file}" ]; then
+        echo ""
+        return 0
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - <<'PYTHON_SCRIPT' "${log_file}"
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    data = open(path, "r", errors="ignore").read()
+except OSError:
+    print("")
+    sys.exit(0)
+
+patterns = [
+    r"gas used[:=]\s*([0-9]+)",
+    r"gas_used[:=]\s*([0-9]+)",
+    r"gasUsed[:=]\s*([0-9]+)",
+]
+
+values = []
+for pat in patterns:
+    values.extend(int(m) for m in re.findall(pat, data, flags=re.IGNORECASE))
+
+if values:
+    print(sum(values))
+else:
+    print("")
+PYTHON_SCRIPT
+    else
+        echo ""
+    fi
+}
+
+# Function to record gas used for a step
+record_step_gas() {
+    local step_name="$1"
+    local log_file="$2"
+    local step_gas
+    step_gas=$(extract_gas_used "${log_file}")
+
+    if [ -n "${step_gas}" ]; then
+        print_status "Gas used (${step_name}): ${step_gas}"
+        log_to_master "Gas used (${step_name}): ${step_gas}"
+        TOTAL_GAS_USED=$((TOTAL_GAS_USED + step_gas))
+        GAS_STEPS_WITH_DATA=$((GAS_STEPS_WITH_DATA + 1))
+    else
+        print_status "Gas used (${step_name}): not found"
+        log_to_master "Gas used (${step_name}): not found"
+        GAS_STEPS_WITHOUT_DATA=$((GAS_STEPS_WITHOUT_DATA + 1))
+        GAS_MISSING_STEPS+=("${step_name}")
+    fi
 }
 
 # Function to run a command and save output to log
@@ -246,6 +310,7 @@ run_command() {
     # Handle success/failure
     if [ "$exit_code" -eq 0 ]; then
         print_status "✓ $step_name completed successfully (${elapsed}s)"
+        record_step_gas "${step_name}" "${log_file}"
         return 0
     else
         print_error "✗ $step_name failed with exit code $exit_code (${elapsed}s)"
@@ -614,6 +679,12 @@ echo ""
 print_status "═══════════════════════════════════════════════════════════"
 print_status "All $TOTAL_STEPS steps completed successfully!"
 print_status "Total time: ${MINUTES}m ${SECONDS}s"
+print_status "Total gas used (sum of steps with data): ${TOTAL_GAS_USED}"
+if [ "${GAS_STEPS_WITHOUT_DATA}" -gt 0 ]; then
+    print_status "Gas not found for steps: ${GAS_MISSING_STEPS[*]}"
+else
+    print_status "Gas found for ${GAS_STEPS_WITH_DATA} step(s)"
+fi
 print_status "Work directory: ${WORKDIR}"
 print_status "Log files are in: ${WORKDIR}/logs/"
 print_status "Master log: ${MASTER_LOG}"
@@ -623,4 +694,10 @@ print_status "══════════════════════
 log_to_master ""
 log_to_master "=== Setup completed successfully at $(date) ==="
 log_to_master "Total time: ${MINUTES}m ${SECONDS}s"
+log_to_master "Total gas used (sum of steps with data): ${TOTAL_GAS_USED}"
+if [ "${GAS_STEPS_WITHOUT_DATA}" -gt 0 ]; then
+    log_to_master "Gas not found for steps: ${GAS_MISSING_STEPS[*]}"
+else
+    log_to_master "Gas found for ${GAS_STEPS_WITH_DATA} step(s)"
+fi
 
