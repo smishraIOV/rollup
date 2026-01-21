@@ -311,6 +311,26 @@ func loadGenesis(genesisPath string) (*core.Genesis, error) {
 		return nil, fmt.Errorf("failed to parse genesis JSON: %w", err)
 	}
 
+	genesis.Config.ShanghaiTime = nil
+	genesis.Config.CancunTime = nil
+	genesis.Config.PragueTime = nil
+	genesis.Config.OsakaTime = nil
+	genesis.Config.VerkleTime = nil
+	genesis.Config.BPO1Time = nil
+	genesis.Config.BPO2Time = nil
+	genesis.Config.BPO3Time = nil
+	genesis.Config.BPO4Time = nil
+	genesis.Config.BPO5Time = nil
+	genesis.Config.RegolithTime = nil
+	genesis.Config.CanyonTime = nil
+	genesis.Config.EcotoneTime = nil
+	genesis.Config.FjordTime = nil
+	genesis.Config.GraniteTime = nil
+	genesis.Config.HoloceneTime = nil
+	genesis.Config.IsthmusTime = nil
+	genesis.Config.JovianTime = nil
+	genesis.Config.InteropTime = nil
+
 	return &genesis, nil
 }
 

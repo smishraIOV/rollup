@@ -2,6 +2,12 @@
 
 This document summarizes the exact differences between the Ethereum tx trie and the RSKJ tx trie used by the comparison tool.
 
+## Tool overview
+
+`trie_comparisson` fetches an L1 block, re-encodes its transactions, computes
+the Ethereum MPT and RSKJ binary tx roots, and compares them to the header
+`transactionsRoot`.
+
 ## Data Model Differences
 
 ### 1) Trie structure
@@ -56,3 +62,20 @@ flowchart LR
 
 ## Why mismatches happen
 If any tx is encoded with Ethereum RLP rules (or if Remasc uses empty gasLimit), the computed RSKJ root will differ from the header’s `transactionsRoot`.
+
+## Running the tool
+
+Run by block number:
+```bash
+go run ./cmd/trie_comparisson --rpc http://localhost:7777 --block-number 7244
+```
+
+Run by block hash:
+```bash
+go run ./cmd/trie_comparisson --rpc http://localhost:7777 --block-hash 0x...
+```
+
+Enable debug JSON output:
+```bash
+DEBUG=true go run ./cmd/trie_comparisson --rpc http://localhost:7777 --block-number 7244
+```
