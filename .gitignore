@@ -13,6 +13,8 @@
 !.gitmodules
 !/op-geth
 !/optimism
+!/rsk-service
+!/rsk-service/**
 
 !README.md
 

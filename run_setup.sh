@@ -8,6 +8,15 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m' # No Color
 
+# CREATE2 Deployer Constants (Arachnid's Deterministic Deployment Proxy)
+# See: https://github.com/Arachnid/deterministic-deployment-proxy
+CREATE2_DEPLOYER_ADDRESS="0x4e59b44847b379578588920cA78FbF26c0B4956C"
+CREATE2_DEPLOYER_SIGNER="0x3fab184622dc19b6109349b94811493bf2a45362"
+# Pre-signed raw transaction to deploy the CREATE2 factory (gas price: 100 gwei, gas limit: 100000)
+CREATE2_DEPLOY_RAW_TX="0xf8a58085174876e800830186a08080b853604580600e600039806000f350fe7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf31ba02222222222222222222222222222222222222222222222222222222222222222a02222222222222222222222222222222222222222222222222222222222222222"
+# Amount needed to fund signer: gas_limit * gas_price = 100000 * 100 gwei = 0.01 ETH
+CREATE2_FUNDING_AMOUNT="0.01ether"
+
 
 # Function to log to master log file (will be initialized after WORKDIR is set)
 log_to_master() {
@@ -67,6 +76,7 @@ print_status "L1_CHAIN_ID: $L1_CHAIN_ID"
 print_status "L2_CHAIN_ID: $L2_CHAIN_ID"
 print_status "RPC_URL: $RPC_URL"
 print_status "EOA_ADDRESS: $EOA_ADDRESS"
+print_status "DEPLOY_CREATE2: ${DEPLOY_CREATE2:-false}"
 
 # Validate RPC_URL format
 if [[ ! "$RPC_URL" =~ ^https?:// ]]; then
@@ -102,6 +112,14 @@ if ! command -v just >/dev/null 2>&1; then
 fi
 print_status "✓ just found: $(just --version 2>/dev/null || echo 'version unknown')"
 
+# Check for cast (from foundry, needed for CREATE2 deployment on regtest)
+if ! command -v cast >/dev/null 2>&1; then
+    print_error "cast is not installed or not in PATH"
+    print_error "Please install foundry: https://book.getfoundry.sh/getting-started/installation"
+    exit 1
+fi
+print_status "✓ cast found: $(cast --version 2>/dev/null | head -n1 || echo 'version unknown')"
+
 echo ""
 
 # Get workspace folder (script directory)
@@ -127,7 +145,7 @@ echo "EOA_ADDRESS: ${EOA_ADDRESS}" >> "${MASTER_LOG}"
 echo "" >> "${MASTER_LOG}"
 
 # Progress tracking
-TOTAL_STEPS=11  # Increased to include build steps
+TOTAL_STEPS=10  # Steps: init, superchain, implementations, apply, 5x inspect, (geth commented out)
 CURRENT_STEP=0
 SCRIPT_START_TIME=$(date +%s)
 TOTAL_GAS_USED=0
@@ -381,6 +399,166 @@ build_op_geth() {
     fi
 }
 
+# Function to check and deploy CREATE2 factory if needed (for regtest environments)
+# The CREATE2 Deterministic Deployment Proxy may not exist on private/regtest networks
+deploy_create2_if_needed() {
+    if [ "${DEPLOY_CREATE2:-false}" != "true" ]; then
+        print_status "DEPLOY_CREATE2 not set to true, skipping CREATE2 deployer check"
+        return 0
+    fi
+    
+    print_step "Checking if CREATE2 Deployer exists at ${CREATE2_DEPLOYER_ADDRESS}..."
+    
+    # Ensure private key has 0x prefix for cast commands
+    local pk="${PRIVATE_KEY}"
+    if [[ ! "$pk" =~ ^0x ]]; then
+        pk="0x${pk}"
+    fi
+    
+    # Check if code exists at the CREATE2 deployer address
+    local code
+    code=$(cast code "${CREATE2_DEPLOYER_ADDRESS}" --rpc-url="${RPC_URL}" 2>/dev/null || echo "0x")
+    
+    if [ "$code" != "0x" ] && [ -n "$code" ] && [ "$code" != "0x0" ]; then
+        print_status "✓ CREATE2 Deployer already exists at ${CREATE2_DEPLOYER_ADDRESS}"
+        return 0
+    fi
+    
+    print_status "CREATE2 Deployer not found, deploying..."
+    local create2_log="${WORKDIR}/logs/00_create2_deploy.log"
+    
+    # Step 1: Check if the signer already has funds
+    local signer_balance
+    signer_balance=$(cast balance "${CREATE2_DEPLOYER_SIGNER}" --rpc-url="${RPC_URL}" 2>/dev/null || echo "0")
+    print_status "CREATE2 deployer signer balance: ${signer_balance}" | tee -a "${create2_log}"
+    
+    # If signer balance is 0 or very low, fund it
+    # We need at least 0.01 ETH (100000 gas * 100 gwei)
+    if [ "$signer_balance" = "0" ] || [ "$signer_balance" = "0x0" ]; then
+        print_status "Funding deployment signer ${CREATE2_DEPLOYER_SIGNER} with ${CREATE2_FUNDING_AMOUNT}..." | tee -a "${create2_log}"
+        
+        # Use legacy transaction format for RSK compatibility
+        # Also set explicit gas price and gas limit to avoid unsupported RPC calls
+        if ! cast send \
+            --rpc-url="${RPC_URL}" \
+            --private-key="${pk}" \
+            --legacy \
+            --gas-limit 21000 \
+            --gas-price 1000000000 \
+            "${CREATE2_DEPLOYER_SIGNER}" \
+            --value "${CREATE2_FUNDING_AMOUNT}" \
+            >> "${create2_log}" 2>&1; then
+            print_error "Failed to fund CREATE2 deployer signer with cast. Trying curl fallback..."
+            
+            # Fallback: Use curl to send funding transaction via eth_sendTransaction
+            # First get the nonce
+            local nonce_response
+            nonce_response=$(curl -s -X POST \
+                -H "Content-Type: application/json" \
+                --data "{\"jsonrpc\":\"2.0\",\"method\":\"eth_getTransactionCount\",\"params\":[\"${EOA_ADDRESS}\",\"latest\"],\"id\":1}" \
+                "${RPC_URL}")
+            
+            local nonce
+            nonce=$(echo "$nonce_response" | python3 -c "import sys,json; print(json.load(sys.stdin).get('result','0x0'))" 2>/dev/null || echo "0x0")
+            
+            print_status "Using nonce: ${nonce}" | tee -a "${create2_log}"
+            
+            # Send funding transaction using eth_sendTransaction (unsigned - relies on node having the key)
+            # This won't work if the node doesn't have the private key unlocked
+            # So we'll try to sign and send raw transaction instead
+            
+            # Sign the transaction locally using cast
+            local signed_tx
+            signed_tx=$(cast mktx \
+                --rpc-url="${RPC_URL}" \
+                --private-key="${pk}" \
+                --legacy \
+                --gas-limit 21000 \
+                --gas-price 1000000000 \
+                --nonce "$(printf '%d' "$nonce")" \
+                "${CREATE2_DEPLOYER_SIGNER}" \
+                --value "${CREATE2_FUNDING_AMOUNT}" 2>&1)
+            
+            if [ $? -eq 0 ] && [ -n "$signed_tx" ]; then
+                print_status "Signed funding transaction, broadcasting..." | tee -a "${create2_log}"
+                
+                local send_response
+                send_response=$(curl -s -X POST \
+                    -H "Content-Type: application/json" \
+                    --data "{\"jsonrpc\":\"2.0\",\"method\":\"eth_sendRawTransaction\",\"params\":[\"${signed_tx}\"],\"id\":1}" \
+                    "${RPC_URL}")
+                
+                echo "Funding tx response: ${send_response}" >> "${create2_log}"
+                
+                if echo "$send_response" | grep -q '"error"'; then
+                    print_error "Failed to fund CREATE2 deployer signer. Check ${create2_log}"
+                    print_error "Response: ${send_response}"
+                    return 1
+                fi
+            else
+                print_error "Failed to sign funding transaction: ${signed_tx}"
+                return 1
+            fi
+        fi
+        print_status "✓ Funded CREATE2 deployer signer"
+        
+        # Wait a moment for the transaction to be mined
+        sleep 2
+    else
+        print_status "CREATE2 deployer signer already has funds"
+    fi
+    
+    # Step 2: Send the pre-signed raw transaction to deploy the factory
+    print_status "Sending pre-signed deployment transaction..." | tee -a "${create2_log}"
+    
+    # Try cast publish first
+    local publish_success=false
+    if cast publish \
+        --rpc-url="${RPC_URL}" \
+        "${CREATE2_DEPLOY_RAW_TX}" \
+        >> "${create2_log}" 2>&1; then
+        publish_success=true
+    fi
+    
+    # If cast publish failed, try using curl directly with eth_sendRawTransaction
+    if [ "$publish_success" = "false" ]; then
+        print_status "cast publish failed, trying direct RPC call..." | tee -a "${create2_log}"
+        
+        local rpc_response
+        rpc_response=$(curl -s -X POST \
+            -H "Content-Type: application/json" \
+            --data "{\"jsonrpc\":\"2.0\",\"method\":\"eth_sendRawTransaction\",\"params\":[\"${CREATE2_DEPLOY_RAW_TX}\"],\"id\":1}" \
+            "${RPC_URL}" 2>&1)
+        
+        echo "RPC response: ${rpc_response}" >> "${create2_log}"
+        
+        # Check if response contains an error
+        if echo "$rpc_response" | grep -q '"error"'; then
+            print_error "Failed to deploy CREATE2 factory via raw transaction. Check ${create2_log}"
+            print_error "RPC response: ${rpc_response}"
+            print_error "This may happen if the chain doesn't support legacy transactions or eth_sendRawTransaction."
+            print_error "NOTE: The canonical address 0x4e59b44847b379578588920cA78FbF26c0B4956C requires the keyless deployment."
+            return 1
+        fi
+    fi
+    
+    # Step 3: Wait for transaction to be mined and verify deployment
+    print_status "Waiting for transaction to be mined..."
+    sleep 3
+    
+    code=$(cast code "${CREATE2_DEPLOYER_ADDRESS}" --rpc-url="${RPC_URL}" 2>/dev/null || echo "0x")
+    
+    if [ "$code" != "0x" ] && [ -n "$code" ] && [ "$code" != "0x0" ]; then
+        print_status "✓ CREATE2 Deployer deployed successfully at ${CREATE2_DEPLOYER_ADDRESS}"
+        log_to_master "CREATE2 Deployer deployed at ${CREATE2_DEPLOYER_ADDRESS}"
+        return 0
+    else
+        print_error "CREATE2 Deployer deployment verification failed"
+        print_error "Expected code at ${CREATE2_DEPLOYER_ADDRESS} but found: ${code}"
+        return 1
+    fi
+}
+
 # Function to update intent.toml and state.json after init
 update_config_files() {
     local intent_file="${WORKDIR}/intent.toml"
@@ -473,7 +651,6 @@ EOF
 }
 
 # Use EOA_ADDRESS for all owner/role addresses
-PROXY_OWNER="${PROXY_OWNER:-${EOA_ADDRESS}}"
 SUPERCHAIN_PROXY_ADMIN_OWNER="${SUPERCHAIN_PROXY_ADMIN_OWNER:-${EOA_ADDRESS}}"
 PROTOCOL_VERSIONS_OWNER="${PROTOCOL_VERSIONS_OWNER:-${EOA_ADDRESS}}"
 GUARDIAN="${GUARDIAN:-${EOA_ADDRESS}}"
@@ -485,9 +662,14 @@ CHALLENGER="${CHALLENGER:-${EOA_ADDRESS}}"
 # Step 1.5: Build op-deployer
 build_op_deployer
 
+# Step 1.6: Deploy CREATE2 factory if on regtest (set DEPLOY_CREATE2=true to enable)
+# This is needed for RSK regtest or other private networks that don't have the
+# deterministic deployment proxy pre-deployed at 0x4e59b44847b379578588920cA78FbF26c0B4956C
+deploy_create2_if_needed
+
 # Step 2: Launch OP-Deployer Initialise Testnet
 run_command \
-    "OP-Deployer Initialise Testnet" \
+    "OP-Deployer Initialise" \
     "${WORKDIR}/logs/01_init.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     init \
@@ -499,27 +681,15 @@ run_command \
 # Step 2.5: Update intent.toml and state.json configuration
 update_config_files
 
-# Step 3: Launch OP-Deployer Bootstrap Proxy
-run_command \
-    "OP-Deployer Bootstrap Proxy" \
-    "${WORKDIR}/logs/02_bootstrap_proxy.log" \
-    "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
-    bootstrap \
-    proxy \
-    --l1-rpc-url="${RPC_URL}" \
-    --private-key="${PRIVATE_KEY}" \
-    --outfile="${WORKDIR}/.deployer/proxy_testnet-sync_broadcast.json" \
-    --artifacts-locator=embedded \
-    --proxy-owner="${PROXY_OWNER}"
-
-# Step 4: Launch OP-Deployer Bootstrap Superchain
+# Step 3: Launch OP-Deployer Bootstrap Superchain
 export DEPLOYER_LOG_LEVEL=trace
 run_command \
     "OP-Deployer Bootstrap Superchain" \
-    "${WORKDIR}/logs/03_bootstrap_superchain.log" \
+    "${WORKDIR}/logs/02_bootstrap_superchain.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     bootstrap \
     superchain \
+    --l1-chain-type "rsk" \
     --l1-rpc-url="${RPC_URL}" \
     --outfile="${WORKDIR}/.deployer/superchain_testnet-sync_broadcast.json" \
     --private-key="${PRIVATE_KEY}" \
@@ -574,37 +744,40 @@ print_status "  PROTOCOL_VERSIONS_PROXY: ${PROTOCOL_VERSIONS_PROXY}"
 print_status "  SUPERCHAIN_CONFIG_PROXY: ${SUPERCHAIN_CONFIG_PROXY}"
 print_status "  SUPERCHAIN_PROXY_ADMIN: ${SUPERCHAIN_PROXY_ADMIN}"
 
-# Step 5: Launch OP-Deployer Bootstrap Implementations
-run_command \
-    "OP-Deployer Bootstrap Implementations" \
-    "${WORKDIR}/logs/04_bootstrap_implementations.log" \
-    "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
-    bootstrap \
-    implementations \
-    --l1-rpc-url="${RPC_URL}" \
-    --private-key="${PRIVATE_KEY}" \
-    --artifacts-locator=embedded \
-    --outfile="${WORKDIR}/.deployer/implementations_testnet-sync_broadcast.json" \
-    --protocol-versions-proxy="${PROTOCOL_VERSIONS_PROXY}" \
-    --superchain-config-proxy="${SUPERCHAIN_CONFIG_PROXY}" \
-    --upgrade-controller="${UPGRADE_CONTROLLER}" \
-    --superchain-proxy-admin="${SUPERCHAIN_PROXY_ADMIN}" \
-    --challenger="${CHALLENGER}"
+## The apply step does bootstrap implementations as well.
+# # Step 4: Launch OP-Deployer Bootstrap Implementations
+# run_command \
+#     "OP-Deployer Bootstrap Implementations" \
+#     "${WORKDIR}/logs/03_bootstrap_implementations.log" \
+#     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
+#     bootstrap \
+#     implementations \
+#     --l1-rpc-url="${RPC_URL}" \
+#     --l1-chain-type "rsk" \
+#     --private-key="${PRIVATE_KEY}" \
+#     --artifacts-locator=embedded \
+#     --outfile="${WORKDIR}/.deployer/implementations_testnet-sync_broadcast.json" \
+#     --protocol-versions-proxy="${PROTOCOL_VERSIONS_PROXY}" \
+#     --superchain-config-proxy="${SUPERCHAIN_CONFIG_PROXY}" \
+#     --upgrade-controller="${UPGRADE_CONTROLLER}" \
+#     --superchain-proxy-admin="${SUPERCHAIN_PROXY_ADMIN}" \
+#     --challenger="${CHALLENGER}"
 
-# Step 6: Launch OP-Deployer Apply Testnet
+# Step 5: Launch OP-Deployer Apply Testnet
 run_command \
     "OP-Deployer Apply Testnet" \
-    "${WORKDIR}/logs/05_apply.log" \
+    "${WORKDIR}/logs/04_apply.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     apply \
     --workdir="${WORKDIR}" \
     --l1-rpc-url="${RPC_URL}" \
+    --l1-chain-type "rsk" \
     --private-key="${PRIVATE_KEY}"
 
-# Step 7: Launch OP-Deployer Inspect Genesis Testnet
+# Step 6: Launch OP-Deployer Inspect Genesis Testnet
 run_command \
     "OP-Deployer Inspect Genesis Testnet" \
-    "${WORKDIR}/logs/06_inspect_genesis.log" \
+    "${WORKDIR}/logs/05_inspect_genesis.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     inspect \
     genesis \
@@ -612,10 +785,10 @@ run_command \
     --outfile "${WORKDIR}/genesis.json" \
     "${L2_CHAIN_ID}"
 
-# Step 8: Launch OP-Deployer Inspect Rollup Testnet
+# Step 7: Launch OP-Deployer Inspect Rollup Testnet
 run_command \
     "OP-Deployer Inspect Rollup Testnet" \
-    "${WORKDIR}/logs/07_inspect_rollup.log" \
+    "${WORKDIR}/logs/06_inspect_rollup.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     inspect \
     rollup \
@@ -623,10 +796,10 @@ run_command \
     --outfile "${WORKDIR}/rollup.json" \
     "${L2_CHAIN_ID}"
 
-# Step 9: Launch OP-Deployer Inspect L1 Testnet
+# Step 8: Launch OP-Deployer Inspect L1 Testnet
 run_command \
     "OP-Deployer Inspect L1 Testnet" \
-    "${WORKDIR}/logs/08_inspect_l1.log" \
+    "${WORKDIR}/logs/07_inspect_l1.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     inspect \
     l1 \
@@ -634,10 +807,10 @@ run_command \
     --outfile "${WORKDIR}/l1.json" \
     "${L2_CHAIN_ID}"
 
-# Step 10: Launch OP-Deployer Inspect Deploy Config Testnet
+# Step 9: Launch OP-Deployer Inspect Deploy Config Testnet
 run_command \
     "OP-Deployer Inspect Deploy Config Testnet" \
-    "${WORKDIR}/logs/09_inspect_deploy_config.log" \
+    "${WORKDIR}/logs/08_inspect_deploy_config.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     inspect \
     deploy-config \
@@ -645,10 +818,10 @@ run_command \
     --outfile "${WORKDIR}/deploy-config.json" \
     "${L2_CHAIN_ID}"
 
-# Step 11: Launch OP-Deployer Inspect L2 Semvers Testnet
+# Step 10: Launch OP-Deployer Inspect L2 Semvers Testnet
 run_command \
     "OP-Deployer Inspect L2 Semvers Testnet" \
-    "${WORKDIR}/logs/10_inspect_l2_semvers.log" \
+    "${WORKDIR}/logs/09_inspect_l2_semvers.log" \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     inspect \
     l2-semvers \
