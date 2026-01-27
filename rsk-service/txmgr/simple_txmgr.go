@@ -522,6 +522,10 @@ func (m *RSKSimpleTxManager) queryReceipt(ctx context.Context, txHash common.Has
 	m.l.Debug("Receipt received from RPC", "hash", txHash.Hex(), "blockNumber", receipt.BlockNumber, "status", receipt.Status)
 
 	// Check confirmations
+	// "1 confirmation" means the transaction is included in at least 1 block (the block it was mined in)
+	// So: confirmations = currentBlock - txBlock + 1
+	// e.g., tx in block 4, current block 4 = 1 confirmation
+	// e.g., tx in block 4, current block 5 = 2 confirmations
 	if m.cfg.NumConfirmations > 0 {
 		blockNum, err := m.backend.BlockNumber(ctx)
 		if err != nil {
@@ -529,11 +533,14 @@ func (m *RSKSimpleTxManager) queryReceipt(ctx context.Context, txHash common.Has
 			return nil, err
 		}
 		receiptBlockNum := receipt.BlockNumber.Uint64()
-		confirmations := blockNum - receiptBlockNum
+		// Add 1 because being in a block counts as 1 confirmation
+		confirmations := blockNum - receiptBlockNum + 1
+		m.l.Debug("Confirmation check", "currentBlock", blockNum, "receiptBlock", receiptBlockNum, "confirmations", confirmations, "required", m.cfg.NumConfirmations)
 		if confirmations < m.cfg.NumConfirmations {
 			m.l.Debug("Waiting for more confirmations", "have", confirmations, "need", m.cfg.NumConfirmations)
 			return nil, nil
 		}
+		m.l.Info("Transaction confirmed", "hash", txHash.Hex(), "confirmations", confirmations)
 	}
 
 	sendState.TxMined(txHash)

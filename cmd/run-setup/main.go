@@ -119,7 +119,25 @@ func main() {
 				Value:   false,
 				EnvVars: []string{"VERBOSE"},
 			},
+		&cli.BoolFlag{
+			Name:    "force-redeploy",
+			Usage:   "Force redeployment even if contracts already exist on-chain",
+			Value:   false,
+			EnvVars: []string{"FORCE_REDEPLOY"},
 		},
+		&cli.StringFlag{
+			Name:    "artifacts-locator",
+			Usage:   "Artifacts locator: 'embedded', 'file:///path/to/artifacts', or 'https://...' URL",
+			Value:   "embedded",
+			EnvVars: []string{"ARTIFACTS_LOCATOR"},
+		},
+		&cli.BoolFlag{
+			Name:    "resume",
+			Usage:   "Resume from most recent work directory instead of creating a new one",
+			Value:   false,
+			EnvVars: []string{"RESUME"},
+		},
+	},
 		Action: runSetup,
 	}
 
@@ -182,6 +200,9 @@ func (r *Runner) Run(ctx context.Context) error {
 	printStatus("RPC URL: %s", r.cfg.RPCURL)
 	printStatus("EOA Address: %s", r.cfg.EOAAddress)
 	printStatus("Deploy CREATE2: %v", r.cfg.DeployCREATE2)
+	printStatus("Force Redeploy: %v", r.cfg.ForceRedeploy)
+	printStatus("Resume Mode: %v", r.cfg.Resume)
+	printStatus("Artifacts Locator: %s", r.cfg.ArtifactsLocator)
 	if r.cfg.HasFunder() {
 		printStatus("Funder configured: yes (will fund EOA with %s if below %s)", r.cfg.FundAmount, r.cfg.MinBalance)
 	}

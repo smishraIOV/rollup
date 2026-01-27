@@ -38,19 +38,81 @@ func updateIntentFile(cfg *Config) error {
 	}
 
 	// Process line by line, replacing zero addresses except for the chain ID line
+	// Also remove the [chains.customGasToken] section if it only contains liquidityControllerOwner
+	// (which would cause validation errors since Name and Symbol are required when any field is set)
 	lines := strings.Split(string(content), "\n")
 	idLinePattern := regexp.MustCompile(`^\s*id\s*=`)
+	customGasTokenSectionPattern := regexp.MustCompile(`^\s*\[chains\.customGasToken\]`)
+	liquidityControllerOnlyPattern := regexp.MustCompile(`^\s*liquidityControllerOwner\s*=`)
 
-	for i, line := range lines {
-		// Skip replacement if this is the chain ID line
-		if idLinePattern.MatchString(line) {
-			continue
+	var newLines []string
+	skipCustomGasTokenSection := false
+
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+
+		// Check if this is the start of a customGasToken section
+		if customGasTokenSectionPattern.MatchString(line) {
+			// Check if the next non-empty line is only liquidityControllerOwner
+			// If so, skip this entire section
+			j := i + 1
+			hasOnlyLiquidityController := false
+			for j < len(lines) {
+				nextLine := strings.TrimSpace(lines[j])
+				if nextLine == "" {
+					j++
+					continue
+				}
+				// If we hit another section or end of file, stop
+				if strings.HasPrefix(nextLine, "[") {
+					hasOnlyLiquidityController = true
+					break
+				}
+				// Check if this line is the liquidityControllerOwner
+				if liquidityControllerOnlyPattern.MatchString(lines[j]) {
+					j++
+					// Continue to check if there are more fields
+					continue
+				}
+				// Found another field, don't skip the section
+				break
+			}
+
+			if hasOnlyLiquidityController || (j == len(lines) && i+1 < len(lines) && liquidityControllerOnlyPattern.MatchString(strings.TrimSpace(lines[i+1]))) {
+				// Skip this section header and its liquidityControllerOwner line
+				skipCustomGasTokenSection = true
+				continue
+			}
 		}
-		// Replace zero addresses with EOA address
-		lines[i] = strings.ReplaceAll(line, zeroAddress, cfg.EOAAddress)
+
+		// Skip lines while in the customGasToken section being removed
+		if skipCustomGasTokenSection {
+			trimmedLine := strings.TrimSpace(line)
+			if trimmedLine == "" {
+				continue
+			}
+			if strings.HasPrefix(trimmedLine, "[") {
+				// Hit a new section, stop skipping
+				skipCustomGasTokenSection = false
+			} else if liquidityControllerOnlyPattern.MatchString(line) {
+				// Skip the liquidityControllerOwner line
+				continue
+			} else {
+				// Some other content in customGasToken section, stop skipping
+				skipCustomGasTokenSection = false
+			}
+		}
+
+		// Skip replacement if this is the chain ID line
+		if !idLinePattern.MatchString(line) {
+			// Replace zero addresses with EOA address
+			line = strings.ReplaceAll(line, zeroAddress, cfg.EOAAddress)
+		}
+
+		newLines = append(newLines, line)
 	}
 
-	newContent := strings.Join(lines, "\n")
+	newContent := strings.Join(newLines, "\n")
 
 	if err := os.WriteFile(intentPath, []byte(newContent), 0644); err != nil {
 		return fmt.Errorf("failed to write intent.toml: %w", err)

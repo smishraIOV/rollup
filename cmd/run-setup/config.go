@@ -46,9 +46,12 @@ type Config struct {
 	MinBalance       string
 
 	// Options
-	DeployCREATE2 bool
-	SkipBuild     bool
-	Verbose       bool
+	DeployCREATE2    bool
+	SkipBuild        bool
+	Verbose          bool
+	ForceRedeploy    bool
+	ArtifactsLocator string
+	Resume           bool
 
 	// Internal
 	masterLogFile *os.File
@@ -111,9 +114,21 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		FundAmount:       cliCtx.String("fund-amount"),
 		MinBalance:       cliCtx.String("min-balance"),
 
-		DeployCREATE2: cliCtx.Bool("deploy-create2"),
-		SkipBuild:     cliCtx.Bool("skip-build"),
-		Verbose:       cliCtx.Bool("verbose"),
+		DeployCREATE2:    cliCtx.Bool("deploy-create2"),
+		SkipBuild:        cliCtx.Bool("skip-build"),
+		Verbose:          cliCtx.Bool("verbose"),
+		ForceRedeploy:    cliCtx.Bool("force-redeploy"),
+		ArtifactsLocator: cliCtx.String("artifacts-locator"),
+		Resume:           cliCtx.Bool("resume"),
+	}
+
+	// If --resume is set and --workdir is not explicitly provided, find the most recent workdir
+	if cfg.Resume && cliCtx.String("workdir") == "" {
+		recentWorkdir, err := findMostRecentWorkdir(cfg.WorkspaceFolder, cfg.L1ChainID, cfg.L2ChainID)
+		if err != nil {
+			return nil, fmt.Errorf("--resume failed: %w", err)
+		}
+		cfg.WorkDir = recentWorkdir
 	}
 
 	return cfg, nil
@@ -208,6 +223,7 @@ func (c *Config) InitMasterLog() error {
 	c.LogToMaster("L2_CHAIN_ID: %d", c.L2ChainID)
 	c.LogToMaster("RPC_URL: %s", c.RPCURL)
 	c.LogToMaster("EOA_ADDRESS: %s", c.EOAAddress)
+	c.LogToMaster("ARTIFACTS_LOCATOR: %s", c.ArtifactsLocator)
 	c.LogToMaster("")
 
 	return nil
@@ -290,4 +306,68 @@ func walkUpToFindRoot(startDir string) string {
 		}
 		dir = parent
 	}
+}
+
+// findMostRecentWorkdir finds the most recent work directory for the given chain IDs
+func findMostRecentWorkdir(workspaceFolder string, l1ChainID, l2ChainID int) (string, error) {
+	entries, err := os.ReadDir(workspaceFolder)
+	if err != nil {
+		return "", fmt.Errorf("failed to read workspace folder: %w", err)
+	}
+
+	// Pattern: {l1chainid}_{date}_{l2chainid}
+	// Example: 33_27_01_2026_110002
+	prefix := fmt.Sprintf("%d_", l1ChainID)
+	suffix := fmt.Sprintf("_%d", l2ChainID)
+
+	var candidates []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		// Check if directory matches our pattern
+		if strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix) {
+			// Check if it has an intent.toml (valid deployment directory)
+			intentPath := filepath.Join(workspaceFolder, name, "intent.toml")
+			if _, err := os.Stat(intentPath); err == nil {
+				candidates = append(candidates, name)
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("no existing work directories found for L1=%d, L2=%d", l1ChainID, l2ChainID)
+	}
+
+	// Sort by modification time (most recent first)
+	type dirInfo struct {
+		name    string
+		modTime time.Time
+	}
+	var dirs []dirInfo
+	for _, name := range candidates {
+		path := filepath.Join(workspaceFolder, name)
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		dirs = append(dirs, dirInfo{name: name, modTime: info.ModTime()})
+	}
+
+	// Sort by mod time descending
+	for i := 0; i < len(dirs)-1; i++ {
+		for j := i + 1; j < len(dirs); j++ {
+			if dirs[j].modTime.After(dirs[i].modTime) {
+				dirs[i], dirs[j] = dirs[j], dirs[i]
+			}
+		}
+	}
+
+	if len(dirs) == 0 {
+		return "", fmt.Errorf("no valid work directories found for L1=%d, L2=%d", l1ChainID, l2ChainID)
+	}
+
+	mostRecent := filepath.Join(workspaceFolder, dirs[0].name)
+	return mostRecent, nil
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/ioutil"
 	"github.com/ethereum-optimism/optimism/op-service/jsonutil"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 )
@@ -38,6 +40,15 @@ func NewDeployerService(cfg *Config, logger log.Logger) *DeployerService {
 // Init initializes the op-deployer workdir with intent and state files
 func (d *DeployerService) Init(ctx context.Context) error {
 	d.logger.Info("Initializing op-deployer", "workdir", d.cfg.WorkDir)
+
+	// Check if intent already exists (unless --force-redeploy is set)
+	intentPath := d.cfg.IntentFilePath()
+	if !d.cfg.ForceRedeploy {
+		if _, err := os.Stat(intentPath); err == nil {
+			d.logger.Info("Intent file already exists, skipping init (use --force-redeploy to override)", "path", intentPath)
+			return nil
+		}
+	}
 
 	// Parse L2 chain ID to common.Hash
 	l2ChainID, err := op_service.Parse256BitChainID(fmt.Sprintf("%d", d.cfg.L2ChainID))
@@ -64,10 +75,34 @@ func (d *DeployerService) Init(ctx context.Context) error {
 func (d *DeployerService) BootstrapSuperchain(ctx context.Context) (*opcm.DeploySuperchainOutput, error) {
 	d.logger.Info("Bootstrapping superchain")
 
-	// Create artifacts locator for embedded artifacts
+	// Check if we already have a superchain output file with deployed contracts
+	// (unless --force-redeploy is set)
+	outfile := d.cfg.SuperchainOutputPath()
+	d.logger.Info("Checking for existing superchain deployment", "outfile", outfile)
+	if !d.cfg.ForceRedeploy {
+		existingOutput, err := d.loadExistingSuperchain(ctx, outfile)
+		if err != nil {
+			d.logger.Info("Cannot skip superchain bootstrap", "reason", err.Error())
+		} else if existingOutput != nil {
+			d.logger.Info("Superchain already deployed, skipping bootstrap (use --force-redeploy to override)",
+				"superchainConfigProxy", existingOutput.SuperchainConfigProxy.Hex(),
+				"protocolVersionsProxy", existingOutput.ProtocolVersionsProxy.Hex(),
+				"proxyAdmin", existingOutput.SuperchainProxyAdmin.Hex(),
+			)
+			// Store extracted addresses in config
+			d.cfg.SuperchainConfigProxy = existingOutput.SuperchainConfigProxy.Hex()
+			d.cfg.ProtocolVersionsProxy = existingOutput.ProtocolVersionsProxy.Hex()
+			d.cfg.SuperchainProxyAdmin = existingOutput.SuperchainProxyAdmin.Hex()
+			return existingOutput, nil
+		}
+	} else {
+		d.logger.Info("Force redeploy enabled, will deploy superchain even if it exists")
+	}
+
+	// Create artifacts locator from config
 	artifactsLocator := new(artifacts.Locator)
-	if err := artifactsLocator.UnmarshalText([]byte("embedded")); err != nil {
-		return nil, fmt.Errorf("failed to parse artifacts locator: %w", err)
+	if err := artifactsLocator.UnmarshalText([]byte(d.cfg.ArtifactsLocator)); err != nil {
+		return nil, fmt.Errorf("failed to parse artifacts locator '%s': %w", d.cfg.ArtifactsLocator, err)
 	}
 
 	// Use a cache directory for artifacts
@@ -94,7 +129,6 @@ func (d *DeployerService) BootstrapSuperchain(ctx context.Context) (*opcm.Deploy
 	}
 
 	// Write output to file
-	outfile := d.cfg.SuperchainOutputPath()
 	if err := jsonutil.WriteJSON(output, ioutil.ToBasicFile(outfile, 0o755)); err != nil {
 		return nil, fmt.Errorf("failed to write superchain output: %w", err)
 	}
@@ -109,6 +143,83 @@ func (d *DeployerService) BootstrapSuperchain(ctx context.Context) (*opcm.Deploy
 	d.cfg.SuperchainConfigProxy = output.SuperchainConfigProxy.Hex()
 	d.cfg.ProtocolVersionsProxy = output.ProtocolVersionsProxy.Hex()
 	d.cfg.SuperchainProxyAdmin = output.SuperchainProxyAdmin.Hex()
+
+	return &output, nil
+}
+
+// loadExistingSuperchain checks if superchain is already deployed by:
+// 1. Loading existing output file
+// 2. Verifying contracts have code on-chain
+func (d *DeployerService) loadExistingSuperchain(ctx context.Context, outfile string) (*opcm.DeploySuperchainOutput, error) {
+	d.logger.Debug("Checking for existing superchain output file", "path", outfile)
+
+	// Check if output file exists
+	info, err := os.Stat(outfile)
+	if os.IsNotExist(err) {
+		return nil, fmt.Errorf("output file does not exist: %s", outfile)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to stat output file: %w", err)
+	}
+	d.logger.Debug("Found superchain output file", "path", outfile, "size", info.Size())
+
+	// Read and parse the output file
+	data, err := os.ReadFile(outfile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read output file: %w", err)
+	}
+	d.logger.Debug("Read superchain output file", "bytes", len(data))
+
+	var output opcm.DeploySuperchainOutput
+	if err := json.Unmarshal(data, &output); err != nil {
+		return nil, fmt.Errorf("failed to parse output file as JSON: %w", err)
+	}
+	d.logger.Debug("Parsed superchain output",
+		"superchainConfigProxy", output.SuperchainConfigProxy.Hex(),
+		"protocolVersionsProxy", output.ProtocolVersionsProxy.Hex(),
+		"superchainProxyAdmin", output.SuperchainProxyAdmin.Hex())
+
+	// Check if addresses are zero (file exists but empty/invalid data)
+	if output.SuperchainConfigProxy == (common.Address{}) {
+		return nil, fmt.Errorf("SuperchainConfigProxy address is zero in output file")
+	}
+	if output.ProtocolVersionsProxy == (common.Address{}) {
+		return nil, fmt.Errorf("ProtocolVersionsProxy address is zero in output file")
+	}
+
+	// Verify contracts have code on-chain
+	d.logger.Debug("Connecting to RPC to verify contracts on-chain", "rpc", d.cfg.RPCURL)
+	client, err := ethclient.Dial(d.cfg.RPCURL)
+	if err != nil {
+		return nil, fmt.Errorf("failed to connect to RPC: %w", err)
+	}
+	defer client.Close()
+
+	// Check SuperchainConfigProxy has code
+	d.logger.Debug("Checking SuperchainConfigProxy code", "address", output.SuperchainConfigProxy.Hex())
+	code, err := client.CodeAt(ctx, output.SuperchainConfigProxy, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get code for SuperchainConfigProxy at %s: %w", output.SuperchainConfigProxy.Hex(), err)
+	}
+	if len(code) == 0 {
+		return nil, fmt.Errorf("SuperchainConfigProxy at %s has no code on-chain", output.SuperchainConfigProxy.Hex())
+	}
+	d.logger.Debug("SuperchainConfigProxy has code", "address", output.SuperchainConfigProxy.Hex(), "codeLen", len(code))
+
+	// Check ProtocolVersionsProxy has code
+	d.logger.Debug("Checking ProtocolVersionsProxy code", "address", output.ProtocolVersionsProxy.Hex())
+	code, err = client.CodeAt(ctx, output.ProtocolVersionsProxy, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get code for ProtocolVersionsProxy at %s: %w", output.ProtocolVersionsProxy.Hex(), err)
+	}
+	if len(code) == 0 {
+		return nil, fmt.Errorf("ProtocolVersionsProxy at %s has no code on-chain", output.ProtocolVersionsProxy.Hex())
+	}
+	d.logger.Debug("ProtocolVersionsProxy has code", "address", output.ProtocolVersionsProxy.Hex(), "codeLen", len(code))
+
+	d.logger.Info("Verified existing superchain deployment on-chain",
+		"superchainConfigProxy", output.SuperchainConfigProxy.Hex(),
+		"protocolVersionsProxy", output.ProtocolVersionsProxy.Hex())
 
 	return &output, nil
 }
