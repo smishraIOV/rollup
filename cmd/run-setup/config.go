@@ -8,15 +8,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer"
 	"github.com/urfave/cli/v2"
 )
 
 // Config holds all configuration for the setup process
 type Config struct {
 	// Chain configuration
-	L1ChainID int
-	L2ChainID int
-	RPCURL    string
+	L1ChainID   int
+	L2ChainID   int
+	L1ChainType deployer.L1ChainType
+	RPCURL      string
 
 	// Credentials
 	PrivateKey string
@@ -80,12 +82,19 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		workDir = filepath.Join(workspaceFolder, folderName)
 	}
 
+	// Parse L1 chain type
+	l1ChainType, err := deployer.ParseL1ChainType(cliCtx.String("l1-chain-type"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid --l1-chain-type: %w", err)
+	}
+
 	cfg := &Config{
-		L1ChainID:  cliCtx.Int("l1-chain-id"),
-		L2ChainID:  cliCtx.Int("l2-chain-id"),
-		RPCURL:     rpcURL,
-		PrivateKey: privateKey,
-		EOAAddress: eoaAddress,
+		L1ChainID:   cliCtx.Int("l1-chain-id"),
+		L2ChainID:   cliCtx.Int("l2-chain-id"),
+		L1ChainType: l1ChainType,
+		RPCURL:      rpcURL,
+		PrivateKey:  privateKey,
+		EOAAddress:  eoaAddress,
 
 		// Role addresses default to EOA
 		SuperchainProxyAdminOwner: getOrDefault(cliCtx.String("superchain-proxy-admin-owner"), eoaAddress),
@@ -195,6 +204,7 @@ func (c *Config) InitMasterLog() error {
 	// Write header
 	c.LogToMaster("=== Setup started at %s ===", time.Now().Format(time.RFC3339))
 	c.LogToMaster("L1_CHAIN_ID: %d", c.L1ChainID)
+	c.LogToMaster("L1_CHAIN_TYPE: %s", c.L1ChainType)
 	c.LogToMaster("L2_CHAIN_ID: %d", c.L2ChainID)
 	c.LogToMaster("RPC_URL: %s", c.RPCURL)
 	c.LogToMaster("EOA_ADDRESS: %s", c.EOAAddress)

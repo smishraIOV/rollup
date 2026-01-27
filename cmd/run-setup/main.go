@@ -30,6 +30,12 @@ func main() {
 				EnvVars:  []string{"L2_CHAIN_ID"},
 			},
 			&cli.StringFlag{
+				Name:    "l1-chain-type",
+				Usage:   "L1 chain type: 'ethereum' or 'rsk' (RSK uses legacy transactions)",
+				Value:   "rsk",
+				EnvVars: []string{"L1_CHAIN_TYPE"},
+			},
+			&cli.StringFlag{
 				Name:     "rpc-url",
 				Usage:    "L1 RPC URL (must start with http:// or https://)",
 				Required: true,
@@ -171,6 +177,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	printStatus("OP Stack Rollup Setup (Direct Mode)")
 	printStatus("═══════════════════════════════════════════════════════════")
 	printStatus("L1 Chain ID: %d", r.cfg.L1ChainID)
+	printStatus("L1 Chain Type: %s", r.cfg.L1ChainType)
 	printStatus("L2 Chain ID: %d", r.cfg.L2ChainID)
 	printStatus("RPC URL: %s", r.cfg.RPCURL)
 	printStatus("EOA Address: %s", r.cfg.EOAAddress)

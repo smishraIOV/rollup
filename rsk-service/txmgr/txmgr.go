@@ -1,11 +1,14 @@
 // Package txmgr provides RSK-compatible transaction management.
 //
-// This package re-exports RSK-specific transaction management helpers from
-// gorsk/ethclient that are compatible with op-service/txmgr. The helpers
-// handle RSK's differences from Ethereum:
-//   - No EIP-1559: Uses legacy gasPrice instead of baseFee + priorityFee
-//   - No blob transactions: EIP-4844 not supported
-//   - RSK-specific timing: 30-second block time requires different timeouts
+// This package provides an RSK-specific SimpleTxManager that creates LegacyTx
+// transactions instead of DynamicFeeTx (EIP-1559). RSK only supports legacy
+// transactions.
+//
+// Key differences from op-service/txmgr:
+//   - Creates LegacyTx instead of DynamicFeeTx
+//   - No blob transaction support
+//   - RSK-specific timing: 30-second block time
+//   - Uses gasPrice instead of baseFee + priorityFee
 //
 // # Usage
 //
@@ -15,7 +18,7 @@
 //	if err != nil {
 //	    return err
 //	}
-//	mgr, err := optxmgr.NewSimpleTxManager("rsk-txmgr", logger, metrics, cfg)
+//	mgr, err := txmgr.NewRSKSimpleTxManager("rsk-txmgr", logger, metrics, cfg)
 //
 // # Gas Price Estimators
 //
@@ -45,7 +48,7 @@ import (
 var RSKTxMgrConfig = gorskClient.RSKTxMgrConfig
 
 // RSKGasPriceEstimatorFn is a GasPriceEstimatorFn for RSK that handles the lack of EIP-1559.
-// It returns gasPrice for tip, minimumGasPrice for baseFee, and nil for blob fees.
+// It returns gasPrice for tip, minimumGasPrice for baseFee, and zero for blob fees.
 var RSKGasPriceEstimatorFn = gorskClient.RSKGasPriceEstimatorFn
 
 // RSKGasPriceEstimatorFnWithMinimum returns a GasPriceEstimatorFn that enforces
@@ -78,6 +81,9 @@ func DialRSKClient(rpcURL string) (*gorskClient.Client, error) {
 func DialRSKClientContext(ctx context.Context, rpcURL string) (*gorskClient.Client, error) {
 	return gorskClient.DialContext(ctx, rpcURL)
 }
+
+// Client is the gorsk RSK client type.
+type Client = gorskClient.Client
 
 // RSK network constants
 const (
