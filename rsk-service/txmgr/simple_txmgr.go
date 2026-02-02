@@ -164,28 +164,51 @@ func (m *RSKSimpleTxManager) SendAsync(ctx context.Context, candidate optxmgr.Tx
 
 // craftTx creates a LegacyTx transaction for RSK.
 func (m *RSKSimpleTxManager) craftTx(ctx context.Context, candidate optxmgr.TxCandidate) (*types.Transaction, error) {
-	m.l.Debug("crafting RSK Legacy Transaction", "calldata_size", len(candidate.TxData))
+	var toAddr string
+	if candidate.To != nil {
+		toAddr = candidate.To.Hex()
+	} else {
+		toAddr = "contract-creation"
+	}
+	m.l.Debug("crafting RSK Legacy Transaction",
+		"calldata_size", len(candidate.TxData),
+		"to", toAddr,
+		"value", candidate.Value,
+		"gasLimit", candidate.GasLimit,
+	)
 
 	// Blobs are not supported on RSK
 	if len(candidate.Blobs) > 0 {
 		return nil, errors.New("blob transactions are not supported on RSK")
 	}
 
+	m.l.Debug("fetching gas price suggestions")
 	gasTipCap, baseFee, _, _, err := m.SuggestGasPriceCaps(ctx)
 	if err != nil {
 		m.metr.RPCError()
 		return nil, fmt.Errorf("failed to get gas price info: %w", err)
 	}
+	m.l.Debug("gas price suggestions received",
+		"gasTipCap", gasTipCap,
+		"baseFee", baseFee,
+	)
 
 	// For legacy transactions, gasPrice = baseFee + tip
 	// But since RSK doesn't have EIP-1559, we use the higher of the two
 	gasPrice := gasTipCap
 	if baseFee.Cmp(gasPrice) > 0 {
 		gasPrice = baseFee
+		m.l.Debug("using baseFee as gasPrice (higher than tip)", "gasPrice", gasPrice)
+	} else {
+		m.l.Debug("using gasTipCap as gasPrice", "gasPrice", gasPrice)
 	}
 
 	// Estimate gas if not provided
 	if candidate.GasLimit == 0 {
+		m.l.Debug("gas limit not provided, estimating gas",
+			"from", m.cfg.From.Hex(),
+			"to", toAddr,
+		)
 		callMsg := ethereum.CallMsg{
 			From:     m.cfg.From,
 			To:       candidate.To,
@@ -195,9 +218,17 @@ func (m *RSKSimpleTxManager) craftTx(ctx context.Context, candidate optxmgr.TxCa
 		}
 		gas, err := m.backend.EstimateGas(ctx, callMsg)
 		if err != nil {
+			m.l.Error("gas estimation failed",
+				"from", m.cfg.From.Hex(),
+				"to", toAddr,
+				"error", err,
+			)
 			return nil, fmt.Errorf("failed to estimate gas: %w", errutil.TryAddRevertReason(err))
 		}
 		candidate.GasLimit = gas
+		m.l.Debug("gas estimated", "gasLimit", gas)
+	} else {
+		m.l.Debug("using provided gas limit", "gasLimit", candidate.GasLimit)
 	}
 
 	// Create LegacyTx
@@ -209,37 +240,61 @@ func (m *RSKSimpleTxManager) craftTx(ctx context.Context, candidate optxmgr.TxCa
 		Gas:      candidate.GasLimit,
 	}
 
+	m.l.Info("LegacyTx message prepared",
+		"to", toAddr,
+		"gasPrice", gasPrice,
+		"gasLimit", candidate.GasLimit,
+		"value", candidate.Value,
+		"dataSize", len(candidate.TxData),
+	)
+
 	return m.signWithNextNonce(ctx, txMessage)
 }
 
 // signWithNextNonce signs a LegacyTx with the next nonce.
 func (m *RSKSimpleTxManager) signWithNextNonce(ctx context.Context, txMessage *types.LegacyTx) (*types.Transaction, error) {
+	m.l.Debug("acquiring nonce lock")
 	m.nonceLock.Lock()
 	defer m.nonceLock.Unlock()
 
 	if m.nonce == nil {
+		m.l.Debug("nonce not cached, fetching from network", "from", m.cfg.From.Hex())
 		childCtx, cancel := context.WithTimeout(ctx, m.cfg.NetworkTimeout)
 		defer cancel()
 		nonce, err := m.backend.NonceAt(childCtx, m.cfg.From, nil)
 		if err != nil {
 			m.metr.RPCError()
+			m.l.Error("failed to fetch nonce from network", "from", m.cfg.From.Hex(), "error", err)
 			return nil, fmt.Errorf("failed to get nonce: %w", err)
 		}
 		m.nonce = &nonce
+		m.l.Debug("nonce fetched from network", "nonce", nonce)
 	} else {
+		oldNonce := *m.nonce
 		*m.nonce++
+		m.l.Debug("incrementing cached nonce", "oldNonce", oldNonce, "newNonce", *m.nonce)
 	}
 
 	txMessage.Nonce = *m.nonce
+	m.l.Debug("nonce assigned to transaction", "nonce", *m.nonce)
 
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.NetworkTimeout)
 	defer cancel()
 
+	m.l.Debug("signing transaction", "from", m.cfg.From.Hex(), "nonce", *m.nonce)
 	tx, err := m.cfg.Signer(ctx, m.cfg.From, types.NewTx(txMessage))
 	if err != nil {
+		m.l.Error("failed to sign transaction", "from", m.cfg.From.Hex(), "nonce", *m.nonce, "error", err)
 		*m.nonce--
+		m.l.Debug("reverted nonce due to signing failure", "nonce", *m.nonce)
 	} else {
 		m.metr.RecordNonce(*m.nonce)
+		m.l.Debug("transaction signed successfully",
+			"txHash", tx.Hash().Hex(),
+			"nonce", *m.nonce,
+			"gasPrice", tx.GasPrice(),
+			"gasLimit", tx.Gas(),
+		)
 	}
 	return tx, err
 }
@@ -281,6 +336,13 @@ func (s *rskSendState) IsMined() bool {
 
 // sendTx submits a transaction and waits for confirmation, bumping gas as needed.
 func (m *RSKSimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*types.Receipt, error) {
+	m.l.Info("sendTx starting",
+		"txHash", tx.Hash().Hex(),
+		"nonce", tx.Nonce(),
+		"gasPrice", tx.GasPrice(),
+		"gasLimit", tx.Gas(),
+	)
+
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
@@ -293,13 +355,26 @@ func (m *RSKSimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) 
 	bumpFeeTicker := time.NewTicker(bumpFeeTimeout)
 	defer bumpFeeTicker.Stop()
 
+	m.l.Debug("sendTx loop configuration",
+		"bumpFeeTimeout", bumpFeeTimeout,
+		"maxRetries", m.cfg.MaxRetries,
+	)
+
 	// Track the RSK-computed tx hash that was successfully published
 	// This is the hash we'll query for receipts, as RSK may compute it differently
 	var publishedRskHash common.Hash
 	published := false
 	waitStarted := false
+	loopIteration := 0
 
 	for {
+		loopIteration++
+		m.l.Debug("sendTx loop iteration",
+			"iteration", loopIteration,
+			"published", published,
+			"waitStarted", waitStarted,
+			"retryCount", retryCount,
+		)
 		if m.closed.Load() {
 			m.txLogger(tx, false).Warn("TxManager closed, aborting transaction submission")
 			return nil, ErrClosed
@@ -449,6 +524,17 @@ func (m *RSKSimpleTxManager) publishTx(ctx context.Context, tx *types.Transactio
 		m.metr.TxPublished("underpriced")
 		sendState.bumpFees = true
 		return tx, false, false, common.Hash{}, nil // Will retry with higher gas
+	case strings.Contains(errStr, "gas price not enough to bump transaction"):
+		// This error occurs when trying to replace a pending transaction with a higher gas price,
+		// but RSK rejects it because the bump isn't sufficient. This typically happens when:
+		// 1. There's a pending tx from a previous run with same nonce and higher gas price
+		// 2. The original tx is still in the mempool and might get mined
+		// We should NOT abort - continue waiting for the original transaction receipt.
+		l.Warn("transaction rejected: bump price too low, continuing to wait for original", "err", err)
+		m.metr.TxPublished("bump_underpriced")
+		// Return published=true so we continue waiting for the original receipt
+		// Return nil error so we don't abort
+		return tx, true, false, common.Hash{}, nil
 	case strings.Contains(errStr, "insufficient funds"):
 		l.Error("transaction rejected: insufficient funds", "err", err)
 		m.metr.TxPublished("insufficient_funds")
@@ -551,11 +637,16 @@ func (m *RSKSimpleTxManager) queryReceipt(ctx context.Context, txHash common.Has
 func (m *RSKSimpleTxManager) increaseGasPrice(ctx context.Context, tx *types.Transaction) (*types.Transaction, error) {
 	m.txLogger(tx, true).Info("bumping gas price for RSK transaction")
 
+	m.l.Debug("fetching gas price suggestions for bump")
 	gasTipCap, baseFee, _, _, err := m.SuggestGasPriceCaps(ctx)
 	if err != nil {
 		m.txLogger(tx, false).Warn("failed to get suggested gas price", "err", err)
 		return nil, err
 	}
+	m.l.Debug("gas price suggestions for bump",
+		"gasTipCap", gasTipCap,
+		"baseFee", baseFee,
+	)
 
 	// Calculate new gas price with bump
 	oldGasPrice := tx.GasPrice()
@@ -563,11 +654,20 @@ func (m *RSKSimpleTxManager) increaseGasPrice(ctx context.Context, tx *types.Tra
 	if baseFee.Cmp(newGasPrice) > 0 {
 		newGasPrice = baseFee
 	}
+	m.l.Debug("initial new gas price calculated",
+		"oldGasPrice", oldGasPrice,
+		"newGasPrice", newGasPrice,
+	)
 
-	// Ensure at least 10% bump for replacement
-	minBump := new(big.Int).Div(oldGasPrice, big.NewInt(10))
+	// Ensure at least 15% bump for replacement
+	minBump := new(big.Int).Div(oldGasPrice, big.NewInt(15))
 	minNewPrice := new(big.Int).Add(oldGasPrice, minBump)
 	if newGasPrice.Cmp(minNewPrice) < 0 {
+		m.l.Debug("applying minimum 15% bump",
+			"minBump", minBump,
+			"minNewPrice", minNewPrice,
+			"adjustedNewPrice", minNewPrice,
+		)
 		newGasPrice = minNewPrice
 	}
 
@@ -576,14 +676,30 @@ func (m *RSKSimpleTxManager) increaseGasPrice(ctx context.Context, tx *types.Tra
 	if feeLimitThreshold != nil && newGasPrice.Cmp(feeLimitThreshold) > 0 {
 		feeLimitMultiplier := m.cfg.FeeLimitMultiplier.Load()
 		maxPrice := new(big.Int).Mul(feeLimitThreshold, big.NewInt(int64(feeLimitMultiplier)))
+		m.l.Debug("checking fee limits",
+			"feeLimitThreshold", feeLimitThreshold,
+			"feeLimitMultiplier", feeLimitMultiplier,
+			"maxPrice", maxPrice,
+			"newGasPrice", newGasPrice,
+		)
 		if newGasPrice.Cmp(maxPrice) > 0 {
+			m.l.Error("gas price exceeds limit",
+				"newGasPrice", newGasPrice,
+				"maxPrice", maxPrice,
+			)
 			return nil, fmt.Errorf("gas price %v exceeds limit %v", newGasPrice, maxPrice)
 		}
 	}
 
-	m.l.Info("gas price bumped", "old", oldGasPrice, "new", newGasPrice)
+	m.l.Info("gas price bumped",
+		"old", oldGasPrice,
+		"new", newGasPrice,
+		"increase", new(big.Int).Sub(newGasPrice, oldGasPrice),
+		"increasePercent", float64(new(big.Int).Sub(newGasPrice, oldGasPrice).Int64())*100/float64(oldGasPrice.Int64()),
+	)
 
 	// Re-estimate gas
+	m.l.Debug("re-estimating gas for bumped transaction")
 	callMsg := ethereum.CallMsg{
 		From:     m.cfg.From,
 		To:       tx.To(),
@@ -596,7 +712,12 @@ func (m *RSKSimpleTxManager) increaseGasPrice(ctx context.Context, tx *types.Tra
 		m.l.Warn("failed to re-estimate gas", "err", err, "tx", tx.Hash(), "gaslimit", tx.Gas())
 		return nil, err
 	}
+	m.l.Debug("gas re-estimated",
+		"estimatedGas", gas,
+		"originalGas", tx.Gas(),
+	)
 	if tx.Gas() > gas {
+		m.l.Debug("using original gas limit (higher than estimate)", "gasLimit", tx.Gas())
 		gas = tx.Gas()
 	}
 
@@ -610,10 +731,28 @@ func (m *RSKSimpleTxManager) increaseGasPrice(ctx context.Context, tx *types.Tra
 		Gas:      gas,
 	}
 
+	m.l.Debug("signing bumped transaction",
+		"nonce", tx.Nonce(),
+		"newGasPrice", newGasPrice,
+		"gasLimit", gas,
+	)
+
 	ctx, cancel := context.WithTimeout(ctx, m.cfg.NetworkTimeout)
 	defer cancel()
 
-	return m.cfg.Signer(ctx, m.cfg.From, types.NewTx(newTxMessage))
+	newTx, err := m.cfg.Signer(ctx, m.cfg.From, types.NewTx(newTxMessage))
+	if err != nil {
+		m.l.Error("failed to sign bumped transaction", "error", err)
+		return nil, err
+	}
+
+	m.l.Info("bumped transaction signed",
+		"oldHash", tx.Hash().Hex(),
+		"newHash", newTx.Hash().Hex(),
+		"oldGasPrice", oldGasPrice,
+		"newGasPrice", newGasPrice,
+	)
+	return newTx, nil
 }
 
 // GetBumpFeeRetryTime returns the time to wait before bumping fees.
