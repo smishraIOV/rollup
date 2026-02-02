@@ -689,7 +689,6 @@ run_command \
     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
     bootstrap \
     superchain \
-    --l1-chain-type "rsk" \
     --l1-rpc-url="${RPC_URL}" \
     --outfile="${WORKDIR}/.deployer/superchain_testnet-sync_broadcast.json" \
     --private-key="${PRIVATE_KEY}" \
@@ -744,24 +743,22 @@ print_status "  PROTOCOL_VERSIONS_PROXY: ${PROTOCOL_VERSIONS_PROXY}"
 print_status "  SUPERCHAIN_CONFIG_PROXY: ${SUPERCHAIN_CONFIG_PROXY}"
 print_status "  SUPERCHAIN_PROXY_ADMIN: ${SUPERCHAIN_PROXY_ADMIN}"
 
-## The apply step does bootstrap implementations as well.
-# # Step 4: Launch OP-Deployer Bootstrap Implementations
-# run_command \
-#     "OP-Deployer Bootstrap Implementations" \
-#     "${WORKDIR}/logs/03_bootstrap_implementations.log" \
-#     "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
-#     bootstrap \
-#     implementations \
-#     --l1-rpc-url="${RPC_URL}" \
-#     --l1-chain-type "rsk" \
-#     --private-key="${PRIVATE_KEY}" \
-#     --artifacts-locator=embedded \
-#     --outfile="${WORKDIR}/.deployer/implementations_testnet-sync_broadcast.json" \
-#     --protocol-versions-proxy="${PROTOCOL_VERSIONS_PROXY}" \
-#     --superchain-config-proxy="${SUPERCHAIN_CONFIG_PROXY}" \
-#     --upgrade-controller="${UPGRADE_CONTROLLER}" \
-#     --superchain-proxy-admin="${SUPERCHAIN_PROXY_ADMIN}" \
-#     --challenger="${CHALLENGER}"
+# Step 4: Launch OP-Deployer Bootstrap Implementations
+run_command \
+    "OP-Deployer Bootstrap Implementations" \
+    "${WORKDIR}/logs/03_bootstrap_implementations.log" \
+    "${WORKSPACE_FOLDER}/optimism/op-deployer/bin/op-deployer" \
+    bootstrap \
+    implementations \
+    --l1-rpc-url="${RPC_URL}" \
+    --private-key="${PRIVATE_KEY}" \
+    --artifacts-locator=embedded \
+    --outfile="${WORKDIR}/.deployer/implementations_testnet-sync_broadcast.json" \
+    --protocol-versions-proxy="${PROTOCOL_VERSIONS_PROXY}" \
+    --superchain-config-proxy="${SUPERCHAIN_CONFIG_PROXY}" \
+    --upgrade-controller="${UPGRADE_CONTROLLER}" \
+    --superchain-proxy-admin="${SUPERCHAIN_PROXY_ADMIN}" \
+    --challenger="${CHALLENGER}"
 
 # Step 5: Launch OP-Deployer Apply Testnet
 run_command \
@@ -771,7 +768,6 @@ run_command \
     apply \
     --workdir="${WORKDIR}" \
     --l1-rpc-url="${RPC_URL}" \
-    --l1-chain-type "rsk" \
     --private-key="${PRIVATE_KEY}"
 
 # Step 6: Launch OP-Deployer Inspect Genesis Testnet
