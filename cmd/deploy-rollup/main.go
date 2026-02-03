@@ -1,0 +1,174 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/urfave/cli/v2"
+)
+
+func main() {
+	app := &cli.App{
+		Name:  "deploy-rollup",
+		Usage: "Deploy OP Stack rollup contracts using Foundry directly (bypasses op-deployer)",
+		Description: `This tool deploys OP Stack contracts directly using forge scripts,
+avoiding the nonce simulation issues that can occur with op-deployer on RSK.
+
+The deployment process:
+  1. Deploy Superchain contracts (SuperchainConfig, ProtocolVersions)
+  2. Deploy Implementation contracts (OPCM, all implementations)
+  3. Deploy OP Chain contracts (proxies via OPCM)
+  4. Generate L2 genesis allocations
+  5. Generate genesis.json and rollup.json
+  6. Extract configuration files
+
+Features:
+  - Resumable: Skips already-deployed contracts
+  - RSK Compatible: Uses --legacy and --slow flags for all forge commands
+  - Logging: Per-step logs and master log file`,
+		Flags: []cli.Flag{
+			&cli.IntFlag{
+				Name:     "l1-chain-id",
+				Usage:    "L1 chain ID",
+				Required: true,
+				EnvVars:  []string{"L1_CHAIN_ID"},
+			},
+			&cli.IntFlag{
+				Name:     "l2-chain-id",
+				Usage:    "L2 chain ID",
+				Required: true,
+				EnvVars:  []string{"L2_CHAIN_ID"},
+			},
+			&cli.StringFlag{
+				Name:     "rpc-url",
+				Usage:    "L1 RPC URL (must start with http:// or https://)",
+				Required: true,
+				EnvVars:  []string{"RPC_URL"},
+			},
+			&cli.StringFlag{
+				Name:     "private-key",
+				Usage:    "Private key for deployment (with or without 0x prefix)",
+				Required: true,
+				EnvVars:  []string{"PRIVATE_KEY"},
+			},
+			&cli.StringFlag{
+				Name:     "eoa-address",
+				Usage:    "EOA address for ownership roles",
+				Required: true,
+				EnvVars:  []string{"EOA_ADDRESS"},
+			},
+			&cli.BoolFlag{
+				Name:    "deploy-create2",
+				Usage:   "Deploy CREATE2 factory if not present (for regtest/private networks)",
+				Value:   false,
+				EnvVars: []string{"DEPLOY_CREATE2"},
+			},
+			&cli.StringFlag{
+				Name:    "funder-private-key",
+				Usage:   "Private key of a pre-funded account to fund EOA (e.g., RSK cow account)",
+				EnvVars: []string{"FUNDER_PRIVATE_KEY"},
+			},
+			&cli.StringFlag{
+				Name:    "fund-amount",
+				Usage:   "Amount to fund EOA with (e.g., '10ether', '1000000000000000000')",
+				Value:   "10ether",
+				EnvVars: []string{"FUND_AMOUNT"},
+			},
+			&cli.StringFlag{
+				Name:    "min-balance",
+				Usage:   "Minimum balance EOA should have before skipping funding (e.g., '1ether')",
+				Value:   "1ether",
+				EnvVars: []string{"MIN_BALANCE"},
+			},
+			&cli.StringFlag{
+				Name:    "superchain-proxy-admin-owner",
+				Usage:   "Superchain proxy admin owner address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"SUPERCHAIN_PROXY_ADMIN_OWNER"},
+			},
+			&cli.StringFlag{
+				Name:    "protocol-versions-owner",
+				Usage:   "Protocol versions owner address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"PROTOCOL_VERSIONS_OWNER"},
+			},
+			&cli.StringFlag{
+				Name:    "guardian",
+				Usage:   "Guardian address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"GUARDIAN"},
+			},
+			&cli.StringFlag{
+				Name:    "upgrade-controller",
+				Usage:   "Upgrade controller address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"UPGRADE_CONTROLLER"},
+			},
+			&cli.StringFlag{
+				Name:    "challenger",
+				Usage:   "Challenger address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"CHALLENGER"},
+			},
+			&cli.StringFlag{
+				Name:    "proposer",
+				Usage:   "Proposer address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"PROPOSER"},
+			},
+			&cli.StringFlag{
+				Name:    "batcher",
+				Usage:   "Batcher address (defaults to EOA_ADDRESS)",
+				EnvVars: []string{"BATCHER"},
+			},
+			&cli.StringFlag{
+				Name:    "workdir",
+				Usage:   "Working directory (defaults to auto-generated based on chain IDs and date)",
+				EnvVars: []string{"WORKDIR"},
+			},
+			&cli.BoolFlag{
+				Name:    "verbose",
+				Aliases: []string{"v"},
+				Usage:   "Enable verbose output",
+				Value:   false,
+				EnvVars: []string{"VERBOSE"},
+			},
+			&cli.BoolFlag{
+				Name:    "force-redeploy",
+				Usage:   "Force redeployment even if contracts already exist on-chain",
+				Value:   false,
+				EnvVars: []string{"FORCE_REDEPLOY"},
+			},
+		},
+		Action: runDeploy,
+	}
+
+	if err := app.Run(os.Args); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func runDeploy(cliCtx *cli.Context) error {
+	// Create context with cancellation
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Setup signal handling
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-sigChan
+		printError("Received signal %v, shutting down...", sig)
+		cancel()
+	}()
+
+	// Build configuration from CLI flags
+	cfg, err := NewConfigFromCLI(cliCtx)
+	if err != nil {
+		return fmt.Errorf("configuration error: %w", err)
+	}
+
+	// Create runner
+	runner := NewRunner(cfg)
+
+	// Run the deployment
+	return runner.Run(ctx)
+}

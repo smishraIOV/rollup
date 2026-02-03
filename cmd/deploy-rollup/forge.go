@@ -1,0 +1,265 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// ForgeExecutor handles execution of forge scripts
+type ForgeExecutor struct {
+	cfg          *Config
+	contractsDir string
+}
+
+// NewForgeExecutor creates a new forge executor
+func NewForgeExecutor(cfg *Config) *ForgeExecutor {
+	return &ForgeExecutor{
+		cfg:          cfg,
+		contractsDir: cfg.ContractsDir(),
+	}
+}
+
+// ForgeScriptInput holds input configuration for a forge script
+type ForgeScriptInput struct {
+	// Script path relative to contracts-bedrock/scripts/deploy/
+	Script string
+	// Signature to call (e.g., "run(string)")
+	Sig string
+	// Arguments to pass to the signature
+	SigArgs []string
+	// Environment variables to set
+	Env map[string]string
+}
+
+// ForgeScriptResult holds the result of running a forge script
+type ForgeScriptResult struct {
+	Success      bool
+	Output       string
+	BroadcastDir string
+	Duration     time.Duration
+}
+
+// RunScript executes a forge script with RSK-compatible flags
+func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, logger *StepLogger) (*ForgeScriptResult, error) {
+	startTime := time.Now()
+
+	// Build forge command with RSK-specific flags
+	args := []string{
+		"script",
+		input.Script,
+		"--rpc-url", f.cfg.RPCURL,
+		"--private-key", f.cfg.PrivateKeyWith0x(),
+		"--broadcast",
+		"--legacy", // RSK: Use legacy transaction format (no EIP-1559)
+		"--slow",   // RSK: Synchronous mode - wait for each tx to be mined
+		"-vvvv",    // Verbose output for debugging
+	}
+
+	// Add signature and arguments if provided
+	if input.Sig != "" {
+		args = append(args, "--sig", input.Sig)
+		args = append(args, input.SigArgs...)
+	}
+
+	cmd := exec.CommandContext(ctx, "forge", args...)
+	cmd.Dir = f.contractsDir
+
+	// Set up environment
+	cmd.Env = os.Environ()
+	for k, v := range input.Env {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
+	}
+
+	// Log command being executed
+	cmdStr := fmt.Sprintf("forge %s", strings.Join(args, " "))
+	logger.Printf("=== Executing: %s ===\n", cmdStr)
+	logger.Printf("=== Working directory: %s ===\n", f.contractsDir)
+	logger.Printf("=== Started at: %s ===\n\n", time.Now().Format(time.RFC3339))
+
+	// Capture both stdout and stderr
+	var outputBuffer bytes.Buffer
+	multiWriter := io.MultiWriter(&outputBuffer, logger)
+	cmd.Stdout = multiWriter
+	cmd.Stderr = multiWriter
+
+	// Run the command
+	err := cmd.Run()
+	duration := time.Since(startTime)
+
+	result := &ForgeScriptResult{
+		Success:  err == nil,
+		Output:   outputBuffer.String(),
+		Duration: duration,
+	}
+
+	// Find broadcast directory
+	result.BroadcastDir = f.findBroadcastDir(input.Script)
+
+	logger.Printf("\n=== Completed in %.1fs (success=%v) ===\n", duration.Seconds(), result.Success)
+
+	if err != nil {
+		return result, fmt.Errorf("forge script failed: %w", err)
+	}
+
+	return result, nil
+}
+
+// findBroadcastDir finds the broadcast directory for a script
+func (f *ForgeExecutor) findBroadcastDir(scriptPath string) string {
+	// Extract script file name from path
+	// e.g., "scripts/deploy/DeploySuperchain.s.sol:DeploySuperchain" -> "DeploySuperchain.s.sol"
+	scriptName := scriptPath
+
+	// Remove contract name suffix if present (e.g., ":DeploySuperchain")
+	if idx := strings.Index(scriptName, ":"); idx != -1 {
+		scriptName = scriptName[:idx]
+	}
+
+	// Get just the filename
+	scriptName = filepath.Base(scriptName)
+
+	return filepath.Join(f.cfg.BroadcastDir(), scriptName, fmt.Sprintf("%d", f.cfg.L1ChainID))
+}
+
+// ParseBroadcastJSON parses the latest broadcast JSON to extract deployed addresses
+func (f *ForgeExecutor) ParseBroadcastJSON(broadcastDir string) (map[string]interface{}, error) {
+	// Look for run-latest.json in the broadcast directory
+	runLatestPath := filepath.Join(broadcastDir, "run-latest.json")
+
+	data, err := os.ReadFile(runLatestPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read broadcast file %s: %w", runLatestPath, err)
+	}
+
+	var broadcast map[string]interface{}
+	if err := json.Unmarshal(data, &broadcast); err != nil {
+		return nil, fmt.Errorf("failed to parse broadcast JSON: %w", err)
+	}
+
+	return broadcast, nil
+}
+
+// ExtractContractAddress extracts a contract address from broadcast JSON by contract name
+func ExtractContractAddress(broadcast map[string]interface{}, contractName string) (string, error) {
+	transactions, ok := broadcast["transactions"].([]interface{})
+	if !ok {
+		return "", fmt.Errorf("no transactions found in broadcast")
+	}
+
+	for _, tx := range transactions {
+		txMap, ok := tx.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		// Check if this transaction deployed the contract we're looking for
+		name, _ := txMap["contractName"].(string)
+		if name == contractName {
+			if addr, ok := txMap["contractAddress"].(string); ok {
+				return addr, nil
+			}
+		}
+	}
+
+	return "", fmt.Errorf("contract %s not found in broadcast", contractName)
+}
+
+// ExtractAllContractAddresses extracts all deployed contract addresses from broadcast JSON
+func ExtractAllContractAddresses(broadcast map[string]interface{}) (map[string]string, error) {
+	addresses := make(map[string]string)
+
+	transactions, ok := broadcast["transactions"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("no transactions found in broadcast")
+	}
+
+	for _, tx := range transactions {
+		txMap, ok := tx.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		txType, _ := txMap["transactionType"].(string)
+		if txType != "CREATE" && txType != "CREATE2" {
+			continue
+		}
+
+		name, _ := txMap["contractName"].(string)
+		addr, _ := txMap["contractAddress"].(string)
+
+		if name != "" && addr != "" {
+			addresses[name] = addr
+		}
+	}
+
+	return addresses, nil
+}
+
+// DeploySuperchainInput holds configuration for superchain deployment
+type DeploySuperchainInput struct {
+	ProxyAdminOwner            string `json:"proxyAdminOwner"`
+	ProtocolVersionsOwner      string `json:"protocolVersionsOwner"`
+	Guardian                   string `json:"guardian"`
+	Paused                     bool   `json:"paused"`
+	RequiredProtocolVersion    string `json:"requiredProtocolVersion"`
+	RecommendedProtocolVersion string `json:"recommendedProtocolVersion"`
+}
+
+// WriteInputJSON writes input configuration to a JSON file
+func WriteInputJSON(path string, input interface{}) error {
+	data, err := json.MarshalIndent(input, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal input: %w", err)
+	}
+
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		return fmt.Errorf("failed to write input file: %w", err)
+	}
+
+	return nil
+}
+
+// DeployImplementationsInput holds configuration for implementations deployment
+type DeployImplementationsInput struct {
+	WithdrawalDelaySeconds          uint64 `json:"withdrawalDelaySeconds"`
+	MinProposalSizeBytes            uint64 `json:"minProposalSizeBytes"`
+	ChallengePeriodSeconds          uint64 `json:"challengePeriodSeconds"`
+	ProofMaturityDelaySeconds       uint64 `json:"proofMaturityDelaySeconds"`
+	DisputeGameFinalityDelaySeconds uint64 `json:"disputeGameFinalityDelaySeconds"`
+	MipsVersion                     uint64 `json:"mipsVersion"`
+	L1ContractsRelease              string `json:"l1ContractsRelease"`
+	SuperchainConfigProxy           string `json:"superchainConfigProxy"`
+	ProtocolVersionsProxy           string `json:"protocolVersionsProxy"`
+	UseInterop                      bool   `json:"useInterop"`
+	StandardVersionsToml            string `json:"standardVersionsToml,omitempty"`
+}
+
+// DeployOPChainInput holds configuration for OP chain deployment
+type DeployOPChainInput struct {
+	OpChainProxyAdminOwner  string `json:"opChainProxyAdminOwner"`
+	SystemConfigOwner       string `json:"systemConfigOwner"`
+	Batcher                 string `json:"batcher"`
+	UnsafeBlockSigner       string `json:"unsafeBlockSigner"`
+	Proposer                string `json:"proposer"`
+	Challenger              string `json:"challenger"`
+	BasefeeScalar           uint64 `json:"basefeeScalar"`
+	BlobBasefeeScalar       uint64 `json:"blobBasefeeScalar"`
+	L2ChainId               uint64 `json:"l2ChainId"`
+	Opcm                    string `json:"opcm"`
+	SaltMixer               string `json:"saltMixer"`
+	GasLimit                uint64 `json:"gasLimit"`
+	DisputeGameType         uint32 `json:"disputeGameType"`
+	DisputeAbsolutePrestate string `json:"disputeAbsolutePrestate"`
+	DisputeMaxGameDepth     uint64 `json:"disputeMaxGameDepth"`
+	DisputeSplitDepth       uint64 `json:"disputeSplitDepth"`
+	DisputeClockExtension   uint64 `json:"disputeClockExtension"`
+	DisputeMaxClockDuration uint64 `json:"disputeMaxClockDuration"`
+}

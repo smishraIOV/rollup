@@ -1,0 +1,267 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/urfave/cli/v2"
+)
+
+// Config holds all configuration for the deployment process
+type Config struct {
+	// Chain configuration
+	L1ChainID int
+	L2ChainID int
+	RPCURL    string
+
+	// Credentials
+	PrivateKey string
+	EOAAddress string
+
+	// Role addresses (default to EOAAddress)
+	SuperchainProxyAdminOwner string
+	ProtocolVersionsOwner     string
+	Guardian                  string
+	UpgradeController         string
+	Challenger                string
+	Proposer                  string
+	Batcher                   string
+
+	// Paths
+	WorkspaceFolder string
+	WorkDir         string
+
+	// Funding options
+	FunderPrivateKey string
+	FundAmount       string
+	MinBalance       string
+
+	// Options
+	DeployCREATE2 bool
+	Verbose       bool
+	ForceRedeploy bool
+
+	// Internal
+	masterLogFile *os.File
+}
+
+// NewConfigFromCLI creates a Config from CLI context
+func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
+	// Get workspace folder - find the rollup root by looking for go.mod
+	workspaceFolder, err := findWorkspaceRoot()
+	if err != nil {
+		return nil, fmt.Errorf("failed to find workspace root: %w", err)
+	}
+
+	// Validate RPC URL
+	rpcURL := cliCtx.String("rpc-url")
+	if !regexp.MustCompile(`^https?://`).MatchString(rpcURL) {
+		return nil, fmt.Errorf("RPC_URL must start with http:// or https://, got: %s", rpcURL)
+	}
+
+	// Ensure private key has proper format (normalize to without 0x prefix for storage)
+	privateKey := cliCtx.String("private-key")
+	privateKey = strings.TrimPrefix(privateKey, "0x")
+
+	eoaAddress := cliCtx.String("eoa-address")
+
+	// Build work directory path
+	workDir := cliCtx.String("workdir")
+	if workDir == "" {
+		dateToday := time.Now().Format("02_01_2006")
+		folderName := fmt.Sprintf("%d_%s_%d", cliCtx.Int("l1-chain-id"), dateToday, cliCtx.Int("l2-chain-id"))
+		workDir = filepath.Join(workspaceFolder, folderName)
+	}
+
+	cfg := &Config{
+		L1ChainID:  cliCtx.Int("l1-chain-id"),
+		L2ChainID:  cliCtx.Int("l2-chain-id"),
+		RPCURL:     rpcURL,
+		PrivateKey: privateKey,
+		EOAAddress: eoaAddress,
+
+		// Role addresses default to EOA
+		SuperchainProxyAdminOwner: getOrDefault(cliCtx.String("superchain-proxy-admin-owner"), eoaAddress),
+		ProtocolVersionsOwner:     getOrDefault(cliCtx.String("protocol-versions-owner"), eoaAddress),
+		Guardian:                  getOrDefault(cliCtx.String("guardian"), eoaAddress),
+		UpgradeController:         getOrDefault(cliCtx.String("upgrade-controller"), eoaAddress),
+		Challenger:                getOrDefault(cliCtx.String("challenger"), eoaAddress),
+		Proposer:                  getOrDefault(cliCtx.String("proposer"), eoaAddress),
+		Batcher:                   getOrDefault(cliCtx.String("batcher"), eoaAddress),
+
+		WorkspaceFolder: workspaceFolder,
+		WorkDir:         workDir,
+
+		// Funding options
+		FunderPrivateKey: strings.TrimPrefix(cliCtx.String("funder-private-key"), "0x"),
+		FundAmount:       cliCtx.String("fund-amount"),
+		MinBalance:       cliCtx.String("min-balance"),
+
+		DeployCREATE2: cliCtx.Bool("deploy-create2"),
+		Verbose:       cliCtx.Bool("verbose"),
+		ForceRedeploy: cliCtx.Bool("force-redeploy"),
+	}
+
+	return cfg, nil
+}
+
+// ContractsDir returns the path to the contracts-bedrock directory
+func (c *Config) ContractsDir() string {
+	return filepath.Join(c.WorkspaceFolder, "optimism", "packages", "contracts-bedrock")
+}
+
+// OpNodeDir returns the path to the op-node directory
+func (c *Config) OpNodeDir() string {
+	return filepath.Join(c.WorkspaceFolder, "optimism", "op-node")
+}
+
+// LogPath returns the path to a log file
+func (c *Config) LogPath(filename string) string {
+	return filepath.Join(c.WorkDir, "logs", filename)
+}
+
+// MasterLogPath returns the path to the master log file
+func (c *Config) MasterLogPath() string {
+	return c.LogPath("setup.log")
+}
+
+// DeploymentStatePath returns the path to deployment_state.json
+func (c *Config) DeploymentStatePath() string {
+	return filepath.Join(c.WorkDir, "deployment_state.json")
+}
+
+// BroadcastDir returns the path to forge broadcast directory
+func (c *Config) BroadcastDir() string {
+	return filepath.Join(c.ContractsDir(), "broadcast")
+}
+
+// PrivateKeyWith0x returns the private key with 0x prefix
+func (c *Config) PrivateKeyWith0x() string {
+	if strings.HasPrefix(c.PrivateKey, "0x") {
+		return c.PrivateKey
+	}
+	return "0x" + c.PrivateKey
+}
+
+// FunderPrivateKeyWith0x returns the funder private key with 0x prefix
+func (c *Config) FunderPrivateKeyWith0x() string {
+	if c.FunderPrivateKey == "" {
+		return ""
+	}
+	if strings.HasPrefix(c.FunderPrivateKey, "0x") {
+		return c.FunderPrivateKey
+	}
+	return "0x" + c.FunderPrivateKey
+}
+
+// HasFunder returns true if a funder private key is configured
+func (c *Config) HasFunder() bool {
+	return c.FunderPrivateKey != ""
+}
+
+// L2ChainIDHexPadded returns L2 chain ID as hex padded to 64 characters (32 bytes)
+func (c *Config) L2ChainIDHexPadded() string {
+	return fmt.Sprintf("0x%064x", c.L2ChainID)
+}
+
+// InitMasterLog initializes the master log file
+func (c *Config) InitMasterLog() error {
+	f, err := os.Create(c.MasterLogPath())
+	if err != nil {
+		return fmt.Errorf("failed to create master log: %w", err)
+	}
+	c.masterLogFile = f
+
+	// Write header
+	c.LogToMaster("=== Deploy Rollup started at %s ===", time.Now().Format(time.RFC3339))
+	c.LogToMaster("L1_CHAIN_ID: %d", c.L1ChainID)
+	c.LogToMaster("L2_CHAIN_ID: %d", c.L2ChainID)
+	c.LogToMaster("RPC_URL: %s", c.RPCURL)
+	c.LogToMaster("EOA_ADDRESS: %s", c.EOAAddress)
+	c.LogToMaster("")
+
+	return nil
+}
+
+// LogToMaster writes to the master log file
+func (c *Config) LogToMaster(format string, args ...interface{}) {
+	if c.masterLogFile != nil {
+		msg := fmt.Sprintf(format, args...)
+		fmt.Fprintln(c.masterLogFile, msg)
+	}
+}
+
+// Close closes any open resources
+func (c *Config) Close() {
+	if c.masterLogFile != nil {
+		c.masterLogFile.Close()
+	}
+}
+
+// getOrDefault returns the value if non-empty, otherwise the default
+func getOrDefault(value, defaultValue string) string {
+	if value == "" {
+		return defaultValue
+	}
+	return value
+}
+
+// findWorkspaceRoot finds the rollup workspace root by looking for go.mod with the rollup module
+func findWorkspaceRoot() (string, error) {
+	// Try multiple starting points
+	startDirs := []string{}
+
+	// 1. Current working directory
+	if cwd, err := os.Getwd(); err == nil {
+		startDirs = append(startDirs, cwd)
+	}
+
+	// 2. Executable path (useful when running from debugger)
+	if execPath, err := os.Executable(); err == nil {
+		startDirs = append(startDirs, filepath.Dir(execPath))
+	}
+
+	// Try each starting point
+	for _, startDir := range startDirs {
+		if root := walkUpToFindRoot(startDir); root != "" {
+			return root, nil
+		}
+	}
+
+	// Fallback to current working directory
+	return os.Getwd()
+}
+
+// walkUpToFindRoot walks up the directory tree to find the workspace root
+func walkUpToFindRoot(startDir string) string {
+	dir := startDir
+
+	for {
+		// Check for go.mod with rollup module
+		goModPath := filepath.Join(dir, "go.mod")
+		if _, err := os.Stat(goModPath); err == nil {
+			content, err := os.ReadFile(goModPath)
+			if err == nil && strings.Contains(string(content), "github.com/jurajpiar/rollup") {
+				return dir
+			}
+		}
+
+		// Check for optimism/op-deployer directory structure
+		deployerPath := filepath.Join(dir, "optimism", "packages", "contracts-bedrock")
+		if info, err := os.Stat(deployerPath); err == nil && info.IsDir() {
+			return dir
+		}
+
+		// Go up one level
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			// Reached filesystem root
+			return ""
+		}
+		dir = parent
+	}
+}
