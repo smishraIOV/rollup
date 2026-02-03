@@ -30,12 +30,6 @@ func main() {
 				EnvVars:  []string{"L2_CHAIN_ID"},
 			},
 			&cli.StringFlag{
-				Name:    "l1-chain-type",
-				Usage:   "L1 chain type: 'ethereum' or 'rsk' (RSK uses legacy transactions)",
-				Value:   "rsk",
-				EnvVars: []string{"L1_CHAIN_TYPE"},
-			},
-			&cli.StringFlag{
 				Name:     "rpc-url",
 				Usage:    "L1 RPC URL (must start with http:// or https://)",
 				Required: true,
@@ -119,25 +113,25 @@ func main() {
 				Value:   false,
 				EnvVars: []string{"VERBOSE"},
 			},
-		&cli.BoolFlag{
-			Name:    "force-redeploy",
-			Usage:   "Force redeployment even if contracts already exist on-chain",
-			Value:   false,
-			EnvVars: []string{"FORCE_REDEPLOY"},
+			&cli.BoolFlag{
+				Name:    "force-redeploy",
+				Usage:   "Force redeployment even if contracts already exist on-chain",
+				Value:   false,
+				EnvVars: []string{"FORCE_REDEPLOY"},
+			},
+			&cli.StringFlag{
+				Name:    "artifacts-locator",
+				Usage:   "Artifacts locator: 'embedded', 'file:///path/to/artifacts', or 'https://...' URL",
+				Value:   "embedded",
+				EnvVars: []string{"ARTIFACTS_LOCATOR"},
+			},
+			&cli.BoolFlag{
+				Name:    "resume",
+				Usage:   "Resume from most recent work directory instead of creating a new one",
+				Value:   false,
+				EnvVars: []string{"RESUME"},
+			},
 		},
-		&cli.StringFlag{
-			Name:    "artifacts-locator",
-			Usage:   "Artifacts locator: 'embedded', 'file:///path/to/artifacts', or 'https://...' URL",
-			Value:   "embedded",
-			EnvVars: []string{"ARTIFACTS_LOCATOR"},
-		},
-		&cli.BoolFlag{
-			Name:    "resume",
-			Usage:   "Resume from most recent work directory instead of creating a new one",
-			Value:   false,
-			EnvVars: []string{"RESUME"},
-		},
-	},
 		Action: runSetup,
 	}
 
@@ -195,7 +189,6 @@ func (r *Runner) Run(ctx context.Context) error {
 	printStatus("OP Stack Rollup Setup (Direct Mode)")
 	printStatus("═══════════════════════════════════════════════════════════")
 	printStatus("L1 Chain ID: %d", r.cfg.L1ChainID)
-	printStatus("L1 Chain Type: %s", r.cfg.L1ChainType)
 	printStatus("L2 Chain ID: %d", r.cfg.L2ChainID)
 	printStatus("RPC URL: %s", r.cfg.RPCURL)
 	printStatus("EOA Address: %s", r.cfg.EOAAddress)

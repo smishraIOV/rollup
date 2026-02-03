@@ -118,10 +118,10 @@ func (m *RSKSimpleTxManager) txLogger(tx *types.Transaction, logGas bool) log.Lo
 
 // SuggestGasPriceCaps returns gas price suggestions for RSK.
 // For RSK, we return gasPrice for both tip and baseFee, and zero for blob fees.
-func (m *RSKSimpleTxManager) SuggestGasPriceCaps(ctx context.Context) (tipCap *big.Int, baseFee *big.Int, blobTipCap *big.Int, blobBaseFee *big.Int, err error) {
-	tip, base, blobTip, blobBase, err := m.gasPriceEstimatorFn(ctx, m.backend)
+func (m *RSKSimpleTxManager) SuggestGasPriceCaps(ctx context.Context) (tipCap *big.Int, baseFee *big.Int, blobBaseFee *big.Int, err error) {
+	tip, base, blobBase, err := m.gasPriceEstimatorFn(ctx, m.backend)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	// Apply minimums
@@ -135,7 +135,7 @@ func (m *RSKSimpleTxManager) SuggestGasPriceCaps(ctx context.Context) (tipCap *b
 		base = new(big.Int).Set(minBase)
 	}
 
-	return tip, base, blobTip, blobBase, nil
+	return tip, base, blobBase, nil
 }
 
 // Send creates and sends a transaction, waiting for confirmation.
@@ -183,7 +183,7 @@ func (m *RSKSimpleTxManager) craftTx(ctx context.Context, candidate optxmgr.TxCa
 	}
 
 	m.l.Debug("fetching gas price suggestions")
-	gasTipCap, baseFee, _, _, err := m.SuggestGasPriceCaps(ctx)
+	gasTipCap, baseFee, _, err := m.SuggestGasPriceCaps(ctx)
 	if err != nil {
 		m.metr.RPCError()
 		return nil, fmt.Errorf("failed to get gas price info: %w", err)
@@ -638,7 +638,7 @@ func (m *RSKSimpleTxManager) increaseGasPrice(ctx context.Context, tx *types.Tra
 	m.txLogger(tx, true).Info("bumping gas price for RSK transaction")
 
 	m.l.Debug("fetching gas price suggestions for bump")
-	gasTipCap, baseFee, _, _, err := m.SuggestGasPriceCaps(ctx)
+	gasTipCap, baseFee, _, err := m.SuggestGasPriceCaps(ctx)
 	if err != nil {
 		m.txLogger(tx, false).Warn("failed to get suggested gas price", "err", err)
 		return nil, err

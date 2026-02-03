@@ -111,7 +111,6 @@ func (d *DeployerService) BootstrapSuperchain(ctx context.Context) (*opcm.Deploy
 	cfg := bootstrap.SuperchainConfig{
 		L1RPCUrl:                   d.cfg.RPCURL,
 		PrivateKey:                 d.cfg.PrivateKey,
-		L1ChainType:                d.cfg.L1ChainType,
 		Logger:                     d.logger,
 		ArtifactsLocator:           artifactsLocator,
 		CacheDir:                   cacheDir,
@@ -233,7 +232,6 @@ func (d *DeployerService) Apply(ctx context.Context) error {
 		Workdir:          d.cfg.WorkDir,
 		PrivateKey:       d.cfg.PrivateKey,
 		DeploymentTarget: deployer.DeploymentTargetLive,
-		L1ChainType:      d.cfg.L1ChainType,
 		Logger:           d.logger,
 	}
 

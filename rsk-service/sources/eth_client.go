@@ -347,6 +347,11 @@ func (s *EthClient) SuggestGasPrice(ctx context.Context) (*big.Int, error) {
 	return s.client.SuggestGasPrice(ctx)
 }
 
+// SuggestGasPrice returns suggested gas price.
+func (s *EthClient) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
+	return s.client.SuggestGasPrice(ctx)
+}
+
 // EstimateGas estimates gas for a transaction.
 func (s *EthClient) EstimateGas(ctx context.Context, msg ethereum.CallMsg) (uint64, error) {
 	return s.client.EstimateGas(ctx, msg)
