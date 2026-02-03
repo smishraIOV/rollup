@@ -1,0 +1,210 @@
+# deploy-rollup
+
+A Go CLI tool for deploying OP Stack rollup contracts directly using Foundry, bypassing `op-deployer`. Designed specifically for RSK compatibility but works on any EVM chain.
+
+## Overview
+
+This tool deploys the complete OP Stack contract suite in 6 steps:
+
+1. **Deploy Superchain** - SuperchainConfig, ProtocolVersions, and ProxyAdmin
+2. **Deploy Implementations** - All implementation contracts including OPCM (OPContractsManager)
+3. **Deploy OP Chain** - All proxy contracts via OPCM
+4. **Generate L2 Allocs** - L2 genesis allocations
+5. **Generate Genesis** - genesis.json and rollup.json configuration
+6. **Extract Configs** - Output configuration files for op-node and op-geth
+
+## Features
+
+- **Resumable deployments**: Automatically skips already-deployed contracts
+- **RSK compatible**: Uses `--legacy` and `--slow` flags for all forge commands
+- **CREATE2 factory deployment**: Can deploy the deterministic deployer for private networks
+- **Detailed logging**: Per-step log files and master log
+- **Progress tracking**: Visual progress bar and step status
+
+## Prerequisites
+
+- Go 1.21+
+- [Foundry](https://book.getfoundry.sh/) (`forge` and `cast` must be in PATH)
+- Access to the Optimism monorepo (included as submodule at `./optimism`)
+
+## Installation
+
+```bash
+# From the rollup repository root
+go build -o bin/deploy-rollup ./cmd/deploy-rollup
+```
+
+## Usage
+
+### Basic Usage
+
+```bash
+./bin/deploy-rollup \
+  --l1-chain-id 33 \
+  --l2-chain-id 200133 \
+  --rpc-url http://localhost:8545 \
+  --private-key <YOUR_PRIVATE_KEY> \
+  --eoa-address <YOUR_ADDRESS>
+```
+
+### Full Example (RSK Regtest)
+
+```bash
+./bin/deploy-rollup \
+  --l1-chain-id 33 \
+  --l2-chain-id 200133 \
+  --rpc-url http://localhost:4444 \
+  --private-key c85ef7d79691fe79573b1a7064c19c1a9819ebdbd1faaab1a8ec92344438aaf4 \
+  --eoa-address 0xcd2a3d9f938e13cd947ec05abc7fe734df8dd826 \
+  --deploy-create2 \
+  --verbose
+```
+
+### Using Environment Variables
+
+All flags can be set via environment variables:
+
+```bash
+export L1_CHAIN_ID=33
+export L2_CHAIN_ID=200133
+export RPC_URL=http://localhost:4444
+export PRIVATE_KEY=<your_private_key>
+export EOA_ADDRESS=<your_address>
+export DEPLOY_CREATE2=true
+
+./bin/deploy-rollup
+```
+
+## Command Line Flags
+
+### Required Flags
+
+| Flag | Environment Variable | Description |
+|------|---------------------|-------------|
+| `--l1-chain-id` | `L1_CHAIN_ID` | L1 chain ID |
+| `--l2-chain-id` | `L2_CHAIN_ID` | L2 chain ID |
+| `--rpc-url` | `RPC_URL` | L1 RPC URL (must start with `http://` or `https://`) |
+| `--private-key` | `PRIVATE_KEY` | Private key for deployment (with or without `0x` prefix) |
+| `--eoa-address` | `EOA_ADDRESS` | EOA address for ownership roles |
+
+### Optional Flags
+
+| Flag | Environment Variable | Default | Description |
+|------|---------------------|---------|-------------|
+| `--deploy-create2` | `DEPLOY_CREATE2` | `false` | Deploy CREATE2 factory if not present |
+| `--funder-private-key` | `FUNDER_PRIVATE_KEY` | - | Private key of pre-funded account to fund EOA |
+| `--fund-amount` | `FUND_AMOUNT` | `10ether` | Amount to fund EOA with |
+| `--min-balance` | `MIN_BALANCE` | `1ether` | Minimum balance before skipping funding |
+| `--workdir` | `WORKDIR` | Auto-generated | Working directory for outputs |
+| `--verbose`, `-v` | `VERBOSE` | `false` | Enable verbose output |
+| `--force-redeploy` | `FORCE_REDEPLOY` | `false` | Force redeployment even if contracts exist |
+
+### Role Address Flags
+
+All role addresses default to the `--eoa-address` value:
+
+| Flag | Environment Variable | Description |
+|------|---------------------|-------------|
+| `--superchain-proxy-admin-owner` | `SUPERCHAIN_PROXY_ADMIN_OWNER` | Superchain proxy admin owner |
+| `--protocol-versions-owner` | `PROTOCOL_VERSIONS_OWNER` | Protocol versions owner |
+| `--guardian` | `GUARDIAN` | Guardian address |
+| `--upgrade-controller` | `UPGRADE_CONTROLLER` | Upgrade controller address |
+| `--challenger` | `CHALLENGER` | Challenger address |
+| `--proposer` | `PROPOSER` | Proposer address |
+| `--batcher` | `BATCHER` | Batcher address |
+
+## Output Files
+
+The tool creates a work directory (default: `<l1-chain-id>_<date>_<l2-chain-id>/`) containing:
+
+```
+33_03_02_2026_200133/
+├── deployment_state.json    # Deployed contract addresses and state
+├── genesis.json             # L2 genesis configuration
+├── rollup.json              # Rollup configuration for op-node
+├── l1.json                  # L1 contract addresses
+├── deploy-config.json       # Deploy configuration
+├── l2-allocs.json           # L2 genesis allocations
+└── logs/
+    ├── setup.log            # Master log file
+    ├── 01_deploy_superchain.log
+    ├── 02_deploy_implementations.log
+    ├── 03_deploy_opchain.log
+    ├── 04_generate_l2_allocs.log
+    ├── 05_generate_genesis.log
+    └── 06_extract_configs.log
+```
+
+## Resumability
+
+The tool tracks deployment state in `deployment_state.json`. If a deployment is interrupted:
+
+1. Re-run the same command
+2. Already-deployed contracts are detected by checking on-chain code
+3. Completed steps are skipped automatically
+
+To force a fresh deployment, use `--force-redeploy`.
+
+## RSK-Specific Notes
+
+### Gas Limits
+
+RSK has dynamic block gas limits. For deploying the full OP Stack, ensure your RSK node is configured with:
+
+- **Block gas limit**: At least 10M (20M recommended)
+- **Transaction gas limit**: At least 8M
+
+The `OPContractsManagerStandardValidator` contract requires ~7.7M gas to deploy.
+
+### CREATE2 Factory
+
+Private RSK networks (regtest) don't have the CREATE2 factory pre-deployed. Use `--deploy-create2` to deploy it automatically.
+
+### Legacy Transactions
+
+All forge commands use `--legacy` flag for RSK compatibility (no EIP-1559 support).
+
+## Troubleshooting
+
+### "transaction's gas limit is higher than the block's gas limit"
+
+Your RSK node's block or transaction gas limit is too low. Increase it in the node configuration.
+
+### "CREATE2 Deployer not found"
+
+Use the `--deploy-create2` flag to deploy the deterministic deployer factory.
+
+### "failed to decode private key"
+
+Ensure the private key is a valid 64-character hex string (with or without `0x` prefix).
+
+### Deployment Interrupted
+
+Simply re-run the command. The tool will resume from where it left off.
+
+## Development
+
+### Building
+
+```bash
+go build -o bin/deploy-rollup ./cmd/deploy-rollup
+```
+
+### Project Structure
+
+```
+cmd/deploy-rollup/
+├── main.go      # CLI entry point and flag definitions
+├── config.go    # Configuration handling
+├── runner.go    # Main deployment orchestration
+├── steps.go     # Individual deployment step implementations
+├── forge.go     # Foundry (forge/cast) execution wrapper
+├── state.go     # Deployment state persistence
+├── output.go    # Console output formatting
+├── tools.go     # Tool availability checks
+└── create2.go   # CREATE2 factory deployment
+```
+
+## License
+
+See the main repository LICENSE file.
