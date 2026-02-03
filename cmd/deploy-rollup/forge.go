@@ -131,12 +131,45 @@ func (f *ForgeExecutor) findBroadcastDir(scriptPath string) string {
 
 // ParseBroadcastJSON parses the latest broadcast JSON to extract deployed addresses
 func (f *ForgeExecutor) ParseBroadcastJSON(broadcastDir string) (map[string]interface{}, error) {
-	// Look for run-latest.json in the broadcast directory
-	runLatestPath := filepath.Join(broadcastDir, "run-latest.json")
+	// Try run-latest.json first (the default)
+	broadcastPath := filepath.Join(broadcastDir, "run-latest.json")
 
-	data, err := os.ReadFile(runLatestPath)
+	if _, err := os.Stat(broadcastPath); os.IsNotExist(err) {
+		// run-latest.json doesn't exist, look for any *-latest.json file
+		// This handles cases like runWithBytes-latest.json when using custom signatures
+		matches, globErr := filepath.Glob(filepath.Join(broadcastDir, "*-latest.json"))
+		if globErr != nil {
+			return nil, fmt.Errorf("failed to glob broadcast files: %w", globErr)
+		}
+
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("no broadcast files found in %s", broadcastDir)
+		}
+
+		// If multiple matches, use the most recently modified one
+		var latestPath string
+		var latestTime time.Time
+		for _, match := range matches {
+			info, statErr := os.Stat(match)
+			if statErr != nil {
+				continue
+			}
+			if latestPath == "" || info.ModTime().After(latestTime) {
+				latestPath = match
+				latestTime = info.ModTime()
+			}
+		}
+
+		if latestPath == "" {
+			return nil, fmt.Errorf("no readable broadcast files found in %s", broadcastDir)
+		}
+
+		broadcastPath = latestPath
+	}
+
+	data, err := os.ReadFile(broadcastPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read broadcast file %s: %w", runLatestPath, err)
+		return nil, fmt.Errorf("failed to read broadcast file %s: %w", broadcastPath, err)
 	}
 
 	var broadcast map[string]interface{}
