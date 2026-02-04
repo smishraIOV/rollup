@@ -830,5 +830,34 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 
 	logger.Printf("Deploy config written to: %s\n", deployConfigPath)
 
+	// Generate l1-chainconfig.json for rollup-node
+	// This is needed because RSK chains are not known chains in op-node
+	l1ChainConfigPath := filepath.Join(r.cfg.WorkDir, "l1-chainconfig.json")
+	l1ChainConfig := map[string]interface{}{
+		"chainId":             r.cfg.L1ChainID,
+		"homesteadBlock":      0,
+		"eip150Block":         0,
+		"eip155Block":         0,
+		"eip158Block":         0,
+		"byzantiumBlock":      0,
+		"constantinopleBlock": 0,
+		"petersburgBlock":     0,
+		"istanbulBlock":       0,
+		"muirGlacierBlock":    0,
+		"berlinBlock":         0,
+		"londonBlock":         0,
+	}
+
+	l1ChainConfigData, err := json.MarshalIndent(l1ChainConfig, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal l1 chain config: %w", err)
+	}
+
+	if err := os.WriteFile(l1ChainConfigPath, l1ChainConfigData, 0644); err != nil {
+		return fmt.Errorf("failed to write l1-chainconfig.json: %w", err)
+	}
+
+	logger.Printf("L1 chain config written to: %s\n", l1ChainConfigPath)
+
 	return nil
 }
