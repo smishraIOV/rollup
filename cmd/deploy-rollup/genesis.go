@@ -48,27 +48,6 @@ func ComputeGenesisBlockHash(genesisPath string) (string, error) {
 		return "", fmt.Errorf("failed to parse genesis JSON: %w", err)
 	}
 
-	// Clear all fork times to match rollup-node's loadGenesis behavior.
-	// rollup-node sets all fork times to nil before initializing genesis,
-	// which affects how the genesis hash is computed (specifically, it changes
-	// IsOptimismIsthmus() to false, which affects WithdrawalsHash computation).
-	if genesis.Config != nil {
-		genesis.Config.ShanghaiTime = nil
-		genesis.Config.CancunTime = nil
-		genesis.Config.PragueTime = nil
-		genesis.Config.OsakaTime = nil
-		genesis.Config.VerkleTime = nil
-		genesis.Config.RegolithTime = nil
-		genesis.Config.CanyonTime = nil
-		genesis.Config.EcotoneTime = nil
-		genesis.Config.FjordTime = nil
-		genesis.Config.GraniteTime = nil
-		genesis.Config.HoloceneTime = nil
-		genesis.Config.IsthmusTime = nil
-		genesis.Config.JovianTime = nil
-		genesis.Config.InteropTime = nil
-	}
-
 	// ToBlock computes the genesis block with proper state root
 	block := genesis.ToBlock()
 
