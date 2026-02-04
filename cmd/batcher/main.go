@@ -177,11 +177,11 @@ func runBatcher(cliCtx *cli.Context) error {
 	}
 
 	// Create context with cancellation
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx, cancelCause := context.WithCancelCause(context.Background())
+	defer cancelCause(nil)
 
 	// Create batcher service
-	service, err := batcher.BatcherServiceFromCLIConfig(ctx, Version, cfg, logger)
+	service, err := batcher.BatcherServiceFromCLIConfig(ctx, cancelCause, Version, cfg, logger)
 	if err != nil {
 		return fmt.Errorf("failed to create batcher service: %w", err)
 	}

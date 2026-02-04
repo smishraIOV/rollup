@@ -5,5 +5,4 @@ use (
 	./gorsk
 	./op-geth
 	./optimism
-	./rsk-service
 )

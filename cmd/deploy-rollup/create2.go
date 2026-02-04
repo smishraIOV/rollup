@@ -182,7 +182,7 @@ func deployCREATE2IfNeeded(ctx context.Context, cfg *Config) error {
 	log := func(format string, args ...interface{}) {
 		msg := fmt.Sprintf(format, args...)
 		fmt.Fprintln(logFile, msg)
-		printStatus(msg)
+		printStatus("%s", msg)
 	}
 
 	// Check if code exists at the CREATE2 deployer address
