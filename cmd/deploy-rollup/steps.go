@@ -296,11 +296,12 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 	saltMixer := fmt.Sprintf("%d", r.cfg.L2ChainID)
 
 	// Run the forge script
+	// The new struct includes superchainConfig and useCustomGasToken fields
 	result, err := r.forge.RunScript(ctx, ForgeScriptInput{
 		Script: "scripts/deploy/DeployOPChain.s.sol:DeployOPChain",
-		Sig:    "run((address,address,address,address,address,address,uint32,uint32,uint256,address,string,uint64,uint32,bytes32,uint256,uint256,uint64,uint64,bool,uint32,uint64))",
+		Sig:    "run((address,address,address,address,address,address,uint32,uint32,uint256,address,string,uint64,uint32,bytes32,uint256,uint256,uint64,uint64,bool,uint32,uint64,address,bool))",
 		SigArgs: []string{
-			fmt.Sprintf("(%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%d,%d,%s,%d,%d,%d,%d,%t,%d,%d)",
+			fmt.Sprintf("(%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%d,%d,%s,%d,%d,%d,%d,%t,%d,%d,%s,%t)",
 				r.cfg.EOAAddress, // opChainProxyAdminOwner
 				r.cfg.EOAAddress, // systemConfigOwner
 				r.cfg.Batcher,    // batcher
@@ -315,13 +316,15 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 				30000000, // gasLimit
 				1,        // disputeGameType (CANNON)
 				"0x0000000000000000000000000000000000000000000000000000000000000001", // disputeAbsolutePrestate (test value)
-				73,     // disputeMaxGameDepth
-				30,     // disputeSplitDepth
-				10800,  // disputeClockExtension (3 hours in seconds)
-				302400, // disputeMaxClockDuration (3.5 days in seconds)
-				false,  // allowCustomDisputeParameters
-				0,      // operatorFeeScalar
-				0,      // operatorFeeConstant
+				73,                                       // disputeMaxGameDepth
+				30,                                       // disputeSplitDepth
+				10800,                                    // disputeClockExtension (3 hours in seconds)
+				302400,                                   // disputeMaxClockDuration (3.5 days in seconds)
+				false,                                    // allowCustomDisputeParameters
+				0,                                        // operatorFeeScalar
+				0,                                        // operatorFeeConstant
+				r.state.Superchain.SuperchainConfigProxy, // superchainConfig
+				false,                                    // useCustomGasToken
 			),
 		},
 	}, logger)
@@ -375,16 +378,16 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 
 // generateL2Allocs generates the L2 genesis allocations using L2Genesis.s.sol
 func (r *Runner) generateL2Allocs(ctx context.Context, logger *StepLogger) error {
-	logger.Printf("Generating L2 genesis allocations using L2GenesisWithDump...\n")
+	logger.Printf("Generating L2 genesis allocations...\n")
 
 	allocsPath := filepath.Join(r.cfg.WorkDir, "l2-allocs.json")
 
-	// Try to run L2GenesisWithDump script to generate proper allocs
-	err := r.runL2GenesisWithDump(ctx, allocsPath, logger)
+	// Try to run L2Genesis script to generate proper allocs
+	err := r.runL2GenesisScript(ctx, allocsPath, logger)
 	if err != nil {
-		logger.Printf("Warning: L2GenesisWithDump failed: %v\n", err)
-		logger.Printf("Falling back to minimal L2 allocs...\n")
-		return r.generateMinimalL2Allocs(allocsPath, logger)
+		logger.Printf("Warning: L2Genesis script failed: %v\n", err)
+		logger.Printf("Using embedded L2 predeploy allocs (standard OP Stack state)...\n")
+		return r.useEmbeddedL2Allocs(allocsPath, logger)
 	}
 
 	r.state.L2AllocsGenerated = true
@@ -393,26 +396,44 @@ func (r *Runner) generateL2Allocs(ctx context.Context, logger *StepLogger) error
 	return nil
 }
 
-// runL2GenesisWithDump runs the L2GenesisWithDump.s.sol script to generate L2 genesis allocations
-func (r *Runner) runL2GenesisWithDump(ctx context.Context, outputPath string, logger *StepLogger) error {
-	// Build environment variables for the script
-	env := map[string]string{
-		"L1_CHAIN_ID":                     fmt.Sprintf("%d", r.cfg.L1ChainID),
-		"L2_CHAIN_ID":                     fmt.Sprintf("%d", r.cfg.L2ChainID),
-		"L1_CROSS_DOMAIN_MESSENGER_PROXY": r.state.OpChain.L1CrossDomainMessengerProxy,
-		"L1_STANDARD_BRIDGE_PROXY":        r.state.OpChain.L1StandardBridgeProxy,
-		"L1_ERC721_BRIDGE_PROXY":          r.state.OpChain.L1ERC721BridgeProxy,
-		"OP_CHAIN_PROXY_ADMIN_OWNER":      r.cfg.EOAAddress,
-		"SEQUENCER_FEE_VAULT_RECIPIENT":   r.cfg.EOAAddress,
-		"BASE_FEE_VAULT_RECIPIENT":        r.cfg.EOAAddress,
-		"L1_FEE_VAULT_RECIPIENT":          r.cfg.EOAAddress,
-		"L2_GENESIS_FORK":                 "8", // Holocene
-		"FUND_DEV_ACCOUNTS":               "false",
-		"ENABLE_GOVERNANCE":               "false",
-		"DEPLOY_CROSS_L2_INBOX":           "false",
+// runL2GenesisScript runs the L2Genesis.s.sol script to generate L2 genesis allocations
+func (r *Runner) runL2GenesisScript(ctx context.Context, outputPath string, logger *StepLogger) error {
+	// Build input struct for L2Genesis script
+	input := &L2GenesisInput{
+		L1ChainID:                                uint64(r.cfg.L1ChainID),
+		L2ChainID:                                uint64(r.cfg.L2ChainID),
+		L1CrossDomainMessengerProxy:              r.state.OpChain.L1CrossDomainMessengerProxy,
+		L1StandardBridgeProxy:                    r.state.OpChain.L1StandardBridgeProxy,
+		L1ERC721BridgeProxy:                      r.state.OpChain.L1ERC721BridgeProxy,
+		OpChainProxyAdminOwner:                   r.cfg.EOAAddress,
+		SequencerFeeVaultRecipient:               r.cfg.EOAAddress,
+		SequencerFeeVaultMinimumWithdrawalAmount: 10000000000000000000, // 10 ether
+		SequencerFeeVaultWithdrawalNetwork:       0,
+		BaseFeeVaultRecipient:                    r.cfg.EOAAddress,
+		BaseFeeVaultMinimumWithdrawalAmount:      10000000000000000000, // 10 ether
+		BaseFeeVaultWithdrawalNetwork:            0,
+		L1FeeVaultRecipient:                      r.cfg.EOAAddress,
+		L1FeeVaultMinimumWithdrawalAmount:        10000000000000000000, // 10 ether
+		L1FeeVaultWithdrawalNetwork:              0,
+		OperatorFeeVaultRecipient:                r.cfg.EOAAddress,
+		OperatorFeeVaultMinimumWithdrawalAmount:  10000000000000000000, // 10 ether
+		OperatorFeeVaultWithdrawalNetwork:        0,
+		GovernanceTokenOwner:                     r.cfg.EOAAddress,
+		Fork:                                     8, // Holocene
+		DeployCrossL2Inbox:                       false,
+		EnableGovernance:                         false,
+		FundDevAccounts:                          true,
+		UseRevenueShare:                          false,
+		ChainFeesRecipient:                       r.cfg.EOAAddress,
+		L1FeesDepositor:                          r.cfg.EOAAddress,
+		UseCustomGasToken:                        false,
+		GasPayingTokenName:                       "",
+		GasPayingTokenSymbol:                     "",
+		NativeAssetLiquidityAmount:               0,
+		LiquidityControllerOwner:                 r.cfg.EOAAddress,
 	}
 
-	logger.Printf("Running L2GenesisWithDump script...\n")
+	logger.Printf("Running L2Genesis script...\n")
 	logger.Printf("  L1 Chain ID: %d\n", r.cfg.L1ChainID)
 	logger.Printf("  L2 Chain ID: %d\n", r.cfg.L2ChainID)
 	logger.Printf("  L1CrossDomainMessengerProxy: %s\n", r.state.OpChain.L1CrossDomainMessengerProxy)
@@ -421,15 +442,13 @@ func (r *Runner) runL2GenesisWithDump(ctx context.Context, outputPath string, lo
 	logger.Printf("  Output path: %s\n", outputPath)
 
 	// Run the forge script
-	// Note: This script runs locally and doesn't need --broadcast or --rpc-url
-	// because it's just generating state in a simulated environment
-	result, err := r.forge.RunL2GenesisScript(ctx, outputPath, env, logger)
+	result, err := r.forge.RunL2GenesisScript(ctx, input, outputPath, logger)
 	if err != nil {
-		return fmt.Errorf("L2GenesisWithDump script failed: %w", err)
+		return fmt.Errorf("L2Genesis script failed: %w", err)
 	}
 
 	if !result.Success {
-		return fmt.Errorf("L2GenesisWithDump script failed")
+		return fmt.Errorf("L2Genesis script failed")
 	}
 
 	// Verify the output file was created
@@ -440,26 +459,17 @@ func (r *Runner) runL2GenesisWithDump(ctx context.Context, outputPath string, lo
 	return nil
 }
 
-// generateMinimalL2Allocs creates a minimal L2 allocs file as fallback
-func (r *Runner) generateMinimalL2Allocs(allocsPath string, logger *StepLogger) error {
-	logger.Printf("Creating minimal L2 allocs (fallback)...\n")
+// useEmbeddedL2Allocs writes the embedded L2 predeploy allocations to a file
+// These are the standard OP Stack L2 predeploys that work with any chain ID
+func (r *Runner) useEmbeddedL2Allocs(allocsPath string, logger *StepLogger) error {
+	logger.Printf("Writing embedded L2 predeploy allocs...\n")
 
-	// Create a minimal allocs structure
-	allocs := map[string]interface{}{
-		"alloc": map[string]interface{}{},
-	}
-
-	data, err := json.MarshalIndent(allocs, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal allocs: %w", err)
-	}
-
-	if err := os.WriteFile(allocsPath, data, 0644); err != nil {
-		return fmt.Errorf("failed to write allocs file: %w", err)
+	if err := WriteL2PredeployAllocs(allocsPath); err != nil {
+		return fmt.Errorf("failed to write embedded L2 allocs: %w", err)
 	}
 
 	r.state.L2AllocsGenerated = true
-	logger.Printf("Minimal L2 allocs written to: %s\n", allocsPath)
+	logger.Printf("Embedded L2 allocs (2341 accounts) written to: %s\n", allocsPath)
 
 	return nil
 }

@@ -112,17 +112,97 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 	return result, nil
 }
 
-// RunL2GenesisScript runs the L2GenesisWithDump script to generate L2 genesis allocations
+// L2GenesisInput matches the Input struct in L2Genesis.s.sol
+type L2GenesisInput struct {
+	L1ChainID                                uint64 `json:"l1ChainID"`
+	L2ChainID                                uint64 `json:"l2ChainID"`
+	L1CrossDomainMessengerProxy              string `json:"l1CrossDomainMessengerProxy"`
+	L1StandardBridgeProxy                    string `json:"l1StandardBridgeProxy"`
+	L1ERC721BridgeProxy                      string `json:"l1ERC721BridgeProxy"`
+	OpChainProxyAdminOwner                   string `json:"opChainProxyAdminOwner"`
+	SequencerFeeVaultRecipient               string `json:"sequencerFeeVaultRecipient"`
+	SequencerFeeVaultMinimumWithdrawalAmount uint64 `json:"sequencerFeeVaultMinimumWithdrawalAmount"`
+	SequencerFeeVaultWithdrawalNetwork       uint64 `json:"sequencerFeeVaultWithdrawalNetwork"`
+	BaseFeeVaultRecipient                    string `json:"baseFeeVaultRecipient"`
+	BaseFeeVaultMinimumWithdrawalAmount      uint64 `json:"baseFeeVaultMinimumWithdrawalAmount"`
+	BaseFeeVaultWithdrawalNetwork            uint64 `json:"baseFeeVaultWithdrawalNetwork"`
+	L1FeeVaultRecipient                      string `json:"l1FeeVaultRecipient"`
+	L1FeeVaultMinimumWithdrawalAmount        uint64 `json:"l1FeeVaultMinimumWithdrawalAmount"`
+	L1FeeVaultWithdrawalNetwork              uint64 `json:"l1FeeVaultWithdrawalNetwork"`
+	OperatorFeeVaultRecipient                string `json:"operatorFeeVaultRecipient"`
+	OperatorFeeVaultMinimumWithdrawalAmount  uint64 `json:"operatorFeeVaultMinimumWithdrawalAmount"`
+	OperatorFeeVaultWithdrawalNetwork        uint64 `json:"operatorFeeVaultWithdrawalNetwork"`
+	GovernanceTokenOwner                     string `json:"governanceTokenOwner"`
+	Fork                                     uint64 `json:"fork"`
+	DeployCrossL2Inbox                       bool   `json:"deployCrossL2Inbox"`
+	EnableGovernance                         bool   `json:"enableGovernance"`
+	FundDevAccounts                          bool   `json:"fundDevAccounts"`
+	UseRevenueShare                          bool   `json:"useRevenueShare"`
+	ChainFeesRecipient                       string `json:"chainFeesRecipient"`
+	L1FeesDepositor                          string `json:"l1FeesDepositor"`
+	UseCustomGasToken                        bool   `json:"useCustomGasToken"`
+	GasPayingTokenName                       string `json:"gasPayingTokenName"`
+	GasPayingTokenSymbol                     string `json:"gasPayingTokenSymbol"`
+	NativeAssetLiquidityAmount               uint64 `json:"nativeAssetLiquidityAmount"`
+	LiquidityControllerOwner                 string `json:"liquidityControllerOwner"`
+}
+
+// RunL2GenesisScript runs the L2Genesis script to generate L2 genesis allocations
 // This script runs locally without broadcasting and uses vm.dumpState to export the result
-func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, outputPath string, env map[string]string, logger *StepLogger) (*ForgeScriptResult, error) {
+func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, input *L2GenesisInput, outputPath string, logger *StepLogger) (*ForgeScriptResult, error) {
 	startTime := time.Now()
+
+	// Build the ABI-encoded input struct for L2Genesis.Input
+	// The struct has many fields, we need to encode them properly
+	abiEncodeCmd := exec.CommandContext(ctx, "cast", "abi-encode",
+		"f((uint256,uint256,address,address,address,address,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,bool,bool,bool,bool,address,address,bool,string,string,uint256,address))",
+		fmt.Sprintf("(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%t,%s,%s,%t,%s,%s,%d,%s)",
+			input.L1ChainID,
+			input.L2ChainID,
+			input.L1CrossDomainMessengerProxy,
+			input.L1StandardBridgeProxy,
+			input.L1ERC721BridgeProxy,
+			input.OpChainProxyAdminOwner,
+			input.SequencerFeeVaultRecipient,
+			input.SequencerFeeVaultMinimumWithdrawalAmount,
+			input.SequencerFeeVaultWithdrawalNetwork,
+			input.BaseFeeVaultRecipient,
+			input.BaseFeeVaultMinimumWithdrawalAmount,
+			input.BaseFeeVaultWithdrawalNetwork,
+			input.L1FeeVaultRecipient,
+			input.L1FeeVaultMinimumWithdrawalAmount,
+			input.L1FeeVaultWithdrawalNetwork,
+			input.OperatorFeeVaultRecipient,
+			input.OperatorFeeVaultMinimumWithdrawalAmount,
+			input.OperatorFeeVaultWithdrawalNetwork,
+			input.GovernanceTokenOwner,
+			input.Fork,
+			input.DeployCrossL2Inbox,
+			input.EnableGovernance,
+			input.FundDevAccounts,
+			input.UseRevenueShare,
+			input.ChainFeesRecipient,
+			input.L1FeesDepositor,
+			input.UseCustomGasToken,
+			input.GasPayingTokenName,
+			input.GasPayingTokenSymbol,
+			input.NativeAssetLiquidityAmount,
+			input.LiquidityControllerOwner,
+		),
+	)
+	encodedInputBytes, err := abiEncodeCmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to ABI-encode L2Genesis input: %w", err)
+	}
+	encodedInput := strings.TrimSpace(string(encodedInputBytes))
 
 	// Build forge command - note: no --broadcast, --rpc-url, --legacy, or --slow
 	// because this script runs locally in a simulated environment
 	args := []string{
 		"script",
-		"scripts/L2GenesisWithDump.s.sol:L2GenesisWithDump",
-		"--sig", "runWithEnv(string)",
+		"scripts/L2Genesis.s.sol:L2Genesis",
+		"--sig", "runWithStateDump(bytes,string)",
+		encodedInput,
 		outputPath,
 		"-vvvv", // Verbose output for debugging
 	}
@@ -130,14 +210,8 @@ func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, outputPath strin
 	cmd := exec.CommandContext(ctx, "forge", args...)
 	cmd.Dir = f.contractsDir
 
-	// Set up environment variables
-	cmd.Env = os.Environ()
-	for k, v := range env {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
-	}
-
 	// Log command being executed
-	cmdStr := fmt.Sprintf("forge %s", strings.Join(args, " "))
+	cmdStr := fmt.Sprintf("forge script scripts/L2Genesis.s.sol:L2Genesis --sig runWithStateDump(...) [encoded input] %s", outputPath)
 	logger.Printf("=== Executing: %s ===\n", cmdStr)
 	logger.Printf("=== Working directory: %s ===\n", f.contractsDir)
 	logger.Printf("=== Started at: %s ===\n\n", time.Now().Format(time.RFC3339))
@@ -149,7 +223,7 @@ func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, outputPath strin
 	cmd.Stderr = multiWriter
 
 	// Run the command
-	err := cmd.Run()
+	err = cmd.Run()
 	duration := time.Since(startTime)
 
 	result := &ForgeScriptResult{
@@ -161,7 +235,7 @@ func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, outputPath strin
 	logger.Printf("\n=== Completed in %.1fs (success=%v) ===\n", duration.Seconds(), result.Success)
 
 	if err != nil {
-		return result, fmt.Errorf("L2GenesisWithDump script failed: %w", err)
+		return result, fmt.Errorf("L2Genesis script failed: %w", err)
 	}
 
 	return result, nil
