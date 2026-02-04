@@ -28,17 +28,24 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/urfave/cli/v2"
 
+	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
+	batcherconfig "github.com/ethereum-optimism/optimism/op-batcher/config"
+	"github.com/ethereum-optimism/optimism/op-batcher/flags"
 	"github.com/ethereum-optimism/optimism/op-node/config"
 	"github.com/ethereum-optimism/optimism/op-node/metrics"
 	opnode "github.com/ethereum-optimism/optimism/op-node/node"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
+	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/interop"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/sync"
 	opeth "github.com/ethereum-optimism/optimism/op-service/eth"
 	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
+	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
+	"github.com/ethereum-optimism/optimism/op-service/txmgr"
 )
 
 func main() {
@@ -143,6 +150,30 @@ func main() {
 				Required: false,
 				EnvVars:  []string{"L1_CHAIN_CONFIG"},
 			},
+			// Batcher flags
+			&cli.BoolFlag{
+				Name:    "with-batcher",
+				Usage:   "Enable batcher (batch submitter) in the same process",
+				Value:   false,
+				EnvVars: []string{"WITH_BATCHER"},
+			},
+			&cli.StringFlag{
+				Name:    "batcher-private-key",
+				Usage:   "Private key for batcher to sign batch transactions (required if --with-batcher is enabled)",
+				EnvVars: []string{"BATCHER_PRIVATE_KEY"},
+			},
+			&cli.DurationFlag{
+				Name:    "batcher-poll-interval",
+				Usage:   "How often the batcher polls L2 for new blocks",
+				Value:   2 * time.Second,
+				EnvVars: []string{"BATCHER_POLL_INTERVAL"},
+			},
+			&cli.Uint64Flag{
+				Name:    "batcher-max-channel-duration",
+				Usage:   "Maximum L1 blocks to keep a channel open (0 = disabled)",
+				Value:   0,
+				EnvVars: []string{"BATCHER_MAX_CHANNEL_DURATION"},
+			},
 		},
 		Action: runRollupNode,
 	}
@@ -233,6 +264,34 @@ func runRollupNode(ctx *cli.Context) error {
 	log.Info("op-geth HTTP RPC", "endpoint", fmt.Sprintf("http://%s:%d", ctx.String("l2-http-addr"), ctx.Int("l2-http-port")))
 	log.Info("op-geth WebSocket RPC", "endpoint", fmt.Sprintf("ws://%s:%d", ctx.String("l2-ws-addr"), ctx.Int("l2-ws-port")))
 	log.Info("op-node RPC", "endpoint", fmt.Sprintf("http://%s:%d", ctx.String("op-node-rpc-addr"), ctx.Int("op-node-rpc-port")))
+
+	// Optionally start the batcher
+	var batcherService *batcher.BatcherService
+	if ctx.Bool("with-batcher") {
+		logStep("STEP 5/5: Starting batcher...")
+
+		batcherPrivateKey := ctx.String("batcher-private-key")
+		if batcherPrivateKey == "" {
+			return fmt.Errorf("--batcher-private-key is required when --with-batcher is enabled")
+		}
+
+		var err error
+		batcherService, err = startBatcher(mainCtx, ctx)
+		if err != nil {
+			return fmt.Errorf("failed to start batcher: %w", err)
+		}
+		defer func() {
+			log.Info("Stopping batcher...")
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stopCancel()
+			if err := batcherService.Stop(stopCtx); err != nil {
+				log.Error("Error stopping batcher", "err", err)
+			}
+		}()
+
+		logStep("✓ Batcher started successfully!")
+		log.Info("Batcher RPC", "endpoint", "http://127.0.0.1:8548")
+	}
 
 	// Wait for context cancellation
 	<-mainCtx.Done()
@@ -569,8 +628,9 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			SequencerEnabled:   cliCtx.Bool("sequencer"),
 			SequencerConfDepth: 2,
 		},
-		Rollup:        *rollupCfg,
-		L1ChainConfig: l1ChainConfig,
+		Rollup:            *rollupCfg,
+		L1ChainConfig:     l1ChainConfig,
+		ConfigPersistence: config.DisabledConfigPersistence{}, // Required for sequencer state listener
 		RPC: oprpc.CLIConfig{
 			ListenAddr:  cliCtx.String("op-node-rpc-addr"),
 			ListenPort:  cliCtx.Int("op-node-rpc-port"),
@@ -705,4 +765,118 @@ func loadL1ChainConfigFromFile(path string, expectedChainID *big.Int) (*params.C
 		return nil, fmt.Errorf("L1 chain config chain ID mismatch: %v != %v", genesis.Config.ChainID, expectedChainID)
 	}
 	return genesis.Config, nil
+}
+
+// startBatcher starts the batch submitter service
+func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherService, error) {
+	l1RPC := cliCtx.String("l1-rpc")
+	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
+	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
+
+	privateKey := cliCtx.String("batcher-private-key")
+	// Ensure private key has 0x prefix
+	if len(privateKey) > 0 && privateKey[0] != '0' {
+		privateKey = "0x" + privateKey
+	}
+
+	log.Info("Starting batcher",
+		"l1_rpc", l1RPC,
+		"l2_rpc", l2RPC,
+		"rollup_rpc", rollupRPC,
+	)
+
+	cfg := &batcher.CLIConfig{
+		L1EthRpc:  l1RPC,
+		L2EthRpc:  []string{l2RPC},
+		RollupRpc: []string{rollupRPC},
+
+		MaxChannelDuration:     cliCtx.Uint64("batcher-max-channel-duration"),
+		SubSafetyMargin:        10,
+		PollInterval:           cliCtx.Duration("batcher-poll-interval"),
+		MaxPendingTransactions: 1,
+		MaxL1TxSize:            120000,
+		MaxBlocksPerSpanBatch:  0,
+		TargetNumFrames:        1,
+		ApproxComprRatio:       0.4,
+		Compressor:             "shadow",
+		CompressionAlgo:        derive.Zlib,
+		Stopped:                false,
+		WaitNodeSync:           false,
+		CheckRecentTxsDepth:    0,
+		BatchType:              0,                  // SingularBatch
+		DataAvailabilityType:   flags.CalldataType, // RSK doesn't support blobs
+
+		TxMgrConfig: txmgr.CLIConfig{
+			L1RPCURL:                  l1RPC,
+			PrivateKey:                privateKey,
+			NumConfirmations:          1,
+			SafeAbortNonceTooLowCount: 3,
+			FeeLimitMultiplier:        5,
+			FeeLimitThresholdGwei:     100.0,
+			MinTipCapGwei:             1.0,
+			MinBaseFeeGwei:            1.0,
+			RebroadcastInterval:       12 * time.Second,
+			ResubmissionTimeout:       48 * time.Second,
+			NetworkTimeout:            10 * time.Second,
+			RetryInterval:             1 * time.Second,
+			MaxRetries:                10,
+			TxSendTimeout:             0,
+			TxNotInMempoolTimeout:     2 * time.Minute,
+			ReceiptQueryInterval:      1 * time.Second,
+		},
+
+		LogConfig: oplog.CLIConfig{
+			Level:  slog.LevelInfo,
+			Color:  true,
+			Format: oplog.FormatTerminal,
+		},
+
+		MetricsConfig: opmetrics.CLIConfig{
+			Enabled: false,
+		},
+
+		PprofConfig: oppprof.CLIConfig{
+			ListenEnabled: false,
+		},
+
+		RPC: oprpc.CLIConfig{
+			ListenAddr:  "127.0.0.1",
+			ListenPort:  8548,
+			EnableAdmin: true,
+		},
+
+		ThrottleConfig: batcher.ThrottleConfig{
+			ControllerType:      batcherconfig.QuadraticControllerType,
+			LowerThreshold:      3_200_000,
+			UpperThreshold:      12_800_000,
+			TxSizeLowerLimit:    150,
+			TxSizeUpperLimit:    20_000,
+			BlockSizeLowerLimit: 2_000,
+			BlockSizeUpperLimit: 130_000,
+		},
+	}
+
+	// Validate config
+	if err := cfg.Check(); err != nil {
+		return nil, fmt.Errorf("invalid batcher configuration: %w", err)
+	}
+
+	// Create batcher logger with prefix
+	batcherLogger := log.NewLogger(&prefixHandler{
+		Handler: log.NewTerminalHandler(os.Stdout, true),
+		prefix:  "[BATCHER]",
+	})
+
+	// Create batcher service
+	service, err := batcher.BatcherServiceFromCLIConfig(ctx, "embedded", cfg, batcherLogger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create batcher service: %w", err)
+	}
+
+	// Start the batcher
+	if err := service.Start(ctx); err != nil {
+		return nil, fmt.Errorf("failed to start batcher: %w", err)
+	}
+
+	return service, nil
 }
