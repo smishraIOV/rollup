@@ -41,6 +41,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/sync"
 	opeth "github.com/ethereum-optimism/optimism/op-service/eth"
 	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/clock"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
@@ -664,10 +665,10 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 	logger := log.NewLogger(prefixedHandler)
 
 	// Create metrics
-	metrics := metrics.NewMetrics("rollup-node")
+	metrics := metrics.NewMetrics("rollup-node", nil)
 
 	// Create and start op-node
-	opNode, err := opnode.New(ctx, nodeCfg, logger, "", metrics)
+	opNode, err := opnode.New(ctx, nodeCfg, logger, "", metrics, clock.SystemClock)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create op-node: %w", err)
 	}
@@ -867,8 +868,12 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 		prefix:  "[BATCHER]",
 	})
 
+	// Create a context with cancel cause for the batcher
+	batcherCtx, cancelCause := context.WithCancelCause(ctx)
+	_ = batcherCtx // Use batcherCtx for the service
+
 	// Create batcher service
-	service, err := batcher.BatcherServiceFromCLIConfig(ctx, "embedded", cfg, batcherLogger)
+	service, err := batcher.BatcherServiceFromCLIConfig(ctx, cancelCause, "embedded", cfg, batcherLogger)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create batcher service: %w", err)
 	}
