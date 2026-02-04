@@ -119,6 +119,11 @@ func (c *Config) OpNodeDir() string {
 	return filepath.Join(c.WorkspaceFolder, "optimism", "op-node")
 }
 
+// OptimismDir returns the path to the optimism directory
+func (c *Config) OptimismDir() string {
+	return filepath.Join(c.WorkspaceFolder, "optimism")
+}
+
 // LogPath returns the path to a log file
 func (c *Config) LogPath(filename string) string {
 	return filepath.Join(c.WorkDir, "logs", filename)

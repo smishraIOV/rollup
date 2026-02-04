@@ -64,6 +64,7 @@ type OpChainAddresses struct {
 	L1StandardBridgeProxy        string `json:"l1StandardBridgeProxy,omitempty"`
 	L1CrossDomainMessengerProxy  string `json:"l1CrossDomainMessengerProxy,omitempty"`
 	OptimismPortalProxy          string `json:"optimismPortalProxy,omitempty"`
+	EthLockboxProxy              string `json:"ethLockboxProxy,omitempty"`
 	DisputeGameFactoryProxy      string `json:"disputeGameFactoryProxy,omitempty"`
 	AnchorStateRegistryProxy     string `json:"anchorStateRegistryProxy,omitempty"`
 	AnchorStateRegistryImpl      string `json:"anchorStateRegistryImpl,omitempty"`

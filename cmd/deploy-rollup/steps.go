@@ -320,15 +320,17 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 		return err
 	}
 
-	// Parse broadcast to extract addresses
+	// Parse broadcast to extract addresses from the returns field
 	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir)
 	if err != nil {
 		logger.Printf("Warning: failed to parse broadcast: %v\n", err)
+		return fmt.Errorf("failed to parse broadcast: %w", err)
 	}
 
-	addresses, err := ExtractAllContractAddresses(broadcast)
+	// Use the new extraction function that parses the returns tuple
+	addresses, err := ExtractOPChainAddressesFromReturns(broadcast)
 	if err != nil {
-		return fmt.Errorf("failed to extract addresses: %w", err)
+		return fmt.Errorf("failed to extract addresses from returns: %w", err)
 	}
 
 	logger.Printf("\nDeployed OP Chain contracts:\n")
@@ -346,11 +348,12 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 		L1StandardBridgeProxy:        addresses["L1StandardBridgeProxy"],
 		L1CrossDomainMessengerProxy:  addresses["L1CrossDomainMessengerProxy"],
 		OptimismPortalProxy:          addresses["OptimismPortalProxy"],
+		EthLockboxProxy:              addresses["EthLockboxProxy"],
 		DisputeGameFactoryProxy:      addresses["DisputeGameFactoryProxy"],
 		AnchorStateRegistryProxy:     addresses["AnchorStateRegistryProxy"],
 		FaultDisputeGame:             addresses["FaultDisputeGame"],
 		PermissionedDisputeGame:      addresses["PermissionedDisputeGame"],
-		DelayedWETHPermissionedProxy: addresses["DelayedWETHProxy"],
+		DelayedWETHPermissionedProxy: addresses["DelayedWETHPermissionedGameProxy"],
 	})
 
 	logger.Printf("\nOP Chain deployment complete!\n")
@@ -362,11 +365,74 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 
 // generateL2Allocs generates the L2 genesis allocations using L2Genesis.s.sol
 func (r *Runner) generateL2Allocs(ctx context.Context, logger *StepLogger) error {
-	logger.Printf("Generating L2 genesis allocations...\n")
+	logger.Printf("Generating L2 genesis allocations using L2GenesisWithDump...\n")
 
-	// For now, we'll create a minimal L2 allocs file
-	// The full implementation would use L2Genesis.s.sol
 	allocsPath := filepath.Join(r.cfg.WorkDir, "l2-allocs.json")
+
+	// Try to run L2GenesisWithDump script to generate proper allocs
+	err := r.runL2GenesisWithDump(ctx, allocsPath, logger)
+	if err != nil {
+		logger.Printf("Warning: L2GenesisWithDump failed: %v\n", err)
+		logger.Printf("Falling back to minimal L2 allocs...\n")
+		return r.generateMinimalL2Allocs(allocsPath, logger)
+	}
+
+	r.state.L2AllocsGenerated = true
+	logger.Printf("L2 allocs written to: %s\n", allocsPath)
+
+	return nil
+}
+
+// runL2GenesisWithDump runs the L2GenesisWithDump.s.sol script to generate L2 genesis allocations
+func (r *Runner) runL2GenesisWithDump(ctx context.Context, outputPath string, logger *StepLogger) error {
+	// Build environment variables for the script
+	env := map[string]string{
+		"L1_CHAIN_ID":                     fmt.Sprintf("%d", r.cfg.L1ChainID),
+		"L2_CHAIN_ID":                     fmt.Sprintf("%d", r.cfg.L2ChainID),
+		"L1_CROSS_DOMAIN_MESSENGER_PROXY": r.state.OpChain.L1CrossDomainMessengerProxy,
+		"L1_STANDARD_BRIDGE_PROXY":        r.state.OpChain.L1StandardBridgeProxy,
+		"L1_ERC721_BRIDGE_PROXY":          r.state.OpChain.L1ERC721BridgeProxy,
+		"OP_CHAIN_PROXY_ADMIN_OWNER":      r.cfg.EOAAddress,
+		"SEQUENCER_FEE_VAULT_RECIPIENT":   r.cfg.EOAAddress,
+		"BASE_FEE_VAULT_RECIPIENT":        r.cfg.EOAAddress,
+		"L1_FEE_VAULT_RECIPIENT":          r.cfg.EOAAddress,
+		"L2_GENESIS_FORK":                 "8", // Holocene
+		"FUND_DEV_ACCOUNTS":               "false",
+		"ENABLE_GOVERNANCE":               "false",
+		"DEPLOY_CROSS_L2_INBOX":           "false",
+	}
+
+	logger.Printf("Running L2GenesisWithDump script...\n")
+	logger.Printf("  L1 Chain ID: %d\n", r.cfg.L1ChainID)
+	logger.Printf("  L2 Chain ID: %d\n", r.cfg.L2ChainID)
+	logger.Printf("  L1CrossDomainMessengerProxy: %s\n", r.state.OpChain.L1CrossDomainMessengerProxy)
+	logger.Printf("  L1StandardBridgeProxy: %s\n", r.state.OpChain.L1StandardBridgeProxy)
+	logger.Printf("  L1ERC721BridgeProxy: %s\n", r.state.OpChain.L1ERC721BridgeProxy)
+	logger.Printf("  Output path: %s\n", outputPath)
+
+	// Run the forge script
+	// Note: This script runs locally and doesn't need --broadcast or --rpc-url
+	// because it's just generating state in a simulated environment
+	result, err := r.forge.RunL2GenesisScript(ctx, outputPath, env, logger)
+	if err != nil {
+		return fmt.Errorf("L2GenesisWithDump script failed: %w", err)
+	}
+
+	if !result.Success {
+		return fmt.Errorf("L2GenesisWithDump script failed")
+	}
+
+	// Verify the output file was created
+	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
+		return fmt.Errorf("state dump file was not created at %s", outputPath)
+	}
+
+	return nil
+}
+
+// generateMinimalL2Allocs creates a minimal L2 allocs file as fallback
+func (r *Runner) generateMinimalL2Allocs(allocsPath string, logger *StepLogger) error {
+	logger.Printf("Creating minimal L2 allocs (fallback)...\n")
 
 	// Create a minimal allocs structure
 	allocs := map[string]interface{}{
@@ -383,16 +449,69 @@ func (r *Runner) generateL2Allocs(ctx context.Context, logger *StepLogger) error
 	}
 
 	r.state.L2AllocsGenerated = true
-	logger.Printf("L2 allocs written to: %s\n", allocsPath)
+	logger.Printf("Minimal L2 allocs written to: %s\n", allocsPath)
 
 	return nil
 }
 
-// generateGenesis generates the genesis.json and rollup.json files
+// generateGenesis generates the genesis.json and rollup.json files using op-deployer inspect
 func (r *Runner) generateGenesis(ctx context.Context, logger *StepLogger) error {
 	logger.Printf("Generating genesis and rollup configuration...\n")
 
-	// Create minimal genesis.json
+	// First, generate op-deployer compatible state files
+	logger.Printf("Generating op-deployer state files...\n")
+	if err := WriteOpDeployerFiles(ctx, r.cfg, r.state); err != nil {
+		logger.Printf("Warning: Failed to generate op-deployer state files: %v\n", err)
+		logger.Printf("Falling back to minimal genesis/rollup generation...\n")
+		return r.generateMinimalGenesis(ctx, logger)
+	}
+
+	logger.Printf("intent.toml and state.json written to: %s\n", r.cfg.WorkDir)
+
+	// Try to run op-deployer inspect commands
+	if err := RunOpDeployerInspect(ctx, r.cfg, logger); err != nil {
+		logger.Printf("Warning: op-deployer inspect failed: %v\n", err)
+		logger.Printf("Falling back to minimal genesis/rollup generation...\n")
+		return r.generateMinimalGenesis(ctx, logger)
+	}
+
+	logger.Printf("Genesis and rollup config generated via op-deployer inspect\n")
+	r.state.GenesisGenerated = true
+
+	return nil
+}
+
+// generateMinimalGenesis creates minimal genesis.json and rollup.json as fallback
+func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger) error {
+	logger.Printf("Generating genesis and rollup configuration...\n")
+
+	// Try to load L2 allocs from the generated file
+	allocsPath := filepath.Join(r.cfg.WorkDir, "l2-allocs.json")
+	var allocs map[string]interface{}
+	if allocsData, err := os.ReadFile(allocsPath); err == nil {
+		if err := json.Unmarshal(allocsData, &allocs); err != nil {
+			logger.Printf("Warning: Failed to parse l2-allocs.json: %v\n", err)
+			allocs = map[string]interface{}{}
+		} else {
+			logger.Printf("Loaded %d accounts from l2-allocs.json\n", len(allocs))
+		}
+	} else {
+		logger.Printf("Warning: Could not read l2-allocs.json: %v\n", err)
+		allocs = map[string]interface{}{}
+	}
+
+	// Get L1 block info for genesis reference
+	l1Block, err := getLatestL1Block(ctx, r.cfg.RPCURL)
+	if err != nil {
+		logger.Printf("Warning: Failed to get L1 block: %v\n", err)
+		l1Block = &StartBlock{
+			Hash:      "0x0000000000000000000000000000000000000000000000000000000000000000",
+			Number:    "0x0",
+			Timestamp: "0x0",
+		}
+	}
+
+	// Create genesis.json with proper L2 allocs
 	genesisPath := filepath.Join(r.cfg.WorkDir, "genesis.json")
 	genesis := map[string]interface{}{
 		"config": map[string]interface{}{
@@ -415,13 +534,13 @@ func (r *Runner) generateGenesis(ctx context.Context, logger *StepLogger) error 
 			},
 		},
 		"nonce":      "0x0",
-		"timestamp":  "0x0",
+		"timestamp":  l1Block.Timestamp,
 		"extraData":  "0x",
 		"gasLimit":   "0x1c9c380",
 		"difficulty": "0x0",
 		"mixHash":    "0x0000000000000000000000000000000000000000000000000000000000000000",
 		"coinbase":   "0x4200000000000000000000000000000000000011",
-		"alloc":      map[string]interface{}{},
+		"alloc":      allocs,
 	}
 
 	genesisData, err := json.MarshalIndent(genesis, "", "  ")
@@ -435,19 +554,45 @@ func (r *Runner) generateGenesis(ctx context.Context, logger *StepLogger) error 
 
 	logger.Printf("Genesis written to: %s\n", genesisPath)
 
-	// Create minimal rollup.json
+	// Compute L2 genesis block hash from the genesis.json we just wrote
+	l2GenesisHash := "0x0000000000000000000000000000000000000000000000000000000000000000"
+	computedHash, err := ComputeGenesisBlockHash(genesisPath)
+	if err != nil {
+		logger.Printf("Warning: Failed to compute L2 genesis hash: %v\n", err)
+	} else {
+		l2GenesisHash = computedHash
+		logger.Printf("Computed L2 genesis hash: %s\n", l2GenesisHash)
+	}
+
+	// Parse L1 block number from hex
+	l1BlockNumber := int64(0)
+	if l1Block.Number != "" && l1Block.Number != "0x0" {
+		if _, err := fmt.Sscanf(l1Block.Number, "0x%x", &l1BlockNumber); err != nil {
+			logger.Printf("Warning: Failed to parse L1 block number: %v\n", err)
+		}
+	}
+
+	// Parse L1 timestamp from hex
+	l1Timestamp := int64(0)
+	if l1Block.Timestamp != "" && l1Block.Timestamp != "0x0" {
+		if _, err := fmt.Sscanf(l1Block.Timestamp, "0x%x", &l1Timestamp); err != nil {
+			logger.Printf("Warning: Failed to parse L1 timestamp: %v\n", err)
+		}
+	}
+
+	// Create rollup.json with L1 genesis block info and computed L2 genesis hash
 	rollupPath := filepath.Join(r.cfg.WorkDir, "rollup.json")
 	rollup := map[string]interface{}{
 		"genesis": map[string]interface{}{
 			"l1": map[string]interface{}{
-				"hash":   "0x0000000000000000000000000000000000000000000000000000000000000000",
-				"number": 0,
+				"hash":   l1Block.Hash,
+				"number": l1BlockNumber,
 			},
 			"l2": map[string]interface{}{
-				"hash":   "0x0000000000000000000000000000000000000000000000000000000000000000",
+				"hash":   l2GenesisHash,
 				"number": 0,
 			},
-			"l2_time":                  0,
+			"l2_time":                  l1Timestamp,
 			"system_config":            map[string]interface{}{},
 			"system_config_at_genesis": map[string]interface{}{},
 		},

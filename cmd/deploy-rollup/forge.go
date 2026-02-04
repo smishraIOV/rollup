@@ -112,6 +112,61 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 	return result, nil
 }
 
+// RunL2GenesisScript runs the L2GenesisWithDump script to generate L2 genesis allocations
+// This script runs locally without broadcasting and uses vm.dumpState to export the result
+func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, outputPath string, env map[string]string, logger *StepLogger) (*ForgeScriptResult, error) {
+	startTime := time.Now()
+
+	// Build forge command - note: no --broadcast, --rpc-url, --legacy, or --slow
+	// because this script runs locally in a simulated environment
+	args := []string{
+		"script",
+		"scripts/L2GenesisWithDump.s.sol:L2GenesisWithDump",
+		"--sig", "runWithEnv(string)",
+		outputPath,
+		"-vvvv", // Verbose output for debugging
+	}
+
+	cmd := exec.CommandContext(ctx, "forge", args...)
+	cmd.Dir = f.contractsDir
+
+	// Set up environment variables
+	cmd.Env = os.Environ()
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
+	}
+
+	// Log command being executed
+	cmdStr := fmt.Sprintf("forge %s", strings.Join(args, " "))
+	logger.Printf("=== Executing: %s ===\n", cmdStr)
+	logger.Printf("=== Working directory: %s ===\n", f.contractsDir)
+	logger.Printf("=== Started at: %s ===\n\n", time.Now().Format(time.RFC3339))
+
+	// Capture both stdout and stderr
+	var outputBuffer bytes.Buffer
+	multiWriter := io.MultiWriter(&outputBuffer, logger)
+	cmd.Stdout = multiWriter
+	cmd.Stderr = multiWriter
+
+	// Run the command
+	err := cmd.Run()
+	duration := time.Since(startTime)
+
+	result := &ForgeScriptResult{
+		Success:  err == nil,
+		Output:   outputBuffer.String(),
+		Duration: duration,
+	}
+
+	logger.Printf("\n=== Completed in %.1fs (success=%v) ===\n", duration.Seconds(), result.Success)
+
+	if err != nil {
+		return result, fmt.Errorf("L2GenesisWithDump script failed: %w", err)
+	}
+
+	return result, nil
+}
+
 // findBroadcastDir finds the broadcast directory for a script
 func (f *ForgeExecutor) findBroadcastDir(scriptPath string) string {
 	// Extract script file name from path
@@ -229,6 +284,81 @@ func ExtractAllContractAddresses(broadcast map[string]interface{}) (map[string]s
 		addr, _ := txMap["contractAddress"].(string)
 
 		if name != "" && addr != "" {
+			addresses[name] = addr
+		}
+	}
+
+	return addresses, nil
+}
+
+// ExtractOPChainAddressesFromReturns extracts OP Chain addresses from the broadcast returns field
+// The returns field contains a tuple of addresses in the order defined by DeployOPChain.Output struct
+func ExtractOPChainAddressesFromReturns(broadcast map[string]interface{}) (map[string]string, error) {
+	addresses := make(map[string]string)
+
+	returns, ok := broadcast["returns"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("no returns found in broadcast")
+	}
+
+	output, ok := returns["output_"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("no output_ found in returns")
+	}
+
+	value, ok := output["value"].(string)
+	if !ok {
+		return nil, fmt.Errorf("no value found in output_")
+	}
+
+	// Parse the tuple of addresses: "(addr1, addr2, ...)"
+	// Remove parentheses and split by comma
+	value = strings.TrimPrefix(value, "(")
+	value = strings.TrimSuffix(value, ")")
+	parts := strings.Split(value, ", ")
+
+	// The order matches DeployOPChain.Output struct:
+	// 1. opChainProxyAdmin
+	// 2. addressManager
+	// 3. l1ERC721BridgeProxy
+	// 4. systemConfigProxy
+	// 5. optimismMintableERC20FactoryProxy
+	// 6. l1StandardBridgeProxy
+	// 7. l1CrossDomainMessengerProxy
+	// 8. optimismPortalProxy
+	// 9. ethLockboxProxy
+	// 10. disputeGameFactoryProxy
+	// 11. anchorStateRegistryProxy
+	// 12. faultDisputeGame
+	// 13. permissionedDisputeGame
+	// 14. delayedWETHPermissionedGameProxy
+	// 15. delayedWETHPermissionlessGameProxy
+
+	fieldNames := []string{
+		"ProxyAdmin",
+		"AddressManager",
+		"L1ERC721BridgeProxy",
+		"SystemConfigProxy",
+		"OptimismMintableERC20FactoryProxy",
+		"L1StandardBridgeProxy",
+		"L1CrossDomainMessengerProxy",
+		"OptimismPortalProxy",
+		"EthLockboxProxy",
+		"DisputeGameFactoryProxy",
+		"AnchorStateRegistryProxy",
+		"FaultDisputeGame",
+		"PermissionedDisputeGame",
+		"DelayedWETHPermissionedGameProxy",
+		"DelayedWETHPermissionlessGameProxy",
+	}
+
+	if len(parts) < len(fieldNames) {
+		return nil, fmt.Errorf("expected %d addresses in returns, got %d", len(fieldNames), len(parts))
+	}
+
+	for i, name := range fieldNames {
+		addr := strings.TrimSpace(parts[i])
+		if addr != "" && addr != "0x0000000000000000000000000000000000000000" {
 			addresses[name] = addr
 		}
 	}
