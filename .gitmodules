@@ -1,12 +1,12 @@
 [submodule "op-geth"]
-  path = op-geth
-  url = git@github.com:jurajpiar/op-geth.git
-	branch = optimism
+	path = op-geth
+	url = git@github.com:jurajpiar/op-geth.git
+	branch = rsk/develop
 
 [submodule "optimism"]
 	path = optimism
 	url = git@github.com:jurajpiar/optimism.git
-	branch = develop
+	branch = rsk/develop-rebase
 [submodule "gorsk"]
 	path = gorsk
 	url = https://github.com/smishraIOV/gorsk.git
