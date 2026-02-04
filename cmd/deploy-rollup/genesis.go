@@ -9,9 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core"
-	"github.com/ethereum/go-ethereum/core/rawdb"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/triedb"
 )
 
 // GenesisJSON represents the genesis.json structure we generate
@@ -50,21 +48,29 @@ func ComputeGenesisBlockHash(genesisPath string) (string, error) {
 		return "", fmt.Errorf("failed to parse genesis JSON: %w", err)
 	}
 
-	// Use an in-memory database to compute the state root
-	db := rawdb.NewMemoryDatabase()
-	tdb := triedb.NewDatabase(db, triedb.HashDefaults)
+	// Clear all fork times to match rollup-node's loadGenesis behavior.
+	// rollup-node sets all fork times to nil before initializing genesis,
+	// which affects how the genesis hash is computed (specifically, it changes
+	// IsOptimismIsthmus() to false, which affects WithdrawalsHash computation).
+	if genesis.Config != nil {
+		genesis.Config.ShanghaiTime = nil
+		genesis.Config.CancunTime = nil
+		genesis.Config.PragueTime = nil
+		genesis.Config.OsakaTime = nil
+		genesis.Config.VerkleTime = nil
+		genesis.Config.RegolithTime = nil
+		genesis.Config.CanyonTime = nil
+		genesis.Config.EcotoneTime = nil
+		genesis.Config.FjordTime = nil
+		genesis.Config.GraniteTime = nil
+		genesis.Config.HoloceneTime = nil
+		genesis.Config.IsthmusTime = nil
+		genesis.Config.JovianTime = nil
+		genesis.Config.InteropTime = nil
+	}
 
 	// ToBlock computes the genesis block with proper state root
 	block := genesis.ToBlock()
-
-	// Commit the state to get the proper state root
-	_, err = genesis.Commit(db, tdb)
-	if err != nil {
-		return "", fmt.Errorf("failed to commit genesis: %w", err)
-	}
-
-	// Now compute the block with the committed state
-	block = genesis.ToBlock()
 
 	return block.Hash().Hex(), nil
 }
