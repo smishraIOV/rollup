@@ -22,3 +22,5 @@
 
 # Additionally ignore debug binaries
 __debug_*
+
+!RSK_COMPATIBILITY_BLOCKERS.md
