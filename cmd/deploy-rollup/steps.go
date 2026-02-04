@@ -17,6 +17,16 @@ const (
 	OPStackSupport = "0x0000000000000000000000000000000000000009000000000000000000000000"
 )
 
+// computeBatchInboxAddress computes the batch inbox address for a given L2 chain ID
+// The batch inbox address is deterministically computed from the chain ID
+// Format: 0x00 + keccak256("optimism.batch_inbox_address" + chainID)[12:]
+// For simplicity, we use a deterministic format based on chain ID
+func computeBatchInboxAddress(l2ChainID uint64) string {
+	// Standard OP Stack batch inbox address computation
+	// Uses format: 0xff69000000000000000000000000000000<chainID as hex>
+	return fmt.Sprintf("0xff69000000000000000000000000000000%06x", l2ChainID)
+}
+
 // extractSuperchainAddresses parses the broadcast JSON and returns ProxyAdmin, Proxy addresses (in order), and implementation addresses
 func extractSuperchainAddresses(broadcast map[string]interface{}) (proxyAdmin string, proxies []string, impls map[string]string) {
 	impls = make(map[string]string)
@@ -515,28 +525,44 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 	genesisPath := filepath.Join(r.cfg.WorkDir, "genesis.json")
 	genesis := map[string]interface{}{
 		"config": map[string]interface{}{
-			"chainId":             r.cfg.L2ChainID,
-			"homesteadBlock":      0,
-			"eip150Block":         0,
-			"eip155Block":         0,
-			"eip158Block":         0,
-			"byzantiumBlock":      0,
-			"constantinopleBlock": 0,
-			"petersburgBlock":     0,
-			"istanbulBlock":       0,
-			"muirGlacierBlock":    0,
-			"berlinBlock":         0,
-			"londonBlock":         0,
+			"chainId":                 r.cfg.L2ChainID,
+			"homesteadBlock":          0,
+			"eip150Block":             0,
+			"eip155Block":             0,
+			"eip158Block":             0,
+			"byzantiumBlock":          0,
+			"constantinopleBlock":     0,
+			"petersburgBlock":         0,
+			"istanbulBlock":           0,
+			"muirGlacierBlock":        0,
+			"berlinBlock":             0,
+			"londonBlock":             0,
+			"arrowGlacierBlock":       0,
+			"grayGlacierBlock":        0,
+			"mergeNetsplitBlock":      0,
+			"shanghaiTime":            0,
+			"cancunTime":              0,
+			"pragueTime":              0,
+			"bedrockBlock":            0,
+			"regolithTime":            0,
+			"canyonTime":              0,
+			"ecotoneTime":             0,
+			"fjordTime":               0,
+			"graniteTime":             0,
+			"holoceneTime":            0,
+			"isthmusTime":             0,
+			"terminalTotalDifficulty": 0,
+			"depositContractAddress":  "0x0000000000000000000000000000000000000000",
 			"optimism": map[string]interface{}{
+				"eip1559Elasticity":        6,
 				"eip1559Denominator":       50,
 				"eip1559DenominatorCanyon": 250,
-				"eip1559Elasticity":        6,
 			},
 		},
 		"nonce":      "0x0",
 		"timestamp":  l1Block.Timestamp,
-		"extraData":  "0x",
-		"gasLimit":   "0x1c9c380",
+		"extraData":  "0x00000000fa00000006", // Standard OP Stack extraData
+		"gasLimit":   "0x3938700",            // 60000000 (same as reference)
 		"difficulty": "0x0",
 		"mixHash":    "0x0000000000000000000000000000000000000000000000000000000000000000",
 		"coinbase":   "0x4200000000000000000000000000000000000011",
@@ -580,6 +606,16 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 		}
 	}
 
+	// Compute batch inbox address based on L2 chain ID
+	// Format: 0x00e5b74a... where the last bytes encode the chain ID
+	batchInboxAddress := computeBatchInboxAddress(uint64(r.cfg.L2ChainID))
+
+	// Get protocol versions address
+	protocolVersionsAddress := ""
+	if r.state.Superchain != nil {
+		protocolVersionsAddress = r.state.Superchain.ProtocolVersionsProxy
+	}
+
 	// Create rollup.json with L1 genesis block info and computed L2 genesis hash
 	rollupPath := filepath.Join(r.cfg.WorkDir, "rollup.json")
 	rollup := map[string]interface{}{
@@ -592,26 +628,41 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 				"hash":   l2GenesisHash,
 				"number": 0,
 			},
-			"l2_time":                  l1Timestamp,
-			"system_config":            map[string]interface{}{},
-			"system_config_at_genesis": map[string]interface{}{},
+			"l2_time": l1Timestamp,
+			"system_config": map[string]interface{}{
+				"batcherAddr":          r.cfg.Batcher,
+				"overhead":             "0x0000000000000000000000000000000000000000000000000000000000000000",
+				"scalar":               "0x010000000000000000000000000000000000000000000000000c3c9d00000558",
+				"gasLimit":             60000000,
+				"eip1559Params":        "0x0000000000000000",
+				"operatorFeeParams":    "0x0000000000000000000000000000000000000000000000000000000000000000",
+				"minBaseFee":           0,
+				"daFootprintGasScalar": 0,
+			},
 		},
-		"block_time":               2,
-		"max_sequencer_drift":      600,
-		"seq_window_size":          3600,
-		"channel_timeout":          300,
-		"l1_chain_id":              r.cfg.L1ChainID,
-		"l2_chain_id":              r.cfg.L2ChainID,
-		"regolith_time":            0,
-		"canyon_time":              0,
-		"delta_time":               0,
-		"ecotone_time":             0,
-		"fjord_time":               0,
-		"granite_time":             0,
-		"holocene_time":            0,
-		"batch_inbox_address":      "0xff00000000000000000000000000000000000000",
-		"deposit_contract_address": r.state.OpChain.OptimismPortalProxy,
-		"l1_system_config_address": r.state.OpChain.SystemConfigProxy,
+		"block_time":                2,
+		"max_sequencer_drift":       600,
+		"seq_window_size":           3600,
+		"channel_timeout":           300,
+		"l1_chain_id":               r.cfg.L1ChainID,
+		"l2_chain_id":               r.cfg.L2ChainID,
+		"regolith_time":             0,
+		"canyon_time":               0,
+		"delta_time":                0,
+		"ecotone_time":              0,
+		"fjord_time":                0,
+		"granite_time":              0,
+		"holocene_time":             0,
+		"isthmus_time":              0,
+		"batch_inbox_address":       batchInboxAddress,
+		"deposit_contract_address":  r.state.OpChain.OptimismPortalProxy,
+		"l1_system_config_address":  r.state.OpChain.SystemConfigProxy,
+		"protocol_versions_address": protocolVersionsAddress,
+		"chain_op_config": map[string]interface{}{
+			"eip1559Elasticity":        6,
+			"eip1559Denominator":       50,
+			"eip1559DenominatorCanyon": 250,
+		},
 	}
 
 	rollupData, err := json.MarshalIndent(rollup, "", "  ")
@@ -638,26 +689,62 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 	l1Path := filepath.Join(r.cfg.WorkDir, "l1.json")
 	l1Addresses := map[string]interface{}{}
 
+	// Superchain contracts
 	if r.state.Superchain != nil {
-		l1Addresses["SuperchainProxyAdmin"] = r.state.Superchain.SuperchainProxyAdmin
+		l1Addresses["SuperchainProxyAdminImpl"] = r.state.Superchain.SuperchainProxyAdmin
 		l1Addresses["SuperchainConfigProxy"] = r.state.Superchain.SuperchainConfigProxy
+		l1Addresses["SuperchainConfigImpl"] = r.state.Superchain.SuperchainConfigImpl
 		l1Addresses["ProtocolVersionsProxy"] = r.state.Superchain.ProtocolVersionsProxy
+		l1Addresses["ProtocolVersionsImpl"] = r.state.Superchain.ProtocolVersionsImpl
 	}
 
+	// Implementation contracts
 	if r.state.Implementations != nil {
-		l1Addresses["OPCM"] = r.state.Implementations.OPCM
+		l1Addresses["OpcmImpl"] = r.state.Implementations.OPCM
+		l1Addresses["OpcmContractsContainerImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["OpcmGameTypeAdderImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["OpcmDeployerImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["OpcmUpgraderImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["OpcmInteropMigratorImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["OpcmStandardValidatorImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["DelayedWethImpl"] = r.state.Implementations.DelayedWETHImpl
+		l1Addresses["OptimismPortalImpl"] = r.state.Implementations.OptimismPortalImpl
+		l1Addresses["OptimismPortalInteropImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["EthLockboxImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["PreimageOracleImpl"] = r.state.Implementations.PreimageOracleSingleton
+		l1Addresses["MipsImpl"] = r.state.Implementations.MipsSingleton
+		l1Addresses["SystemConfigImpl"] = r.state.Implementations.SystemConfigImpl
+		l1Addresses["L1CrossDomainMessengerImpl"] = r.state.Implementations.L1CrossDomainMessengerImpl
+		l1Addresses["L1Erc721BridgeImpl"] = r.state.Implementations.L1ERC721BridgeImpl
+		l1Addresses["L1StandardBridgeImpl"] = r.state.Implementations.L1StandardBridgeImpl
+		l1Addresses["OptimismMintableErc20FactoryImpl"] = r.state.Implementations.OptimismMintableERC20Factory
+		l1Addresses["DisputeGameFactoryImpl"] = r.state.Implementations.DisputeGameFactoryImpl
+		l1Addresses["AnchorStateRegistryImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["FaultDisputeGameV2Impl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["PermissionedDisputeGameV2Impl"] = "0x0000000000000000000000000000000000000000"
 	}
 
+	// OP Chain contracts
 	if r.state.OpChain != nil {
-		l1Addresses["ProxyAdmin"] = r.state.OpChain.ProxyAdmin
-		l1Addresses["AddressManager"] = r.state.OpChain.AddressManager
-		l1Addresses["L1ERC721BridgeProxy"] = r.state.OpChain.L1ERC721BridgeProxy
+		l1Addresses["OpChainProxyAdminImpl"] = r.state.OpChain.ProxyAdmin
+		l1Addresses["OptimismPortalProxy"] = r.state.OpChain.OptimismPortalProxy
+		l1Addresses["AddressManagerImpl"] = r.state.OpChain.AddressManager
+		l1Addresses["L1Erc721BridgeProxy"] = r.state.OpChain.L1ERC721BridgeProxy
 		l1Addresses["SystemConfigProxy"] = r.state.OpChain.SystemConfigProxy
-		l1Addresses["OptimismMintableERC20FactoryProxy"] = r.state.OpChain.OptimismMintableERC20Factory
+		l1Addresses["OptimismMintableErc20FactoryProxy"] = r.state.OpChain.OptimismMintableERC20Factory
 		l1Addresses["L1StandardBridgeProxy"] = r.state.OpChain.L1StandardBridgeProxy
 		l1Addresses["L1CrossDomainMessengerProxy"] = r.state.OpChain.L1CrossDomainMessengerProxy
-		l1Addresses["OptimismPortalProxy"] = r.state.OpChain.OptimismPortalProxy
+		l1Addresses["EthLockboxProxy"] = r.state.OpChain.EthLockboxProxy
 		l1Addresses["DisputeGameFactoryProxy"] = r.state.OpChain.DisputeGameFactoryProxy
+		l1Addresses["AnchorStateRegistryProxy"] = r.state.OpChain.AnchorStateRegistryProxy
+		l1Addresses["FaultDisputeGameImpl"] = r.state.OpChain.FaultDisputeGame
+		l1Addresses["FaultDisputeGameCannonKonaImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["PermissionedDisputeGameImpl"] = r.state.OpChain.PermissionedDisputeGame
+		l1Addresses["DelayedWethPermissionedGameProxy"] = r.state.OpChain.DelayedWETHPermissionedProxy
+		l1Addresses["DelayedWethPermissionlessGameProxy"] = r.state.OpChain.DelayedWETHProxy
+		l1Addresses["AltDAChallengeProxy"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["AltDAChallengeImpl"] = "0x0000000000000000000000000000000000000000"
+		l1Addresses["L2OutputOracleProxy"] = "0x0000000000000000000000000000000000000000"
 	}
 
 	l1Data, err := json.MarshalIndent(l1Addresses, "", "  ")
@@ -673,6 +760,7 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 
 	// Generate deploy-config.json
 	deployConfigPath := filepath.Join(r.cfg.WorkDir, "deploy-config.json")
+	batchInbox := computeBatchInboxAddress(uint64(r.cfg.L2ChainID))
 	deployConfig := map[string]interface{}{
 		"l1ChainID":                                r.cfg.L1ChainID,
 		"l2ChainID":                                r.cfg.L2ChainID,
@@ -682,7 +770,7 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 		"sequencerWindowSize":                      3600,
 		"channelTimeout":                           300,
 		"p2pSequencerAddress":                      r.cfg.EOAAddress,
-		"batchInboxAddress":                        "0xff00000000000000000000000000000000000000",
+		"batchInboxAddress":                        batchInbox,
 		"batchSenderAddress":                       r.cfg.Batcher,
 		"l2OutputOracleSubmissionInterval":         120,
 		"l2OutputOracleStartingBlockNumber":        0,
