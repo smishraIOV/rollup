@@ -170,7 +170,13 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // buildSteps creates the list of deployment steps
 func (r *Runner) buildSteps() []DeploymentStep {
-	return []DeploymentStep{
+	steps := []DeploymentStep{
+		{
+			Name:    "Build Contracts",
+			LogFile: "00_build_contracts.log",
+			Run:     r.buildContracts,
+			Skip:    nil, // Always build to ensure fresh compilation
+		},
 		{
 			Name:    "Deploy Superchain",
 			LogFile: "01_deploy_superchain.log",
@@ -183,31 +189,47 @@ func (r *Runner) buildSteps() []DeploymentStep {
 			Run:     r.deployImplementations,
 			Skip:    r.skipImplementations,
 		},
-		{
+	}
+
+	// Use split deployment for RSK gas limit compatibility
+	if r.cfg.UseSplitDeploy {
+		steps = append(steps, DeploymentStep{
+			Name:    "Deploy OP Chain (Split)",
+			LogFile: "03_deploy_opchain_split.log",
+			Run:     r.deployOPChainSplit,
+			Skip:    r.skipOPChain,
+		})
+	} else {
+		steps = append(steps, DeploymentStep{
 			Name:    "Deploy OP Chain",
 			LogFile: "03_deploy_opchain.log",
 			Run:     r.deployOPChain,
 			Skip:    r.skipOPChain,
-		},
-		{
+		})
+	}
+
+	steps = append(steps,
+		DeploymentStep{
 			Name:    "Generate L2 Genesis Allocs",
 			LogFile: "04_generate_l2_allocs.log",
 			Run:     r.generateL2Allocs,
 			Skip:    r.skipL2Allocs,
 		},
-		{
+		DeploymentStep{
 			Name:    "Generate Genesis and Rollup Config",
 			LogFile: "05_generate_genesis.log",
 			Run:     r.generateGenesis,
 			Skip:    r.skipGenesis,
 		},
-		{
+		DeploymentStep{
 			Name:    "Extract Configuration Files",
 			LogFile: "06_extract_configs.log",
 			Run:     r.extractConfigs,
 			Skip:    nil, // Always run to ensure configs are up to date
 		},
-	}
+	)
+
+	return steps
 }
 
 func (r *Runner) initWorkDir() error {

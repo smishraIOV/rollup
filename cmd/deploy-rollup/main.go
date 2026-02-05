@@ -123,6 +123,12 @@ Features:
 				Usage:   "Working directory (defaults to auto-generated based on chain IDs and date)",
 				EnvVars: []string{"WORKDIR"},
 			},
+			&cli.IntFlag{
+				Name:    "l1-block-time",
+				Usage:   "L1 block time in seconds (default: 12 for Ethereum, 30 for RSK)",
+				Value:   12,
+				EnvVars: []string{"L1_BLOCK_TIME"},
+			},
 			&cli.BoolFlag{
 				Name:    "verbose",
 				Aliases: []string{"v"},
@@ -135,6 +141,23 @@ Features:
 				Usage:   "Force redeployment even if contracts already exist on-chain",
 				Value:   false,
 				EnvVars: []string{"FORCE_REDEPLOY"},
+			},
+			&cli.StringFlag{
+				Name:    "foundry-profile",
+				Usage:   "Foundry profile for contract compilation (auto-detects 'rsk' for L1 chain 31)",
+				EnvVars: []string{"FOUNDRY_PROFILE"},
+			},
+			&cli.BoolFlag{
+				Name:    "use-split-deploy",
+				Usage:   "Use split deployment for RSK gas limit compatibility (auto-enabled for L1 chain 31)",
+				Value:   false,
+				EnvVars: []string{"USE_SPLIT_DEPLOY"},
+			},
+			&cli.BoolFlag{
+				Name:    "skip-fault-proofs",
+				Usage:   "Skip deploying large fault proof contracts for RSK compatibility (auto-enabled for L1 chain 31)",
+				Value:   false,
+				EnvVars: []string{"SKIP_FAULT_PROOFS"},
 			},
 		},
 		Action: runDeploy,

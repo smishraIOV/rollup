@@ -18,6 +18,8 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 | 10 | Miner recommit interval | Medium | Fixed[^10] | `cmd/rollup-node/main.go` |
 | 11 | eth_getBlockReceipts unsupported | Low | Workaround[^11] | op-node fallback |
 | 12 | SuggestGasPrice interface change | Low | Fixed[^12] | `gorsk/ethclient/*.go` |
+| 13 | RSK testnet block gas limit too low | Critical | Partial Fix[^13] | RSK testnet public node |
+| 14 | OPCM atomic deployment too large | Critical | Blocker[^14] | OPContractsManager.deploy() |
 
 ---
 
@@ -199,6 +201,99 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     gasPrice, err := backend.SuggestGasTipCap(ctx)
     ```
 
+[^13]: **RSK Testnet Block Gas Limit Too Low**
+
+    RSK testnet's public node (`public-node.testnet.rsk.co`) has a block gas limit of 6,800,000, which is insufficient for deploying several OP Stack contracts.
+
+    **Root Cause:** Several OP Stack implementation contracts require more gas to deploy than RSK testnet's block gas limit allows:
+
+    | Contract | Required Gas | Exceeds by |
+    |----------|-------------|------------|
+    | OptimismPortalInterop | 6,847,679 | 47,679 |
+    | FaultDisputeGame | 7,161,567 | 361,567 |
+    | PermissionedDisputeGame | 7,303,956 | 503,956 |
+    | OPContractsManagerStandardValidator | 6,950,179 | 150,179 |
+
+    **Status:** FIXED - Added `--skip-fault-proofs` flag to skip these large contracts.
+
+    **Solution:** The `deploy-rollup` tool now supports a `--skip-fault-proofs` flag that skips deploying these 4 large contracts:
+    - OptimismPortalInterop (use non-interop OptimismPortal2 instead)
+    - FaultDisputeGame (fault proofs disabled)
+    - PermissionedDisputeGame (fault proofs disabled)
+    - OPCMStandardValidator (standard validation skipped)
+
+    This flag is **auto-enabled** for RSK (L1 chain ID 31) and can be manually disabled with `--skip-fault-proofs=false` when RSK increases its block gas limits.
+
+    **Usage:**
+    ```bash
+    # Auto-enabled for RSK testnet (chain ID 31)
+    ./deploy-rollup --l1-chain-id 31 ...
+
+    # Explicitly enable for other chains
+    ./deploy-rollup --skip-fault-proofs ...
+
+    # Disable when RSK increases gas limits (≥10M recommended)
+    ./deploy-rollup --l1-chain-id 31 --skip-fault-proofs=false ...
+    ```
+
+    **Limitations when fault proofs are skipped:**
+    - No permissionless withdrawals (requires trusted proposer)
+    - No interop features (requires OptimismPortalInterop)
+    - Standard validator checks skipped
+
+    **Profile Configuration (`foundry.toml`):**
+    ```toml
+    [profile.rsk]
+    optimizer = true
+    optimizer_runs = 50  # Default for most contracts
+    # Large contracts use optimizer_runs = 10
+    ```
+
+[^14]: **OPCM Atomic Deployment Too Large**
+
+    The OPContractsManager (OPCM) deploys all OP Chain contracts in a single atomic transaction, requiring ~10.1M gas.
+
+    **Root Cause:** The OPCM's `deploy()` function creates and initializes ~15+ proxy contracts in one transaction:
+    - ProxyAdmin, AddressManager
+    - L1StandardBridge, L1CrossDomainMessenger, L1ERC721Bridge
+    - OptimismPortal, SystemConfig
+    - DisputeGameFactory, AnchorStateRegistry
+    - ETHLockbox, OptimismMintableERC20Factory
+    - DelayedWETH (permissioned)
+    - Plus initialization calls for each
+
+    This monolithic deployment pattern was designed for Ethereum's higher gas limits and cannot fit in RSK's 6.8M block.
+
+    **Status:** FIXED - OPCM split deployment implemented.
+
+    **Solution:** The OPCM contract was modified to split the monolithic `deploy()` function into 13 separate deployment functions, following the pattern from PR #9. Each function deploys/configures one component and passes the `DeployOutput` struct between calls.
+
+    The `deploy-rollup` tool uses `--use-split-deploy` (auto-enabled for RSK) to call these split functions via `DeployOPChain.s.sol:runSplit()`.
+
+    **Split Functions:**
+    1. `deployAddressManager`
+    2. `deployProxyAdmin`
+    3. `deployL1ERC721Bridge`
+    4. `deployOptimismPortal`
+    5. `deployETHLockbox`
+    6. `deploySystemConfig`
+    7. `deployOptimismMintableERC20Factory`
+    8. `deployDisputeGameFactory`
+    9. `deployAnchorStateRegistry`
+    10. `deployL1StandardBridge`
+    11. `deployL1CrossDomainMessenger`
+    12. `deployDelayedWETHPermissionedGame`
+    13. `setAndInitializeProxyImplementations`
+
+    **Usage:**
+    ```bash
+    # Auto-enabled for RSK testnet (chain ID 31)
+    ./deploy-rollup --l1-chain-id 31 ...
+
+    # Explicitly enable for other chains
+    ./deploy-rollup --use-split-deploy ...
+    ```
+
 ---
 
 ## Files Modified
@@ -249,3 +344,11 @@ See [docs/BRIDGE_TEST_RESULTS.md](docs/BRIDGE_TEST_RESULTS.md) for detailed test
 3. **Fork Configuration**: Monitor for any issues with disabled forks; may need adjustment for specific features
 4. **Testing**: ~~Comprehensive testing of deposit/withdrawal flows with RSK L1~~ Deposit flow tested ✓
 5. **Withdrawal Testing**: Test withdrawal flow (L2 → L1) with RSK L1
+6. **RSK Testnet Deployment**: Now supported on public RSK testnet with 6.8M block gas limit using:
+   - `--use-split-deploy` - Splits OPCM deployment into 13 separate transactions
+   - `--skip-fault-proofs` - Skips 4 contracts that individually exceed 6.8M gas
+   - Both flags are auto-enabled for L1 chain ID 31 (RSK testnet)
+7. **Re-enabling Fault Proofs**: When RSK increases block gas limits to ≥10M, disable the workarounds with:
+   ```bash
+   ./deploy-rollup --l1-chain-id 31 --skip-fault-proofs=false
+   ```

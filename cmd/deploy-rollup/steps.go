@@ -17,6 +17,44 @@ const (
 	OPStackSupport = "0x0000000000000000000000000000000000000009000000000000000000000000"
 )
 
+// buildContracts runs the contract build step with the appropriate Foundry profile
+func (r *Runner) buildContracts(ctx context.Context, logger *StepLogger) error {
+	contractsDir := r.cfg.ContractsDir()
+
+	// Build environment with optional FOUNDRY_PROFILE
+	env := os.Environ()
+	if r.cfg.FoundryProfile != "" {
+		env = append(env, "FOUNDRY_PROFILE="+r.cfg.FoundryProfile)
+		logger.Printf("Using Foundry profile: %s\n", r.cfg.FoundryProfile)
+	}
+
+	// Run: just clean
+	logger.Printf("Running: just clean\n")
+	cleanCmd := exec.CommandContext(ctx, "just", "clean")
+	cleanCmd.Dir = contractsDir
+	cleanCmd.Env = env
+	cleanCmd.Stdout = logger
+	cleanCmd.Stderr = logger
+	if err := cleanCmd.Run(); err != nil {
+		// Clean might fail if files don't exist, which is fine
+		logger.Printf("Warning: just clean returned error (continuing): %v\n", err)
+	}
+
+	// Run: just forge-build (skips lint-fix which can be slow)
+	logger.Printf("Running: just forge-build\n")
+	buildCmd := exec.CommandContext(ctx, "just", "forge-build")
+	buildCmd.Dir = contractsDir
+	buildCmd.Env = env
+	buildCmd.Stdout = logger
+	buildCmd.Stderr = logger
+	if err := buildCmd.Run(); err != nil {
+		return fmt.Errorf("just forge-build failed: %w", err)
+	}
+
+	logger.Printf("Contract build completed successfully\n")
+	return nil
+}
+
 // computeBatchInboxAddress computes the batch inbox address for a given L2 chain ID
 // The batch inbox address is deterministically computed from the chain ID
 // Format: 0x00 + keccak256("optimism.batch_inbox_address" + chainID)[12:]
@@ -120,7 +158,7 @@ func (r *Runner) deploySuperchain(ctx context.Context, logger *StepLogger) error
 	}
 
 	// Parse broadcast to extract addresses
-	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir)
+	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir, result.SigName)
 	if err != nil {
 		logger.Printf("Warning: failed to parse broadcast: %v\n", err)
 		logger.Printf("Will try to extract addresses from script output...\n")
@@ -129,7 +167,15 @@ func (r *Runner) deploySuperchain(ctx context.Context, logger *StepLogger) error
 	// Extract addresses with order awareness (for Proxy contracts)
 	proxyAdmin, proxies, impls := extractSuperchainAddresses(broadcast)
 
-	logger.Printf("\nDeployed contracts:\n")
+	// Parse script output for implementation addresses (more reliable than broadcast)
+	// The == Return == section contains the DeploySuperchainOutput struct with all addresses
+	outputAddrs := ParseScriptOutput(result.Output)
+	logger.Printf("\nAddresses from script output:\n")
+	for name, addr := range outputAddrs {
+		logger.Printf("  %s: %s\n", name, addr)
+	}
+
+	logger.Printf("\nDeployed contracts from broadcast:\n")
 	logger.Printf("  ProxyAdmin: %s\n", proxyAdmin)
 	for i, proxy := range proxies {
 		logger.Printf("  Proxy[%d]: %s\n", i, proxy)
@@ -152,12 +198,35 @@ func (r *Runner) deploySuperchain(ctx context.Context, logger *StepLogger) error
 		protocolVersionsProxy = proxies[1]
 	}
 
+	// Use script output for implementation addresses if available
+	// Fall back to broadcast-extracted addresses
+	superchainConfigImpl := impls["SuperchainConfig"]
+	if addr, ok := outputAddrs["superchainConfigImpl"]; ok && addr != "" {
+		superchainConfigImpl = addr
+	}
+
+	protocolVersionsImpl := impls["ProtocolVersions"]
+	if addr, ok := outputAddrs["protocolVersionsImpl"]; ok && addr != "" {
+		protocolVersionsImpl = addr
+	}
+
+	// Also use script output for proxies if available
+	if addr, ok := outputAddrs["superchainProxyAdmin"]; ok && addr != "" && proxyAdmin == "" {
+		proxyAdmin = addr
+	}
+	if addr, ok := outputAddrs["superchainConfigProxy"]; ok && addr != "" && superchainConfigProxy == "" {
+		superchainConfigProxy = addr
+	}
+	if addr, ok := outputAddrs["protocolVersionsProxy"]; ok && addr != "" && protocolVersionsProxy == "" {
+		protocolVersionsProxy = addr
+	}
+
 	// Update state with deployed addresses
 	r.state.SetSuperchainAddresses(&SuperchainAddresses{
 		SuperchainProxyAdmin:  proxyAdmin,
-		SuperchainConfigImpl:  impls["SuperchainConfig"],
+		SuperchainConfigImpl:  superchainConfigImpl,
 		SuperchainConfigProxy: superchainConfigProxy,
-		ProtocolVersionsImpl:  impls["ProtocolVersions"],
+		ProtocolVersionsImpl:  protocolVersionsImpl,
 		ProtocolVersionsProxy: protocolVersionsProxy,
 	})
 
@@ -198,11 +267,17 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 	// - superchainProxyAdmin: address
 	// - l1ProxyAdminOwner: address
 	// - challenger: address
+	// - skipFaultProofs: bool (RSK compatibility - skip large contracts)
+
+	// Log if skipFaultProofs is enabled
+	if r.cfg.SkipFaultProofs {
+		logger.Printf("SkipFaultProofs enabled: will skip deploying OptimismPortalInterop, FaultDisputeGame, PermissionedDisputeGame, OPCMStandardValidator\n")
+	}
 
 	// Use cast abi-encode to encode the struct
 	abiEncodeCmd := exec.CommandContext(ctx, "cast", "abi-encode",
-		"f((uint256,uint256,uint256,uint256,uint256,uint256,bytes32,uint256,uint256,uint256,uint256,address,address,address,address,address))",
-		fmt.Sprintf("(%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s)",
+		"f((uint256,uint256,uint256,uint256,uint256,uint256,bytes32,uint256,uint256,uint256,uint256,address,address,address,address,address,bool))",
+		fmt.Sprintf("(%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s,%t)",
 			604800, // withdrawalDelaySeconds (7 days)
 			126000, // minProposalSizeBytes
 			86400,  // challengePeriodSeconds (1 day)
@@ -217,8 +292,9 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 			r.state.Superchain.SuperchainConfigProxy,
 			r.state.Superchain.ProtocolVersionsProxy,
 			r.state.Superchain.SuperchainProxyAdmin,
-			r.cfg.EOAAddress, // l1ProxyAdminOwner
-			r.cfg.Challenger, // challenger
+			r.cfg.EOAAddress,      // l1ProxyAdminOwner
+			r.cfg.Challenger,      // challenger
+			r.cfg.SkipFaultProofs, // skipFaultProofs (RSK compatibility)
 		),
 	)
 	encodedInputBytes, err := abiEncodeCmd.Output()
@@ -240,7 +316,7 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 	}
 
 	// Parse broadcast to extract addresses
-	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir)
+	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir, result.SigName)
 	if err != nil {
 		logger.Printf("Warning: failed to parse broadcast: %v\n", err)
 	}
@@ -250,30 +326,60 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 		return fmt.Errorf("failed to extract addresses: %w", err)
 	}
 
-	logger.Printf("\nDeployed implementation contracts:\n")
+	// Parse script output for implementation addresses (more reliable than broadcast)
+	// The == Logs == section contains "Running chain assertions on the X implementation at 0x..."
+	// The == Return == section contains the DeployImplementationsOutput struct
+	outputAddrs := ParseScriptOutput(result.Output)
+	logger.Printf("\nAddresses from script output:\n")
+	for name, addr := range outputAddrs {
+		logger.Printf("  %s: %s\n", name, addr)
+	}
+
+	logger.Printf("\nDeployed implementation contracts from broadcast:\n")
 	for name, addr := range addresses {
 		logger.Printf("  %s: %s\n", name, addr)
 	}
 
-	// Update state with OPCM address
-	opcmAddr := addresses["OPContractsManager"]
-	if opcmAddr == "" {
-		// Try alternate names
-		opcmAddr = addresses["OPCM"]
+	// Helper to get address preferring script output over broadcast
+	// Try multiple possible key names for each address
+	getAddr := func(keys ...string) string {
+		for _, key := range keys {
+			if addr, ok := outputAddrs[key]; ok && addr != "" {
+				return addr
+			}
+			if addr, ok := addresses[key]; ok && addr != "" {
+				return addr
+			}
+		}
+		return ""
 	}
 
+	// Update state with all implementation addresses
+	// Map script output field names to our state struct
+	// Script output uses various naming conventions
 	r.state.SetImplementationAddresses(&ImplementationAddresses{
-		OPCM:                         opcmAddr,
-		DelayedWETHImpl:              addresses["DelayedWETH"],
-		OptimismPortalImpl:           addresses["OptimismPortal2"],
-		PreimageOracleSingleton:      addresses["PreimageOracle"],
-		MipsSingleton:                addresses["MIPS"],
-		SystemConfigImpl:             addresses["SystemConfig"],
-		L1CrossDomainMessengerImpl:   addresses["L1CrossDomainMessenger"],
-		L1ERC721BridgeImpl:           addresses["L1ERC721Bridge"],
-		L1StandardBridgeImpl:         addresses["L1StandardBridge"],
-		OptimismMintableERC20Factory: addresses["OptimismMintableERC20Factory"],
-		DisputeGameFactoryImpl:       addresses["DisputeGameFactory"],
+		OPCM:                          getAddr("OPContractsManager", "opcmAddress", "OPCM"),
+		OpcmContractsContainerImpl:    getAddr("OPContractsManagerBPImplsContainerImpl", "OpcmContractsContainerImpl"),
+		OpcmGameTypeAdderImpl:         getAddr("OPContractsManagerGameTypeAdderImpl", "OpcmGameTypeAdderImpl"),
+		OpcmDeployerImpl:              getAddr("OPContractsManagerDeployerImpl", "OpcmDeployerImpl"),
+		OpcmUpgraderImpl:              getAddr("OPContractsManagerUpgraderImpl", "OpcmUpgraderImpl"),
+		OpcmInteropMigratorImpl:       getAddr("OPContractsManagerInteropMigratorImpl", "OpcmInteropMigratorImpl"),
+		OpcmStandardValidatorImpl:     getAddr("OPContractsManagerStandardValidatorStubImpl", "OPContractsManagerStandardValidatorImpl", "OpcmStandardValidatorImpl"),
+		DelayedWETHImpl:               getAddr("DelayedWETHImpl", "DelayedWETH"),
+		OptimismPortalImpl:            getAddr("OptimismPortalImpl", "OptimismPortal2", "OptimismPortal"),
+		OptimismPortalInteropImpl:     getAddr("OptimismPortalInteropImpl"),
+		EthLockboxImpl:                getAddr("ETHLockboxImpl", "ETHLockbox", "EthLockboxImpl"),
+		PreimageOracleSingleton:       getAddr("PreimageOracleSingleton", "PreimageOracle"),
+		MipsSingleton:                 getAddr("MIPSSingleton", "MIPS", "Mips"),
+		SystemConfigImpl:              getAddr("SystemConfigImpl", "SystemConfig"),
+		L1CrossDomainMessengerImpl:    getAddr("L1CrossDomainMessengerImpl", "L1CrossDomainMessenger"),
+		L1ERC721BridgeImpl:            getAddr("L1ERC721BridgeImpl", "L1ERC721Bridge"),
+		L1StandardBridgeImpl:          getAddr("L1StandardBridgeImpl", "L1StandardBridge"),
+		OptimismMintableERC20Factory:  getAddr("OptimismMintableERC20FactoryImpl", "OptimismMintableERC20Factory"),
+		DisputeGameFactoryImpl:        getAddr("DisputeGameFactoryImpl", "DisputeGameFactory"),
+		AnchorStateRegistryImpl:       getAddr("AnchorStateRegistryImpl", "AnchorStateRegistry"),
+		FaultDisputeGameV2Impl:        getAddr("FaultDisputeGameV2Impl", "FaultDisputeGameV2"),
+		PermissionedDisputeGameV2Impl: getAddr("PermissionedDisputeGameV2Impl", "PermissionedDisputeGameV2"),
 	})
 
 	logger.Printf("\nImplementations deployment complete!\n")
@@ -334,7 +440,7 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 	}
 
 	// Parse broadcast to extract addresses from the returns field
-	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir)
+	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir, result.SigName)
 	if err != nil {
 		logger.Printf("Warning: failed to parse broadcast: %v\n", err)
 		return fmt.Errorf("failed to parse broadcast: %w", err)
@@ -370,6 +476,101 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 	})
 
 	logger.Printf("\nOP Chain deployment complete!\n")
+	logger.Printf("  SystemConfigProxy: %s\n", r.state.OpChain.SystemConfigProxy)
+	logger.Printf("  OptimismPortalProxy: %s\n", r.state.OpChain.OptimismPortalProxy)
+
+	return nil
+}
+
+// deployOPChainSplit deploys the OP chain contracts using split deployment for RSK gas limit compatibility
+// This uses DeployOPChain.s.sol:runSplit which splits the monolithic deploy() into 13 separate transactions
+func (r *Runner) deployOPChainSplit(ctx context.Context, logger *StepLogger) error {
+	if r.state.Implementations == nil || r.state.Implementations.OPCM == "" {
+		return fmt.Errorf("implementations not deployed yet")
+	}
+
+	logger.Printf("Deploying OP Chain contracts (split mode for RSK compatibility)...\n")
+	logger.Printf("OPCM: %s\n", r.state.Implementations.OPCM)
+	logger.Printf("L2 Chain ID: %d\n", r.cfg.L2ChainID)
+	logger.Printf("This will create 13 separate transactions to fit within RSK's 6.8M gas limit\n")
+
+	// Salt mixer is L2 chain ID as string
+	saltMixer := fmt.Sprintf("%d", r.cfg.L2ChainID)
+
+	// Run the forge script with runSplit instead of run
+	result, err := r.forge.RunScript(ctx, ForgeScriptInput{
+		Script: "scripts/deploy/DeployOPChain.s.sol:DeployOPChain",
+		Sig:    "runSplit((address,address,address,address,address,address,uint32,uint32,uint256,address,string,uint64,uint32,bytes32,uint256,uint256,uint64,uint64,bool,uint32,uint64,address,bool))",
+		SigArgs: []string{
+			fmt.Sprintf("(%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%d,%d,%s,%d,%d,%d,%d,%t,%d,%d,%s,%t)",
+				r.cfg.EOAAddress, // opChainProxyAdminOwner
+				r.cfg.EOAAddress, // systemConfigOwner
+				r.cfg.Batcher,    // batcher
+				r.cfg.EOAAddress, // unsafeBlockSigner
+				r.cfg.Proposer,   // proposer
+				r.cfg.Challenger, // challenger
+				1000000,          // basefeeScalar
+				1000000,          // blobBaseFeeScalar
+				r.cfg.L2ChainID,  // l2ChainId
+				r.state.Implementations.OPCM,
+				saltMixer,
+				30000000, // gasLimit
+				1,        // disputeGameType (CANNON)
+				"0x0000000000000000000000000000000000000000000000000000000000000001", // disputeAbsolutePrestate (test value)
+				73,                                       // disputeMaxGameDepth
+				30,                                       // disputeSplitDepth
+				10800,                                    // disputeClockExtension (3 hours in seconds)
+				302400,                                   // disputeMaxClockDuration (3.5 days in seconds)
+				false,                                    // allowCustomDisputeParameters
+				0,                                        // operatorFeeScalar
+				0,                                        // operatorFeeConstant
+				r.state.Superchain.SuperchainConfigProxy, // superchainConfig
+				false,                                    // useCustomGasToken
+			),
+		},
+	}, logger)
+
+	if err != nil {
+		return err
+	}
+
+	// Parse broadcast to extract addresses from the returns field
+	broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir, result.SigName)
+	if err != nil {
+		logger.Printf("Warning: failed to parse broadcast: %v\n", err)
+		return fmt.Errorf("failed to parse broadcast: %w", err)
+	}
+
+	// Use the new extraction function that parses the returns tuple
+	addresses, err := ExtractOPChainAddressesFromReturns(broadcast)
+	if err != nil {
+		return fmt.Errorf("failed to extract addresses from returns: %w", err)
+	}
+
+	logger.Printf("\nDeployed OP Chain contracts (split mode):\n")
+	for name, addr := range addresses {
+		logger.Printf("  %s: %s\n", name, addr)
+	}
+
+	// Update state with OP chain addresses
+	r.state.SetOpChainAddresses(&OpChainAddresses{
+		ProxyAdmin:                   addresses["ProxyAdmin"],
+		AddressManager:               addresses["AddressManager"],
+		L1ERC721BridgeProxy:          addresses["L1ERC721BridgeProxy"],
+		SystemConfigProxy:            addresses["SystemConfigProxy"],
+		OptimismMintableERC20Factory: addresses["OptimismMintableERC20FactoryProxy"],
+		L1StandardBridgeProxy:        addresses["L1StandardBridgeProxy"],
+		L1CrossDomainMessengerProxy:  addresses["L1CrossDomainMessengerProxy"],
+		OptimismPortalProxy:          addresses["OptimismPortalProxy"],
+		EthLockboxProxy:              addresses["EthLockboxProxy"],
+		DisputeGameFactoryProxy:      addresses["DisputeGameFactoryProxy"],
+		AnchorStateRegistryProxy:     addresses["AnchorStateRegistryProxy"],
+		FaultDisputeGame:             addresses["FaultDisputeGame"],
+		PermissionedDisputeGame:      addresses["PermissionedDisputeGame"],
+		DelayedWETHPermissionedProxy: addresses["DelayedWETHPermissionedGameProxy"],
+	})
+
+	logger.Printf("\nOP Chain deployment (split mode) complete!\n")
 	logger.Printf("  SystemConfigProxy: %s\n", r.state.OpChain.SystemConfigProxy)
 	logger.Printf("  OptimismPortalProxy: %s\n", r.state.OpChain.OptimismPortalProxy)
 
@@ -774,7 +975,7 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 	deployConfig := map[string]interface{}{
 		"l1ChainID":                                r.cfg.L1ChainID,
 		"l2ChainID":                                r.cfg.L2ChainID,
-		"l1BlockTime":                              12,
+		"l1BlockTime":                              r.cfg.L1BlockTime,
 		"l2BlockTime":                              2,
 		"maxSequencerDrift":                        600,
 		"sequencerWindowSize":                      3600,

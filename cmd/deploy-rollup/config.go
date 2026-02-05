@@ -14,9 +14,10 @@ import (
 // Config holds all configuration for the deployment process
 type Config struct {
 	// Chain configuration
-	L1ChainID int
-	L2ChainID int
-	RPCURL    string
+	L1ChainID   int
+	L2ChainID   int
+	L1BlockTime int
+	RPCURL      string
 
 	// Credentials
 	PrivateKey string
@@ -41,9 +42,12 @@ type Config struct {
 	MinBalance       string
 
 	// Options
-	DeployCREATE2 bool
-	Verbose       bool
-	ForceRedeploy bool
+	DeployCREATE2   bool
+	Verbose         bool
+	ForceRedeploy   bool
+	FoundryProfile  string // Foundry profile for contract compilation (e.g., "rsk")
+	UseSplitDeploy  bool   // Use split deployment for RSK compatibility
+	SkipFaultProofs bool   // Skip deploying large fault proof contracts (RSK compatibility)
 
 	// Internal
 	masterLogFile *os.File
@@ -78,11 +82,12 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 	}
 
 	cfg := &Config{
-		L1ChainID:  cliCtx.Int("l1-chain-id"),
-		L2ChainID:  cliCtx.Int("l2-chain-id"),
-		RPCURL:     rpcURL,
-		PrivateKey: privateKey,
-		EOAAddress: eoaAddress,
+		L1ChainID:   cliCtx.Int("l1-chain-id"),
+		L2ChainID:   cliCtx.Int("l2-chain-id"),
+		L1BlockTime: cliCtx.Int("l1-block-time"),
+		RPCURL:      rpcURL,
+		PrivateKey:  privateKey,
+		EOAAddress:  eoaAddress,
 
 		// Role addresses default to EOA
 		SuperchainProxyAdminOwner: getOrDefault(cliCtx.String("superchain-proxy-admin-owner"), eoaAddress),
@@ -101,9 +106,25 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		FundAmount:       cliCtx.String("fund-amount"),
 		MinBalance:       cliCtx.String("min-balance"),
 
-		DeployCREATE2: cliCtx.Bool("deploy-create2"),
-		Verbose:       cliCtx.Bool("verbose"),
-		ForceRedeploy: cliCtx.Bool("force-redeploy"),
+		DeployCREATE2:   cliCtx.Bool("deploy-create2"),
+		Verbose:         cliCtx.Bool("verbose"),
+		ForceRedeploy:   cliCtx.Bool("force-redeploy"),
+		FoundryProfile:  cliCtx.String("foundry-profile"),
+		UseSplitDeploy:  cliCtx.Bool("use-split-deploy"),
+		SkipFaultProofs: cliCtx.Bool("skip-fault-proofs"),
+	}
+
+	// Auto-detect RSK testnet (chain ID 31) and set appropriate defaults
+	if cfg.L1ChainID == 31 {
+		if cfg.FoundryProfile == "" {
+			cfg.FoundryProfile = "rsk"
+		}
+		if !cliCtx.IsSet("use-split-deploy") {
+			cfg.UseSplitDeploy = true
+		}
+		if !cliCtx.IsSet("skip-fault-proofs") {
+			cfg.SkipFaultProofs = true
+		}
 	}
 
 	return cfg, nil
@@ -185,6 +206,7 @@ func (c *Config) InitMasterLog() error {
 	c.LogToMaster("=== Deploy Rollup started at %s ===", time.Now().Format(time.RFC3339))
 	c.LogToMaster("L1_CHAIN_ID: %d", c.L1ChainID)
 	c.LogToMaster("L2_CHAIN_ID: %d", c.L2ChainID)
+	c.LogToMaster("L1_BLOCK_TIME: %d", c.L1BlockTime)
 	c.LogToMaster("RPC_URL: %s", c.RPCURL)
 	c.LogToMaster("EOA_ADDRESS: %s", c.EOAAddress)
 	c.LogToMaster("")

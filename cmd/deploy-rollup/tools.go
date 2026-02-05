@@ -81,6 +81,12 @@ var requiredTools = []ToolInfo{
 		VersionArgs: []string{"--version"},
 		InstallURL:  "https://book.getfoundry.sh/getting-started/installation",
 	},
+	{
+		Name:        "just",
+		Command:     "just",
+		VersionArgs: []string{"--version"},
+		InstallURL:  "https://just.systems/",
+	},
 }
 
 // findTool looks for a tool in PATH and common locations

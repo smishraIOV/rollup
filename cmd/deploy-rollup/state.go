@@ -41,17 +41,28 @@ type SuperchainAddresses struct {
 
 // ImplementationAddresses holds the addresses from implementation deployment
 type ImplementationAddresses struct {
-	OPCM                         string `json:"opcm"`
-	DelayedWETHImpl              string `json:"delayedWETHImpl,omitempty"`
-	OptimismPortalImpl           string `json:"optimismPortalImpl,omitempty"`
-	PreimageOracleSingleton      string `json:"preimageOracleSingleton,omitempty"`
-	MipsSingleton                string `json:"mipsSingleton,omitempty"`
-	SystemConfigImpl             string `json:"systemConfigImpl,omitempty"`
-	L1CrossDomainMessengerImpl   string `json:"l1CrossDomainMessengerImpl,omitempty"`
-	L1ERC721BridgeImpl           string `json:"l1ERC721BridgeImpl,omitempty"`
-	L1StandardBridgeImpl         string `json:"l1StandardBridgeImpl,omitempty"`
-	OptimismMintableERC20Factory string `json:"optimismMintableERC20FactoryImpl,omitempty"`
-	DisputeGameFactoryImpl       string `json:"disputeGameFactoryImpl,omitempty"`
+	OPCM                          string `json:"opcm"`
+	OpcmContractsContainerImpl    string `json:"opcmContractsContainerImpl,omitempty"`
+	OpcmGameTypeAdderImpl         string `json:"opcmGameTypeAdderImpl,omitempty"`
+	OpcmDeployerImpl              string `json:"opcmDeployerImpl,omitempty"`
+	OpcmUpgraderImpl              string `json:"opcmUpgraderImpl,omitempty"`
+	OpcmInteropMigratorImpl       string `json:"opcmInteropMigratorImpl,omitempty"`
+	OpcmStandardValidatorImpl     string `json:"opcmStandardValidatorImpl,omitempty"`
+	DelayedWETHImpl               string `json:"delayedWETHImpl,omitempty"`
+	OptimismPortalImpl            string `json:"optimismPortalImpl,omitempty"`
+	OptimismPortalInteropImpl     string `json:"optimismPortalInteropImpl,omitempty"`
+	EthLockboxImpl                string `json:"ethLockboxImpl,omitempty"`
+	PreimageOracleSingleton       string `json:"preimageOracleSingleton,omitempty"`
+	MipsSingleton                 string `json:"mipsSingleton,omitempty"`
+	SystemConfigImpl              string `json:"systemConfigImpl,omitempty"`
+	L1CrossDomainMessengerImpl    string `json:"l1CrossDomainMessengerImpl,omitempty"`
+	L1ERC721BridgeImpl            string `json:"l1ERC721BridgeImpl,omitempty"`
+	L1StandardBridgeImpl          string `json:"l1StandardBridgeImpl,omitempty"`
+	OptimismMintableERC20Factory  string `json:"optimismMintableERC20FactoryImpl,omitempty"`
+	DisputeGameFactoryImpl        string `json:"disputeGameFactoryImpl,omitempty"`
+	AnchorStateRegistryImpl       string `json:"anchorStateRegistryImpl,omitempty"`
+	FaultDisputeGameV2Impl        string `json:"faultDisputeGameV2Impl,omitempty"`
+	PermissionedDisputeGameV2Impl string `json:"permissionedDisputeGameV2Impl,omitempty"`
 }
 
 // OpChainAddresses holds the addresses from OP chain deployment

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -44,6 +45,7 @@ type ForgeScriptResult struct {
 	Success      bool
 	Output       string
 	BroadcastDir string
+	SigName      string // Function name from signature (e.g., "run", "runSplit")
 	Duration     time.Duration
 }
 
@@ -94,9 +96,18 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 	err := cmd.Run()
 	duration := time.Since(startTime)
 
+	// Extract function name from signature (e.g., "runSplit(...)" -> "runSplit")
+	sigName := "run" // default
+	if input.Sig != "" {
+		if idx := strings.Index(input.Sig, "("); idx > 0 {
+			sigName = input.Sig[:idx]
+		}
+	}
+
 	result := &ForgeScriptResult{
 		Success:  err == nil,
 		Output:   outputBuffer.String(),
+		SigName:  sigName,
 		Duration: duration,
 	}
 
@@ -258,21 +269,28 @@ func (f *ForgeExecutor) findBroadcastDir(scriptPath string) string {
 	return filepath.Join(f.cfg.BroadcastDir(), scriptName, fmt.Sprintf("%d", f.cfg.L1ChainID))
 }
 
-// ParseBroadcastJSON parses the latest broadcast JSON to extract deployed addresses
-func (f *ForgeExecutor) ParseBroadcastJSON(broadcastDir string) (map[string]interface{}, error) {
-	// Try run-latest.json first (the default)
-	broadcastPath := filepath.Join(broadcastDir, "run-latest.json")
+// ParseBroadcastJSON parses the latest broadcast JSON to extract deployed addresses.
+// sigName is the function name from the signature (e.g., "run", "runSplit") -
+// Forge creates broadcast files named {sigName}-latest.json
+func (f *ForgeExecutor) ParseBroadcastJSON(broadcastDir string, sigName string) (map[string]interface{}, error) {
+	// Default to "run" if sigName is empty
+	if sigName == "" {
+		sigName = "run"
+	}
+
+	// Try {sigName}-latest.json first (e.g., runSplit-latest.json)
+	broadcastPath := filepath.Join(broadcastDir, fmt.Sprintf("%s-latest.json", sigName))
 
 	if _, err := os.Stat(broadcastPath); os.IsNotExist(err) {
-		// run-latest.json doesn't exist, look for any *-latest.json file
-		// This handles cases like runWithBytes-latest.json when using custom signatures
+		// Specific broadcast file doesn't exist, look for any *-latest.json file
+		// This handles edge cases where the expected file name doesn't match
 		matches, globErr := filepath.Glob(filepath.Join(broadcastDir, "*-latest.json"))
 		if globErr != nil {
 			return nil, fmt.Errorf("failed to glob broadcast files: %w", globErr)
 		}
 
 		if len(matches) == 0 {
-			return nil, fmt.Errorf("no broadcast files found in %s", broadcastDir)
+			return nil, fmt.Errorf("no broadcast files found in %s (expected %s-latest.json)", broadcastDir, sigName)
 		}
 
 		// If multiple matches, use the most recently modified one
@@ -335,6 +353,7 @@ func ExtractContractAddress(broadcast map[string]interface{}, contractName strin
 }
 
 // ExtractAllContractAddresses extracts all deployed contract addresses from broadcast JSON
+// This handles both direct CREATE/CREATE2 transactions and contracts deployed via OPCM internal calls
 func ExtractAllContractAddresses(broadcast map[string]interface{}) (map[string]string, error) {
 	addresses := make(map[string]string)
 
@@ -350,19 +369,100 @@ func ExtractAllContractAddresses(broadcast map[string]interface{}) (map[string]s
 		}
 
 		txType, _ := txMap["transactionType"].(string)
-		if txType != "CREATE" && txType != "CREATE2" {
-			continue
+
+		// Handle direct CREATE/CREATE2 transactions
+		if txType == "CREATE" || txType == "CREATE2" {
+			name, _ := txMap["contractName"].(string)
+			addr, _ := txMap["contractAddress"].(string)
+
+			if name != "" && addr != "" {
+				addresses[name] = addr
+			}
 		}
 
-		name, _ := txMap["contractName"].(string)
-		addr, _ := txMap["contractAddress"].(string)
+		// Handle OPCM-style deployments where contracts are in additionalContracts
+		// The function name tells us what logical contract was deployed
+		if txType == "CALL" {
+			funcName, _ := txMap["function"].(string)
+			additionalContracts, ok := txMap["additionalContracts"].([]interface{})
+			if !ok || len(additionalContracts) == 0 {
+				continue
+			}
 
-		if name != "" && addr != "" {
-			addresses[name] = addr
+			// Map function names to logical contract names
+			// OPCM deploys all proxies as "Proxy" contracts, so we need to infer the name from the function
+			logicalName := mapOPCMFunctionToContractName(funcName)
+			if logicalName == "" {
+				// If we can't map the function, use the actual contract name from the first additional contract
+				for _, ac := range additionalContracts {
+					acMap, ok := ac.(map[string]interface{})
+					if !ok {
+						continue
+					}
+					name, _ := acMap["contractName"].(string)
+					addr, _ := acMap["address"].(string)
+					if name != "" && addr != "" {
+						addresses[name] = addr
+					}
+				}
+				continue
+			}
+
+			// Get the address from the first additional contract (the main deployed contract)
+			for _, ac := range additionalContracts {
+				acMap, ok := ac.(map[string]interface{})
+				if !ok {
+					continue
+				}
+				addr, _ := acMap["address"].(string)
+				if addr != "" {
+					addresses[logicalName] = addr
+					break // Only take the first one for the logical name
+				}
+			}
 		}
 	}
 
 	return addresses, nil
+}
+
+// mapOPCMFunctionToContractName maps OPCM deploy function names to logical contract names
+func mapOPCMFunctionToContractName(funcName string) string {
+	// Function signatures look like "deployOptimismPortal(((address,...),...))"
+	// We extract the function name prefix to determine the contract type
+
+	switch {
+	case strings.HasPrefix(funcName, "deployAddressManager"):
+		return "AddressManager"
+	case strings.HasPrefix(funcName, "deployProxyAdmin"):
+		return "ProxyAdmin"
+	case strings.HasPrefix(funcName, "deployL1ERC721Bridge"):
+		return "L1ERC721BridgeProxy"
+	case strings.HasPrefix(funcName, "deployOptimismPortal"):
+		return "OptimismPortalProxy"
+	case strings.HasPrefix(funcName, "deployETHLockbox"):
+		return "ETHLockboxProxy"
+	case strings.HasPrefix(funcName, "deploySystemConfig"):
+		return "SystemConfigProxy"
+	case strings.HasPrefix(funcName, "deployOptimismMintableERC20Factory"):
+		return "OptimismMintableERC20FactoryProxy"
+	case strings.HasPrefix(funcName, "deployL1StandardBridge"):
+		return "L1StandardBridgeProxy"
+	case strings.HasPrefix(funcName, "deployL1CrossDomainMessenger"):
+		return "L1CrossDomainMessengerProxy"
+	case strings.HasPrefix(funcName, "deployDisputeGameFactory"):
+		return "DisputeGameFactoryProxy"
+	case strings.HasPrefix(funcName, "deployDelayedWETH"):
+		return "DelayedWETHProxy"
+	case strings.HasPrefix(funcName, "deployAnchorStateRegistry"):
+		return "AnchorStateRegistryProxy"
+	case strings.HasPrefix(funcName, "deployPermissionedDisputeGame"):
+		return "PermissionedDisputeGame"
+	case strings.HasPrefix(funcName, "deployFaultDisputeGame"):
+		return "FaultDisputeGame"
+	default:
+		return ""
+	}
 }
 
 // ExtractOPChainAddressesFromReturns extracts OP Chain addresses from the broadcast returns field
@@ -438,6 +538,96 @@ func ExtractOPChainAddressesFromReturns(broadcast map[string]interface{}) (map[s
 	}
 
 	return addresses, nil
+}
+
+// ParseScriptOutput extracts contract addresses from forge script output
+// This parses both the "== Return ==" section (for struct returns) and
+// the "== Logs ==" section (for assertion log lines)
+// Similar to how op-deployer extracts addresses from forge output
+func ParseScriptOutput(output string) map[string]string {
+	addresses := make(map[string]string)
+
+	// Regex to match addresses (40 hex chars with 0x prefix)
+	addrRegex := regexp.MustCompile(`0x[a-fA-F0-9]{40}`)
+
+	// Parse "== Return ==" section for struct fields
+	// Format: "fieldName: 0xABC123..."
+	returnSectionRegex := regexp.MustCompile(`(?s)==\s*Return\s*==\s*\n(.*?)(?:\n\n|$)`)
+	if matches := returnSectionRegex.FindStringSubmatch(output); len(matches) > 1 {
+		returnSection := matches[1]
+
+		// Match field: address patterns like "protocolVersionsImpl: 0x1f734B89..."
+		fieldRegex := regexp.MustCompile(`(\w+):\s*(0x[a-fA-F0-9]{40})`)
+		fieldMatches := fieldRegex.FindAllStringSubmatch(returnSection, -1)
+		for _, match := range fieldMatches {
+			if len(match) == 3 {
+				fieldName := match[1]
+				addr := match[2]
+				addresses[fieldName] = addr
+			}
+		}
+	}
+
+	// Parse "== Logs ==" section for assertion lines
+	// Format: "Running chain assertions on the X implementation at 0xABC123"
+	// or: "Running chain assertions on the X at 0xABC123"
+	logSectionRegex := regexp.MustCompile(`(?s)==\s*Logs\s*==\s*\n(.*?)(?:\n\n|$)`)
+	if matches := logSectionRegex.FindStringSubmatch(output); len(matches) > 1 {
+		logSection := matches[1]
+
+		// Match assertion lines
+		assertionRegex := regexp.MustCompile(`Running chain assertions on (?:the )?(\w+)(?: implementation)? at (0x[a-fA-F0-9]{40})`)
+		assertionMatches := assertionRegex.FindAllStringSubmatch(logSection, -1)
+		for _, match := range assertionMatches {
+			if len(match) == 3 {
+				contractName := match[1]
+				addr := match[2]
+				// Store with the contract name as key
+				addresses[contractName] = addr
+			}
+		}
+	}
+
+	// Also look for labeled addresses in traces like:
+	// "VM::label(SuperchainConfigImpl: [0xb08Cc720...], "SuperchainConfigImpl")"
+	// These appear when forge labels addresses during script execution
+	labelRegex := regexp.MustCompile(`VM::label\((\w+):\s*\[(0x[a-fA-F0-9]{40})\]`)
+	labelMatches := labelRegex.FindAllStringSubmatch(output, -1)
+	for _, match := range labelMatches {
+		if len(match) == 3 {
+			labelName := match[1]
+			addr := match[2]
+			// Only add if not already present (prefer Return/Logs sections)
+			if _, exists := addresses[labelName]; !exists {
+				addresses[labelName] = addr
+			}
+		}
+	}
+
+	// Look for struct Output patterns in return section
+	// Format: "Output({ field1: 0x..., field2: 0x... })"
+	outputStructRegex := regexp.MustCompile(`Output\(\{\s*([^}]+)\s*\}\)`)
+	if matches := outputStructRegex.FindStringSubmatch(output); len(matches) > 1 {
+		structContent := matches[1]
+		// Parse comma-separated field: value pairs
+		fieldRegex := regexp.MustCompile(`(\w+):\s*(0x[a-fA-F0-9]{40})`)
+		fieldMatches := fieldRegex.FindAllStringSubmatch(structContent, -1)
+		for _, match := range fieldMatches {
+			if len(match) == 3 {
+				fieldName := match[1]
+				addr := match[2]
+				// Only add if not already present
+				if _, exists := addresses[fieldName]; !exists {
+					addresses[fieldName] = addr
+				}
+			}
+		}
+	}
+
+	// Silence unused variable warning for addrRegex
+	_ = addrRegex
+
+	return addresses
 }
 
 // DeploySuperchainInput holds configuration for superchain deployment
