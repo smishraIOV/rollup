@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth/catalyst"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
 	"github.com/ethereum/go-ethereum/log"
+	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/node"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -216,13 +217,18 @@ func runRollupNode(ctx *cli.Context) error {
 	}
 
 	// Initialize op-geth if needed
-	logStep("STEP 1/4: Initializing op-geth datadir if needed...")
+	totalSteps := 4
+	if ctx.Bool("with-batcher") {
+		totalSteps = 5
+	}
+
+	logStep(fmt.Sprintf("STEP 1/%d: Initializing op-geth datadir if needed...", totalSteps))
 	if err := initializeOpGeth(ctx, genesis); err != nil {
 		return fmt.Errorf("failed to initialize op-geth: %w", err)
 	}
 
 	// Start op-geth
-	logStep("STEP 2/4: Starting op-geth execution layer...")
+	logStep(fmt.Sprintf("STEP 2/%d: Starting op-geth execution layer...", totalSteps))
 	gethNode, err := startOpGeth(mainCtx, ctx, genesis)
 	if err != nil {
 		return fmt.Errorf("failed to start op-geth: %w", err)
@@ -235,7 +241,7 @@ func runRollupNode(ctx *cli.Context) error {
 	}()
 
 	// Wait for op-geth to be ready
-	logStep("STEP 3/4: Waiting for op-geth to be ready...")
+	logStep(fmt.Sprintf("STEP 3/%d: Waiting for op-geth to be ready...", totalSteps))
 	if err := waitForGethReady(mainCtx, ctx); err != nil {
 		return fmt.Errorf("op-geth failed to become ready: %w", err)
 	}
@@ -247,7 +253,7 @@ func runRollupNode(ctx *cli.Context) error {
 	engineEndpoint := fmt.Sprintf("http://%s:%d", ctx.String("l2-auth-addr"), ctx.Int("l2-auth-port"))
 
 	// Start op-node
-	logStep("STEP 4/4: Starting op-node consensus layer...")
+	logStep(fmt.Sprintf("STEP 4/%d: Starting op-node consensus layer...", totalSteps))
 	opNode, err := startOpNode(mainCtx, ctx, engineEndpoint, jwtPath)
 	if err != nil {
 		return fmt.Errorf("failed to start op-node: %w", err)
@@ -266,10 +272,13 @@ func runRollupNode(ctx *cli.Context) error {
 	log.Info("op-geth WebSocket RPC", "endpoint", fmt.Sprintf("ws://%s:%d", ctx.String("l2-ws-addr"), ctx.Int("l2-ws-port")))
 	log.Info("op-node RPC", "endpoint", fmt.Sprintf("http://%s:%d", ctx.String("op-node-rpc-addr"), ctx.Int("op-node-rpc-port")))
 
-	// Optionally start the batcher
+	// Optionally start the batcher (after op-node since batcher needs op-node RPC)
 	var batcherService *batcher.BatcherService
 	if ctx.Bool("with-batcher") {
-		logStep("STEP 5/5: Starting batcher...")
+		// Wait a moment for op-node RPC to be ready
+		time.Sleep(2 * time.Second)
+
+		logStep(fmt.Sprintf("STEP 5/%d: Starting batcher...", totalSteps))
 
 		batcherPrivateKey := ctx.String("batcher-private-key")
 		if batcherPrivateKey == "" {
@@ -453,6 +462,7 @@ func startOpGeth(ctx context.Context, cliCtx *cli.Context, genesis *core.Genesis
 		Genesis:     genesis,
 		NetworkId:   genesis.Config.ChainID.Uint64(),
 		StateScheme: "hash",
+		Miner:       miner.DefaultConfig,
 	}
 
 	// Create and start node
@@ -847,13 +857,14 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 		},
 
 		ThrottleConfig: batcher.ThrottleConfig{
-			ControllerType:      batcherconfig.QuadraticControllerType,
-			LowerThreshold:      3_200_000,
-			UpperThreshold:      12_800_000,
-			TxSizeLowerLimit:    150,
-			TxSizeUpperLimit:    20_000,
-			BlockSizeLowerLimit: 2_000,
-			BlockSizeUpperLimit: 130_000,
+			// Disable throttling - RSK doesn't support miner_setMaxDASize
+			ControllerType:      batcherconfig.StepControllerType,
+			LowerThreshold:      0, // 0 disables throttling
+			UpperThreshold:      0,
+			TxSizeLowerLimit:    0,
+			TxSizeUpperLimit:    0,
+			BlockSizeLowerLimit: 0,
+			BlockSizeUpperLimit: 0,
 		},
 	}
 

@@ -17,6 +17,8 @@
 !/rsk-service/**
 
 !README.md
+!/docs
+!/docs/**
 
 !gorsk
 

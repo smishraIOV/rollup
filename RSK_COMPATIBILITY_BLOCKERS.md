@@ -14,6 +14,10 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 | 6 | Genesis hash mismatch | High | Fixed[^6] | `cmd/deploy-rollup/genesis.go` |
 | 7 | Sequencer nil pointer panic | Medium | Fixed[^7] | `cmd/rollup-node/main.go` |
 | 8 | L1 chain detection | Low | Fixed[^8] | `op-service/sources/receipts_rpc.go` |
+| 9 | Batcher throttling unsupported | Medium | Fixed[^9] | `cmd/rollup-node/main.go` |
+| 10 | Miner recommit interval | Medium | Fixed[^10] | `cmd/rollup-node/main.go` |
+| 11 | eth_getBlockReceipts unsupported | Low | Workaround[^11] | op-node fallback |
+| 12 | SuggestGasPrice interface change | Low | Fixed[^12] | `gorsk/ethclient/*.go` |
 
 ---
 
@@ -135,6 +139,66 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     }
     ```
 
+[^9]: **Batcher Throttling Unsupported**
+
+    The batcher's throttling mechanism requires the `miner_setMaxDASize` RPC method, which is not available in RSK-modified op-geth.
+
+    **Root Cause:** The batcher uses throttling to dynamically adjust block building parameters based on L1 data availability costs. This requires calling `miner_setMaxDASize` on the execution layer, which RSK's op-geth doesn't implement.
+
+    **Fix:** Disable throttling by setting `LowerThreshold: 0` in the batcher's `ThrottleConfig`:
+
+    ```go
+    ThrottleConfig: batcher.ThrottleConfig{
+        ControllerType:      batcherconfig.StepControllerType,
+        LowerThreshold:      0, // 0 disables throttling
+        UpperThreshold:      0,
+        // ... other fields set to 0
+    }
+    ```
+
+[^10]: **Miner Recommit Interval**
+
+    The rollup-node experienced excessive "New payload update" logs (~50 updates in 3ms) causing a tight loop.
+
+    **Root Cause:** The `ethconfig.Config` was not setting the `Miner` field, causing `miner.Config.Recommit` to default to zero. A zero recommit interval means the miner continuously re-creates payloads without any delay.
+
+    **Fix:** Set `Miner: miner.DefaultConfig` in the ethconfig:
+
+    ```go
+    ethCfg := &ethconfig.Config{
+        // ...
+        Miner: miner.DefaultConfig,
+    }
+    ```
+
+[^11]: **eth_getBlockReceipts Unsupported**
+
+    RSK nodes don't support the `eth_getBlockReceipts` RPC method.
+
+    **Root Cause:** This is a newer Ethereum RPC method that RSK hasn't implemented. The op-node uses it for efficient receipt fetching.
+
+    **Workaround:** The op-node automatically falls back to `eth_getTransactionReceipt` (batched) when `eth_getBlockReceipts` is unavailable. This is logged as a warning but doesn't affect functionality:
+
+    ```
+    WARN failed to use selected RPC method for receipt fetching, 
+         temporarily falling back to alternatives
+         failed_method=eth_getBlockReceipts
+         fallback=eth_getTransactionReceipt (batched)
+    ```
+
+[^12]: **SuggestGasPrice Interface Change**
+
+    The `txmgr.ETHBackend` interface uses `SuggestGasTipCap` instead of `SuggestGasPrice`.
+
+    **Root Cause:** The Optimism monorepo's `txmgr.ETHBackend` interface was updated for EIP-1559 compatibility. The `gorsk` code was using the old `SuggestGasPrice` method which no longer exists on the interface.
+
+    **Fix:** Update `gorsk/ethclient/estimator.go` and `gorsk/ethclient/txmgr.go` to use `SuggestGasTipCap`:
+
+    ```go
+    // SuggestGasTipCap maps to eth_gasPrice for RSK clients
+    gasPrice, err := backend.SuggestGasTipCap(ctx)
+    ```
+
 ---
 
 ## Files Modified
@@ -152,7 +216,29 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 - `genesis.go` - Consistent genesis hash computation
 
 ### cmd/rollup-node/
-- `main.go` - ConfigPersistence fix, batcher integration
+- `main.go` - ConfigPersistence fix, batcher integration, miner config, throttling disabled
+
+### gorsk/ethclient/
+- `estimator.go` - Use SuggestGasTipCap for RSK gas estimation
+- `txmgr.go` - Use SuggestGasTipCap for deployer gas estimation
+
+---
+
+## Verified Functionality
+
+### RBTC Bridge (L1 → L2) - TESTED ✓
+
+Successfully tested bridging RBTC from RSK (L1) to the OP Chain rollup (L2) on February 5, 2026.
+
+**Test Results:**
+- Sent 0.01 RBTC to OptimismPortal on L1
+- L1 transaction confirmed in block #25,829
+- Deposit successfully derived and executed on L2
+- L2 balance increased by exactly 0.01 RBTC
+
+See [docs/BRIDGE_TEST_RESULTS.md](docs/BRIDGE_TEST_RESULTS.md) for detailed test documentation.
+
+**Bridge Tool:** `cmd/bridge-test/main.go` - Automated bridge testing utility
 
 ---
 
@@ -161,4 +247,5 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 1. **Receipt Root Validation**: Implement proper RSK trie validation using `gorsk` instead of skipping
 2. **Trusted L1 RPC**: Until receipt validation is fixed, only use trusted L1 RPC endpoints
 3. **Fork Configuration**: Monitor for any issues with disabled forks; may need adjustment for specific features
-4. **Testing**: Comprehensive testing of deposit/withdrawal flows with RSK L1
+4. **Testing**: ~~Comprehensive testing of deposit/withdrawal flows with RSK L1~~ Deposit flow tested ✓
+5. **Withdrawal Testing**: Test withdrawal flow (L2 → L1) with RSK L1
