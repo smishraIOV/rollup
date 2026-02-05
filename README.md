@@ -1,234 +1,403 @@
-# Rollup Node
+# OP Stack Rollup on RSK
 
-A unified rollup node that combines [op-geth](https://github.com/ethereum-optimism/op-geth) (execution layer) and [op-node](https://github.com/ethereum-optimism/optimism/tree/develop/op-node) (consensus layer) into a single binary, simplifying deployment and operation of Optimism-style rollups.
+A complete solution for deploying and running Optimism-style rollups using RSK as the L1 chain. This repository provides:
 
-## Overview
+- **`deploy-rollup`**: A Go CLI tool for deploying OP Stack contracts to RSK
+- **`rollup-node`**: A unified binary that runs both execution (op-geth) and consensus (op-node) layers
+- **`op-geth/rsk`**: RSK-specific trie and RLP validation using the gorsk library
 
-This repository provides:
+## Table of Contents
 
-- **`rollup-node`**: A unified binary that runs both execution and consensus layers together
-- **`run_setup.sh`**: Automated setup script for deploying rollup networks using [op-deployer](https://github.com/ethereum-optimism/optimism/tree/develop/op-deployer)
+- [Prerequisites](#prerequisites)
+- [Quick Start](#quick-start)
+- [Deployment](#deployment)
+- [Running the Rollup](#running-the-rollup)
+- [Testing](#testing)
+- [Endpoints Reference](#endpoints-reference)
+- [Troubleshooting](#troubleshooting)
+- [RSK Compatibility](#rsk-compatibility)
 
 ## Prerequisites
 
+### Required Software
+
 - **Go** 1.23+ ([install](https://go.dev/doc/install))
-- **Foundry** ([install](https://book.getfoundry.sh/getting-started/installation)) - for building contracts
-- **just** ([install](https://github.com/casey/just#installation)) - command runner for build automation
-- Access to an L1 RPC endpoint (e.g., RSK, Ethereum)
+- **Foundry** ([install](https://book.getfoundry.sh/getting-started/installation)) - `forge` and `cast` must be in PATH
+- **just** ([install](https://github.com/casey/just#installation)) - for building contracts (optional)
 
-## Installation
+### Network Requirements
 
-### Clone the Repository
+- Access to an RSK node (testnet or regtest):
+  - RSK Testnet: `https://public-node.testnet.rsk.co`
+  - RSK Regtest: `http://localhost:4444` (local node)
+- Funded account with RBTC for deployment and operations (at least 5 RBTC recommended)
+
+### Clone and Initialize
 
 ```bash
 git clone <repository-url>
 cd rollup
-```
-
-### Initialize Submodules
-
-This repository uses Git submodules for `op-geth` and `optimism`. Initialize them with:
-
-```bash
 git submodule update --init --depth 1
 ```
 
 ## Quick Start
 
-### 1. Build the Rollup Node
+### 1. Build the Tools
 
 ```bash
+# Build deploy-rollup
+go build -o bin/deploy-rollup ./cmd/deploy-rollup
+
+# Build rollup-node
 go build -o bin/rollup-node ./cmd/rollup-node
 ```
 
-### 2. Deploy a Rollup Network
-
-Use the setup script to deploy a new rollup network:
+### 2. Deploy to RSK Testnet
 
 ```bash
-export L1_CHAIN_ID=31          # L1 chain ID (e.g., RSK Testnet)
-export L2_CHAIN_ID=100005      # L2 chain ID
-export RPC_URL=http://localhost:4444  # L1 RPC endpoint
-export PRIVATE_KEY=0x...       # Private key for deployment
-export EOA_ADDRESS=0x...       # EOA address matching private key
-
-./run_setup.sh
+./bin/deploy-rollup \
+  --l1-chain-id 31 \
+  --l2-chain-id 93111 \
+  --rpc-url https://public-node.testnet.rsk.co \
+  --private-key $PRIVATE_KEY \
+  --eoa-address $EOA_ADDRESS
 ```
 
-The script will:
-
-1. Build op-deployer and op-geth
-2. Initialize the rollup configuration
-3. Deploy contracts to L1
-4. Generate genesis and rollup configuration files
-5. Initialize op-geth data directory
-
-Output is saved to a timestamped directory: `{L1_CHAIN_ID}_{DATE}_{L2_CHAIN_ID}/`
-
-### 3. Run the Rollup Node
-
-After setup, run the rollup node using the generated configuration files:
+### 3. Run the Rollup
 
 ```bash
 ./bin/rollup-node \
-  --l1-rpc $RPC_URL \
-  --rollup-config <path_to_rollup_config_file> \
-  --genesis <path_to_genesis_config_file> \
-  --datadir <path_to_geth_data_dir> \
-  --jwt-secret <path_to_token_file>
+  --l1-rpc=https://public-node.testnet.rsk.co \
+  --l1-chain-config=./31_*_93111/l1-chainconfig.json \
+  --rollup-config=./31_*_93111/rollup.json \
+  --genesis=./31_*_93111/genesis.json \
+  --datadir=./31_*_93111/op-geth-data \
+  --jwt-secret=./jwt.txt \
+  --sequencer \
+  --with-batcher \
+  --batcher-private-key=$BATCHER_KEY
 ```
 
-For example:
+## Deployment
+
+The `deploy-rollup` tool deploys the complete OP Stack contract suite in 6 steps:
+
+1. **Deploy Superchain** - SuperchainConfig, ProtocolVersions, ProxyAdmin
+2. **Deploy Implementations** - All implementation contracts including OPCM
+3. **Deploy OP Chain** - All proxy contracts via OPCM
+4. **Generate L2 Allocs** - L2 genesis allocations
+5. **Generate Genesis** - genesis.json and rollup.json configuration
+6. **Extract Configs** - Output configuration files
+
+### RSK-Specific Flags (Auto-Enabled)
+
+| Flag | Description | Auto-Enabled |
+|------|-------------|--------------|
+| `--use-split-deploy` | Splits OPCM deployment into 13 transactions | RSK chain ID 31 |
+| `--skip-fault-proofs` | Skips large contracts exceeding 6.8M gas | RSK chain ID 31 |
+
+These flags are automatically enabled for RSK testnet (chain ID 31) due to its 6.8M block gas limit.
+
+### Full Example (RSK Testnet)
+
+```bash
+./bin/deploy-rollup \
+  --l1-chain-id 31 \
+  --l2-chain-id 93111 \
+  --rpc-url https://public-node.testnet.rsk.co \
+  --private-key $PRIVATE_KEY \
+  --eoa-address $EOA_ADDRESS \
+  --verbose
+```
+
+### Full Example (RSK Regtest)
+
+```bash
+./bin/deploy-rollup \
+  --l1-chain-id 33 \
+  --l2-chain-id 200133 \
+  --rpc-url http://localhost:4444 \
+  --private-key $PRIVATE_KEY \
+  --eoa-address $EOA_ADDRESS \
+  --deploy-create2 \
+  --verbose
+```
+
+Use `--deploy-create2` for private networks (regtest) that don't have the CREATE2 factory pre-deployed.
+
+### Output Files
+
+After deployment, a work directory is created (e.g., `31_05_02_2026_93111/`) containing:
+
+| File | Description |
+|------|-------------|
+| `genesis.json` | L2 genesis configuration |
+| `rollup.json` | Rollup configuration for op-node |
+| `l1-chainconfig.json` | L1 chain configuration |
+| `l1.json` | L1 contract addresses |
+| `deploy-config.json` | Full deployment configuration |
+| `deployment_state.json` | Deployed contract addresses and state |
+
+### Resumability
+
+Deployments are resumable. If interrupted, simply re-run the same command - already-deployed contracts are detected and skipped automatically.
+
+## Running the Rollup
+
+The `rollup-node` combines op-geth (execution) and op-node (consensus) into a single process with optional integrated batch submission.
+
+### Follower Mode (Read-only)
 
 ```bash
 ./bin/rollup-node \
-  --l1-rpc http://localhost:4444 \
-  --rollup-config 31_08_12_2025_100005/rollup.json \
-  --genesis 31_08_12_2025_100005/genesis.json \
-  --datadir 31_08_12_2025_100005/op-geth-data \
-  --jwt-secret jwt.txt
+  --l1-rpc=https://public-node.testnet.rsk.co \
+  --l1-chain-config=./WORKDIR/l1-chainconfig.json \
+  --rollup-config=./WORKDIR/rollup.json \
+  --genesis=./WORKDIR/genesis.json \
+  --datadir=./WORKDIR/op-geth-data \
+  --jwt-secret=./jwt.txt
 ```
 
-**Optional flags:**
-
-- `--sequencer`: Enable sequencer mode (default: false)
-- `--l1-chain-config`: Path to L1 chain config JSON (required for unknown chains)
-- `--l2-http-port`: L2 HTTP RPC port (default: 8545)
-- `--l2-ws-port`: L2 WebSocket RPC port (default: 8546)
-- `--op-node-rpc-port`: op-node RPC port (default: 9545)
-
-## Monitoring Logs
-
-### Setup Logs
-
-When running `run_setup.sh`, logs are saved to a `logs/` directory within each deployment directory:
-
-```text
-{L1_CHAIN_ID}_{DATE}_{L2_CHAIN_ID}/logs/
-├── setup.log                    # Master log with all setup output
-├── 01_init.log                  # OP-Deployer initialization
-├── 02_bootstrap_proxy.log       # Proxy bootstrap
-├── 03_bootstrap_superchain.log  # Superchain bootstrap
-├── 04_bootstrap_implementations.log  # Implementations bootstrap
-├── 05_apply.log                 # Contract deployment
-├── 06_inspect_genesis.log       # Genesis inspection
-├── 07_inspect_rollup.log        # Rollup config inspection
-├── 08_inspect_l1.log            # L1 chain inspection
-├── 09_inspect_deploy_config.log # Deploy config inspection
-├── 10_inspect_l2_semvers.log    # L2 semvers inspection
-└── 11_init_op_geth.log          # op-geth initialization
-```
-
-**Viewing setup logs:**
+### Sequencer Mode
 
 ```bash
-# View master log (all steps)
-tail -f {WORKDIR}/logs/setup.log
-
-# View specific step log
-cat {WORKDIR}/logs/05_apply.log
-
-# Monitor setup progress in real-time
-tail -f {WORKDIR}/logs/setup.log
+./bin/rollup-node \
+  --l1-rpc=https://public-node.testnet.rsk.co \
+  --l1-chain-config=./WORKDIR/l1-chainconfig.json \
+  --rollup-config=./WORKDIR/rollup.json \
+  --genesis=./WORKDIR/genesis.json \
+  --datadir=./WORKDIR/op-geth-data \
+  --jwt-secret=./jwt.txt \
+  --sequencer
 ```
 
-### Runtime Logs
-
-The `rollup-node` binary logs to stdout/stderr with prefixes to distinguish between execution and consensus layers:
-
-- **`[EXECUTION]`**: Logs from op-geth (execution layer)
-- **`[CONSENSUS]`**: Logs from op-node (consensus layer)
-
-**Monitoring runtime logs:**
+### Sequencer + Batcher Mode (Recommended)
 
 ```bash
-# Run with output visible in terminal
 ./bin/rollup-node \
-  --l1-rpc http://localhost:4444 \
-  --rollup-config 31_08_12_2025_100005/rollup.json \
-  --genesis 31_08_12_2025_100005/genesis.json \
-  --datadir 31_08_12_2025_100005/op-geth-data \
-  --jwt-secret jwt.txt
-
-# Save logs to file
-./bin/rollup-node \
-  --l1-rpc http://localhost:4444 \
-  --rollup-config 31_08_12_2025_100005/rollup.json \
-  --genesis 31_08_12_2025_100005/genesis.json \
-  --datadir 31_08_12_2025_100005/op-geth-data \
-  --jwt-secret jwt.txt \
-  2>&1 | tee rollup-node.log
-
-# Filter logs by component
-./bin/rollup-node ... 2>&1 | grep "\[EXECUTION\]"  # Only execution logs
-./bin/rollup-node ... 2>&1 | grep "\[CONSENSUS\]"  # Only consensus logs
-
-# Monitor logs in real-time (if saved to file)
-tail -f rollup-node.log | grep "\[EXECUTION\]"
+  --l1-rpc=https://public-node.testnet.rsk.co \
+  --l1-chain-config=./WORKDIR/l1-chainconfig.json \
+  --rollup-config=./WORKDIR/rollup.json \
+  --genesis=./WORKDIR/genesis.json \
+  --datadir=./WORKDIR/op-geth-data \
+  --jwt-secret=./jwt.txt \
+  --sequencer \
+  --with-batcher \
+  --batcher-private-key=$BATCHER_KEY
 ```
 
-**Common log patterns:**
+### Key Flags
 
-- **Startup**: Look for `STEP 1/3`, `STEP 2/3`, `STEP 3/3` messages
-- **Errors**: Check for `ERROR` or `failed` messages
-- **Sync status**: Monitor `[CONSENSUS]` logs for L1 sync progress
-- **Block production**: Check `[EXECUTION]` logs for new blocks
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--l1-rpc` | - | L1 RPC endpoint URL (required) |
+| `--l1-chain-config` | - | Path to L1 chain config (required for RSK) |
+| `--rollup-config` | - | Path to rollup.json (required) |
+| `--genesis` | - | Path to genesis.json (required) |
+| `--datadir` | - | Data directory for op-geth (required) |
+| `--jwt-secret` | `jwt.txt` | Path to JWT secret (auto-generated) |
+| `--sequencer` | `false` | Enable sequencer mode |
+| `--with-batcher` | `false` | Enable integrated batcher |
+| `--batcher-private-key` | - | Private key for batch transactions |
+| `--l2-http-port` | `8545` | L2 HTTP RPC port |
+| `--l2-ws-port` | `8546` | L2 WebSocket RPC port |
+| `--op-node-rpc-port` | `9545` | Op-node RPC port |
 
-## Configuration Files
+## Testing
 
-After running `run_setup.sh`, the following files are generated in the work directory:
+### Deposits (L1 → L2)
 
-- `genesis.json`: L2 genesis configuration
-- `rollup.json`: Rollup configuration (chain parameters, contract addresses)
-- `deploy-config.json`: Deployment configuration
-- `l1.json`: L1 chain information
-- `intent.toml`: Deployment intent configuration
-- `state.json`: Deployment state
-- `op-geth-data/`: Initialized op-geth data directory
+Deposits bridge RBTC from RSK (L1) to your rollup (L2).
 
-## Architecture
+**Step 1: Get the OptimismPortal address**
 
-The rollup node integrates:
-
-1. **op-geth** (Execution Layer): Processes transactions and maintains state
-   - HTTP RPC: `http://127.0.0.1:8545`
-   - WebSocket RPC: `ws://127.0.0.1:8546`
-   - Engine API: `http://127.0.0.1:8551` (authenticated)
-
-2. **op-node** (Consensus Layer): Syncs with L1 and drives block production
-   - RPC: `http://127.0.0.1:9545`
-
-Both layers communicate via the Engine API using JWT authentication.
-
-## Project Structure
-
-```text
-.
-├── cmd/rollup-node/     # Main rollup-node binary source
-├── bin/                 # Built binaries
-├── op-geth/            # op-geth fork (execution layer)
-├── optimism/           # Optimism monorepo (op-node, op-deployer)
-├── run_setup.sh        # Automated deployment script
-└── {L1}_{DATE}_{L2}/   # Generated deployment directories
+```bash
+# From your deployment directory
+PORTAL=$(jq -r '.OptimismPortalProxy' ./WORKDIR/l1.json)
+echo "OptimismPortal: $PORTAL"
 ```
 
-## Environment Variables
+**Step 2: Check your L1 balance**
 
-All `rollup-node` flags can be set via environment variables:
+```bash
+cast balance $YOUR_ADDRESS --rpc-url https://public-node.testnet.rsk.co
+```
 
-- `L1_RPC`: L1 RPC endpoint URL
-- `ROLLUP_CONFIG`: Path to rollup config JSON
-- `GENESIS`: Path to genesis JSON
-- `DATADIR`: Data directory for op-geth
-- `JWT_SECRET`: Path to JWT secret file
-- `SEQUENCER`: Enable sequencer mode (true/false)
+**Step 3: Send RBTC to the portal**
+
+```bash
+# Deposit 0.01 RBTC to L2
+cast send $PORTAL \
+  --value 0.01ether \
+  --rpc-url https://public-node.testnet.rsk.co \
+  --private-key $PRIVATE_KEY \
+  --legacy
+```
+
+**Step 4: Wait for derivation**
+
+The deposit will be derived and executed on L2 within a few L1 blocks (~30-60 seconds on testnet). Watch the rollup-node logs for:
+
+```
+INFO [consensus] Derived deposit from L1
+```
+
+**Step 5: Verify L2 balance**
+
+```bash
+# Check balance on L2 (should show deposited amount)
+cast balance $YOUR_ADDRESS --rpc-url http://127.0.0.1:8545
+```
+
+Or via curl:
+
+```bash
+curl -s -X POST -H "Content-Type: application/json" \
+  --data '{"jsonrpc":"2.0","method":"eth_getBalance","params":["'$YOUR_ADDRESS'","latest"],"id":1}' \
+  http://127.0.0.1:8545 | jq -r '.result' | xargs printf "%d\n"
+```
+
+### Withdrawals (L2 → L1)
+
+Withdrawals move assets from L2 back to L1. The process has two parts:
+
+**Step 1: Initiate withdrawal on L2**
+
+```bash
+# Send to L2ToL1MessagePasser predeploy
+L2_MESSENGER="0x4200000000000000000000000000000000000016"
+
+cast send $L2_MESSENGER \
+  --value 0.001ether \
+  --rpc-url http://127.0.0.1:8545 \
+  --private-key $PRIVATE_KEY
+```
+
+This stores a withdrawal message on L2 that can later be proven and finalized on L1.
+
+**Step 2: Finalize on L1**
+
+L1 finalization requires fault proofs infrastructure. See [RSK_COMPATIBILITY_BLOCKERS.md](RSK_COMPATIBILITY_BLOCKERS.md#withdrawal-l2--l1---partial-test) for current status.
+
+### Bridge Test Tool
+
+An automated bridge test utility is available:
+
+```bash
+go run ./cmd/bridge-test/... \
+  --l1-rpc=https://public-node.testnet.rsk.co \
+  --l2-rpc=http://127.0.0.1:8545 \
+  --portal=$PORTAL \
+  --private-key=$PRIVATE_KEY \
+  --amount=0.01
+```
+
+## Endpoints Reference
+
+When running, the following endpoints are available:
+
+| Service | Endpoint | Description |
+|---------|----------|-------------|
+| L2 HTTP RPC | `http://127.0.0.1:8545` | Standard Ethereum JSON-RPC |
+| L2 WebSocket | `ws://127.0.0.1:8546` | WebSocket subscriptions |
+| L2 Engine API | `http://127.0.0.1:8551` | Engine API (internal, JWT auth) |
+| Op-node RPC | `http://127.0.0.1:9545` | Rollup-specific RPC |
+| Batcher RPC | `http://127.0.0.1:8548` | Batcher admin API (if enabled) |
+
+### Useful RPC Calls
+
+```bash
+# Check L2 block number
+curl -X POST -H "Content-Type: application/json" \
+  --data '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}' \
+  http://127.0.0.1:8545
+
+# Check sync status
+curl -X POST -H "Content-Type: application/json" \
+  --data '{"jsonrpc":"2.0","method":"optimism_syncStatus","params":[],"id":1}' \
+  http://127.0.0.1:9545
+
+# Get L2 chain ID
+curl -X POST -H "Content-Type: application/json" \
+  --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' \
+  http://127.0.0.1:8545
+```
 
 ## Troubleshooting
 
-- **Build errors**: Ensure all prerequisites are installed and submodules are initialized (see the [Initialize Submodules](#initialize-submodules) section)
-- **Missing submodules**: If `op-geth` or `optimism` directories are empty, run see the [Initialize Submodules](#initialize-submodules) section.
-- **Deployment failures**: Check L1 RPC connectivity and ensure the private key has sufficient funds
-- **Sync issues**: Verify L1 RPC endpoint is accessible and rollup config matches deployed contracts
+### Deployment Issues
+
+**"transaction's gas limit is higher than the block's gas limit"**
+- Your RSK node's block gas limit is too low
+- For testnet: This is expected; `--skip-fault-proofs` should auto-enable
+- For regtest: Increase block gas limit in node configuration
+
+**"CREATE2 Deployer not found"**
+- Use the `--deploy-create2` flag for private networks
+
+**Deployment Interrupted**
+- Simply re-run the same command; it will resume from where it left off
+
+### Runtime Issues
+
+**"database contains incompatible genesis"**
+- Delete the datadir and restart: `rm -rf ./WORKDIR/op-geth-data`
+
+**"expected L2 genesis hash to match"**
+- Ensure rollup.json and genesis.json are from the same deployment
+
+**Sequencer not producing blocks**
+1. Verify `--sequencer` flag is set
+2. Check that the L1 node is synced and accessible
+
+**Batcher not submitting batches**
+1. Verify `--with-batcher` and `--batcher-private-key` are set
+2. Check that the batcher account has funds on L1
+3. Check logs for "blocks to add" and "sending tx" messages
+
+**"expected receipt root X but computed Y"**
+- This should not occur with the latest code; if it does, ensure you're using the updated `optimism` and `op-geth` submodules that include the RSK Unitrie fix
+
+### Connection Issues
+
+**Connection refused on L2 RPC**
+- The node may still be initializing; wait for "Rollup node started successfully!" in logs
+
+**L1 sync stalled**
+- Check L1 RPC connectivity: `curl $L1_RPC_URL`
+- Verify L1 node is synced
+
+## RSK Compatibility
+
+This repository includes several modifications to support RSK as the L1 chain:
+
+- **Unitrie Validation**: RSK uses a binary trie (Unitrie) instead of Ethereum's MPT. The `op-geth/rsk` package provides correct receipt and transaction root calculation using the `gorsk` library.
+
+- **Block Hash Verification**: RSK uses RSKIP92 encoding for block hashes, which differs from Ethereum. Block hash verification is skipped for RSK.
+
+- **Pre-EIP-1559 Support**: RSK doesn't support EIP-1559. All transactions use legacy gas pricing.
+
+- **Split Deployment**: The OPCM deployment is split into 13 separate transactions to fit within RSK's block gas limit.
+
+- **Fault Proofs**: Currently skipped due to contract size exceeding RSK's block gas limit.
+
+For detailed information on all compatibility blockers and their solutions, see [RSK_COMPATIBILITY_BLOCKERS.md](RSK_COMPATIBILITY_BLOCKERS.md).
+
+## Project Structure
+
+```
+.
+├── cmd/
+│   ├── deploy-rollup/     # Contract deployment tool
+│   ├── rollup-node/       # Unified rollup node
+│   ├── batcher/           # Standalone batcher
+│   └── bridge-test/       # Bridge testing utility
+├── op-geth/               # Execution layer (submodule, RSK-modified)
+│   └── rsk/               # RSK-specific trie validation
+├── optimism/              # Optimism monorepo (submodule, RSK-modified)
+├── gorsk/                 # RSK Go library (submodule)
+└── docs/                  # Additional documentation
+```
 
 ## License
 
