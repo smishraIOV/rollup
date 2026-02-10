@@ -16,6 +16,7 @@ This tool deploys the complete OP Stack contract suite in 6 steps:
 ## Features
 
 - **Resumable deployments**: Automatically skips already-deployed contracts
+- **Build cache**: Skips the contract build step when the contracts directory content hash is unchanged (stored in `contracts-bedrock/.deploy-rollup-build-hash`; delete that file to force a rebuild)
 - **RSK compatible**: Uses `--legacy` and `--slow` flags for all forge commands
 - **CREATE2 factory deployment**: Can deploy the deterministic deployer for private networks
 - **Detailed logging**: Per-step log files and master log
@@ -143,7 +144,7 @@ The tool tracks deployment state in `deployment_state.json`. If a deployment is 
 2. Already-deployed contracts are detected by checking on-chain code
 3. Completed steps are skipped automatically
 
-To force a fresh deployment, use `--force-redeploy`.
+To force a fresh deployment, use `--force-redeploy`. This also forces the contract build step to run (disables all step skips, including the build cache).
 
 ## RSK-Specific Notes
 

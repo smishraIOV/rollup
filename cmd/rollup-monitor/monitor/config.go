@@ -1,0 +1,262 @@
+package monitor
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/ethereum/go-ethereum/common"
+)
+
+// --- TOML config structs ---
+
+// GeneralConfig is the [general] section of the TOML config file.
+type GeneralConfig struct {
+	L1RPC      string `toml:"l1_rpc"`
+	L2RPC      string `toml:"l2_rpc"`
+	WorkDir    string `toml:"workdir"`
+	PrivateKey string `toml:"private_key"`
+}
+
+// MonitorConfig is the [monitor] section of the TOML config file.
+type MonitorConfig struct {
+	PollInterval    string  `toml:"poll_interval"`
+	HistorySize     int     `toml:"history_size"`
+	TrafficRate     float64 `toml:"traffic_rate"`
+	BridgeAmountRBTC string `toml:"bridge_amount_rbtc"`
+}
+
+// ConfigFile is the full TOML file structure.
+type ConfigFile struct {
+	General GeneralConfig `toml:"general"`
+	Monitor MonitorConfig `toml:"monitor"`
+}
+
+// Config is the resolved runtime config after merging TOML + CLI flags.
+type Config struct {
+	L1RPC      string
+	L2RPC      string
+	WorkDir    string
+	PrivateKey string
+
+	PollInterval     time.Duration
+	HistorySize      int
+	TrafficRate      float64
+	BridgeAmountRBTC string
+
+	Rollup  *RollupConfig
+	L1Addrs L1Contracts
+}
+
+// DefaultConfigFile returns a ConfigFile with sensible defaults.
+func DefaultConfigFile() ConfigFile {
+	return ConfigFile{
+		General: GeneralConfig{
+			L1RPC:  "https://public-node.testnet.rsk.co",
+			L2RPC:  "http://127.0.0.1:8545",
+		},
+		Monitor: MonitorConfig{
+			PollInterval:     "2s",
+			HistorySize:      100,
+			TrafficRate:      0,
+			BridgeAmountRBTC: "0.01",
+		},
+	}
+}
+
+// LoadConfigFile reads and parses the TOML config file. If the file does not exist,
+// returns defaults.
+func LoadConfigFile(path string) (ConfigFile, error) {
+	file := DefaultConfigFile()
+	if path == "" {
+		return file, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return file, nil
+		}
+		return file, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if _, err := toml.Decode(string(data), &file); err != nil {
+		return file, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	return file, nil
+}
+
+// ResolveConfig merges ConfigFile defaults with CLI flag overrides and loads rollup data
+// from the workdir.
+func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagWorkDir, flagPrivateKey string) (*Config, error) {
+	cfg := &Config{
+		L1RPC:            file.General.L1RPC,
+		L2RPC:            file.General.L2RPC,
+		WorkDir:          file.General.WorkDir,
+		PrivateKey:       NormalizePrivateKey(file.General.PrivateKey),
+		HistorySize:      file.Monitor.HistorySize,
+		TrafficRate:      file.Monitor.TrafficRate,
+		BridgeAmountRBTC: file.Monitor.BridgeAmountRBTC,
+	}
+
+	// CLI flag overrides
+	if flagL1RPC != "" {
+		cfg.L1RPC = flagL1RPC
+	}
+	if flagL2RPC != "" {
+		cfg.L2RPC = flagL2RPC
+	}
+	if flagWorkDir != "" {
+		cfg.WorkDir = flagWorkDir
+	}
+	if flagPrivateKey != "" {
+		cfg.PrivateKey = NormalizePrivateKey(flagPrivateKey)
+	}
+
+	// Env overrides
+	if v := os.Getenv("ROLLUP_STATS_PRIVATE_KEY"); v != "" && cfg.PrivateKey == "" {
+		cfg.PrivateKey = NormalizePrivateKey(v)
+	}
+
+	// Parse poll interval
+	dur, err := time.ParseDuration(file.Monitor.PollInterval)
+	if err != nil || dur <= 0 {
+		dur = 2 * time.Second
+	}
+	cfg.PollInterval = dur
+
+	// Defaults
+	if cfg.HistorySize <= 0 {
+		cfg.HistorySize = 100
+	}
+	if cfg.BridgeAmountRBTC == "" {
+		cfg.BridgeAmountRBTC = "0.01"
+	}
+
+	// Load rollup config and L1 contracts from workdir (optional — collector needs them)
+	if cfg.WorkDir != "" {
+		rollup, err := LoadRollupConfig(cfg.WorkDir)
+		if err == nil {
+			cfg.Rollup = rollup
+		}
+		addrs, err := LoadL1Contracts(cfg.WorkDir)
+		if err == nil {
+			cfg.L1Addrs = addrs
+		}
+	}
+
+	return cfg, nil
+}
+
+// NormalizePrivateKey strips 0x prefix and whitespace.
+func NormalizePrivateKey(pk string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(pk), "0x"))
+}
+
+// --- Rollup config loading (from workdir) ---
+
+// RollupConfig holds the fields from rollup.json that we need.
+type RollupConfig struct {
+	BatchInboxAddress      string `json:"batch_inbox_address"`
+	BlockTime              uint64 `json:"block_time"`
+	DepositContractAddress string `json:"deposit_contract_address"`
+	Genesis                struct {
+		L1 struct {
+			Hash   string `json:"hash"`
+			Number uint64 `json:"number"`
+		} `json:"l1"`
+		L2 struct {
+			Hash   string `json:"hash"`
+			Number uint64 `json:"number"`
+		} `json:"l2"`
+		SystemConfig struct {
+			BatcherAddr string `json:"batcherAddr"`
+		} `json:"system_config"`
+	} `json:"genesis"`
+	L1ChainID uint64 `json:"l1_chain_id"`
+	L2ChainID uint64 `json:"l2_chain_id"`
+}
+
+// BatchInbox returns the batch inbox address.
+func (c *RollupConfig) BatchInbox() common.Address {
+	return common.HexToAddress(c.BatchInboxAddress)
+}
+
+// BatcherAddress returns the batcher address from genesis system config.
+func (c *RollupConfig) BatcherAddress() common.Address {
+	return common.HexToAddress(c.Genesis.SystemConfig.BatcherAddr)
+}
+
+// DepositContract returns the OptimismPortal (deposit contract) address.
+func (c *RollupConfig) DepositContract() common.Address {
+	return common.HexToAddress(c.DepositContractAddress)
+}
+
+// L1Contracts maps contract names to hex addresses (from l1.json).
+type L1Contracts map[string]string
+
+// L1StandardBridge returns the L1StandardBridge proxy address.
+func (l L1Contracts) L1StandardBridge() common.Address {
+	return common.HexToAddress(l["L1StandardBridgeProxy"])
+}
+
+// OptimismPortal returns the OptimismPortal proxy address.
+func (l L1Contracts) OptimismPortal() common.Address {
+	return common.HexToAddress(l["OptimismPortalProxy"])
+}
+
+// LoadRollupConfig reads rollup.json from workdir.
+func LoadRollupConfig(workDir string) (*RollupConfig, error) {
+	path := filepath.Join(workDir, "rollup.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read rollup.json: %w", err)
+	}
+	var cfg RollupConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse rollup.json: %w", err)
+	}
+	return &cfg, nil
+}
+
+// LoadL1Contracts reads l1.json from workdir.
+func LoadL1Contracts(workDir string) (L1Contracts, error) {
+	path := filepath.Join(workDir, "l1.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read l1.json: %w", err)
+	}
+	var addrs L1Contracts
+	if err := json.Unmarshal(data, &addrs); err != nil {
+		return nil, fmt.Errorf("parse l1.json: %w", err)
+	}
+	return addrs, nil
+}
+
+// DefaultConfigFileContent returns TOML content for a new rollup-monitor.toml config file.
+func DefaultConfigFileContent() string {
+	return `# rollup-monitor configuration
+
+[general]
+# L1 RPC URL (e.g. RSK testnet)
+l1_rpc = "https://public-node.testnet.rsk.co"
+# L2 RPC URL (e.g. local op-geth)
+l2_rpc = "http://127.0.0.1:8545"
+# Working directory containing rollup.json and l1.json
+workdir = ""
+# Private key (hex) for sending txs; or set env ROLLUP_STATS_PRIVATE_KEY
+private_key = ""
+
+[monitor]
+# How often to poll for new blocks
+poll_interval = "2s"
+# Number of data points to keep in charts
+history_size = 100
+# L2 traffic rate (txs/second, 0 = off). Toggle with 't' in the TUI.
+traffic_rate = 0
+# Amount of RBTC for deposit/withdraw operations
+bridge_amount_rbtc = "0.01"
+`
+}

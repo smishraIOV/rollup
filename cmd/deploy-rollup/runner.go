@@ -175,7 +175,7 @@ func (r *Runner) buildSteps() []DeploymentStep {
 			Name:    "Build Contracts",
 			LogFile: "00_build_contracts.log",
 			Run:     r.buildContracts,
-			Skip:    nil, // Always build to ensure fresh compilation
+			Skip:    r.skipBuildContracts,
 		},
 		{
 			Name:    "Deploy Superchain",
@@ -312,6 +312,21 @@ func (r *Runner) printSummary(totalSteps int) {
 }
 
 // Skip functions
+func (r *Runner) skipBuildContracts(ctx context.Context) (bool, string, error) {
+	current, err := hashContractsDir(r.cfg.ContractsDir())
+	if err != nil {
+		return false, "", err
+	}
+	stored, err := readStoredBuildHash(r.cfg.ContractsBuildHashPath())
+	if err != nil {
+		return false, "", err
+	}
+	if stored != "" && current == stored {
+		return true, "contracts unchanged (hash match)", nil
+	}
+	return false, "", nil
+}
+
 func (r *Runner) skipSuperchain(ctx context.Context) (bool, string, error) {
 	deployed, err := r.state.IsSuperchainDeployed(ctx, r.checker)
 	if err != nil {

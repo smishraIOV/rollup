@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -15,7 +19,81 @@ import (
 // For OPStackSupport: Major=9, Minor=0, Patch=0, PreRelease=0
 const (
 	OPStackSupport = "0x0000000000000000000000000000000000000009000000000000000000000000"
+
+	// buildHashFileName is the name of the file storing the last successful build hash under contracts dir.
+	buildHashFileName = ".deploy-rollup-build-hash"
 )
+
+// dirs excluded from content hash so build outputs and VCS do not affect the cache
+var hashExcludeDirs = map[string]bool{
+	".git":            true,
+	"forge-artifacts": true,
+	"cache":           true,
+	"broadcast":       true,
+	"out":             true,
+}
+
+// hashContractsDir returns a deterministic SHA256 hex hash of all relevant files under contractsDir.
+// Excludes .git, forge-artifacts, cache, broadcast, out, and the build hash file itself.
+func hashContractsDir(contractsDir string) (string, error) {
+	var entries []string
+	err := filepath.WalkDir(contractsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(contractsDir, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		base := filepath.Base(path)
+		if d.IsDir() {
+			if hashExcludeDirs[base] || base == buildHashFileName {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if base == buildHashFileName {
+			return nil
+		}
+		entries = append(entries, rel)
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(entries)
+	h := sha256.New()
+	for _, rel := range entries {
+		full := filepath.Join(contractsDir, rel)
+		data, err := os.ReadFile(full)
+		if err != nil {
+			return "", err
+		}
+		h.Write([]byte(rel))
+		h.Write(data)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// readStoredBuildHash reads the stored build hash from path. Returns empty string if file is missing or unreadable.
+func readStoredBuildHash(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+// writeStoredBuildHash writes the build hash to path (single line with newline).
+func writeStoredBuildHash(path, hash string) error {
+	return os.WriteFile(path, []byte(hash+"\n"), 0644)
+}
 
 // buildContracts runs the contract build step with the appropriate Foundry profile
 func (r *Runner) buildContracts(ctx context.Context, logger *StepLogger) error {
@@ -49,6 +127,13 @@ func (r *Runner) buildContracts(ctx context.Context, logger *StepLogger) error {
 	buildCmd.Stderr = logger
 	if err := buildCmd.Run(); err != nil {
 		return fmt.Errorf("just forge-build failed: %w", err)
+	}
+
+	hash, err := hashContractsDir(contractsDir)
+	if err != nil {
+		logger.Printf("Warning: could not compute contracts hash (continuing): %v\n", err)
+	} else if err := writeStoredBuildHash(r.cfg.ContractsBuildHashPath(), hash); err != nil {
+		logger.Printf("Warning: could not write build hash file (continuing): %v\n", err)
 	}
 
 	logger.Printf("Contract build completed successfully\n")

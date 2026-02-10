@@ -135,6 +135,11 @@ func (c *Config) ContractsDir() string {
 	return filepath.Join(c.WorkspaceFolder, "optimism", "packages", "contracts-bedrock")
 }
 
+// ContractsBuildHashPath returns the path to the file storing the last successful contracts build hash.
+func (c *Config) ContractsBuildHashPath() string {
+	return filepath.Join(c.ContractsDir(), ".deploy-rollup-build-hash")
+}
+
 // OpNodeDir returns the path to the op-node directory
 func (c *Config) OpNodeDir() string {
 	return filepath.Join(c.WorkspaceFolder, "optimism", "op-node")
