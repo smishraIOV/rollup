@@ -18,7 +18,7 @@ const (
 	labelL2TxSpeed   = "L2 Tx Speed (s)"
 	labelL2TxCount   = "Txs / L2 Block"
 	labelL1TxCount   = "Txs / L1 Block"
-	labelPostingFreq = "Posting Freq (s)"
+	labelSafeHeadLag = "Safe Head Lag (blocks)"
 	labelDeposits    = "Deposits & Withdrawals"
 )
 
@@ -59,6 +59,12 @@ var (
 	withdrawColor = lipgloss.NewStyle().Foreground(lipgloss.Color("196")) // red
 	avgStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("244")) // dim grey
 	peakStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("220")) // gold
+
+	// Batcher status indicator styles
+	batcherOKStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))  // green
+	batcherWarnStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214")) // yellow/orange
+	batcherErrStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")) // red
+	batcherUnknownStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))             // dim grey
 )
 
 // Model is the Bubble Tea model for the monitor TUI.
@@ -67,13 +73,13 @@ type Model struct {
 	metrics *MetricsStore
 
 	// Charts (7 panels: deposits+withdrawals share one)
-	chartTPS       timeserieslinechart.Model
-	chartL2TxCost  timeserieslinechart.Model
-	chartL2TxSpeed timeserieslinechart.Model
-	chartL2TxCount timeserieslinechart.Model
-	chartL1TxCount timeserieslinechart.Model
-	chartPostFreq  timeserieslinechart.Model
-	chartDeposits  timeserieslinechart.Model // has "deposits" and "withdrawals" data sets
+	chartTPS         timeserieslinechart.Model
+	chartL2TxCost    timeserieslinechart.Model
+	chartL2TxSpeed   timeserieslinechart.Model
+	chartL2TxCount   timeserieslinechart.Model
+	chartL1TxCount   timeserieslinechart.Model
+	chartSafeHeadLag timeserieslinechart.Model
+	chartDeposits    timeserieslinechart.Model // has "deposits" and "withdrawals" data sets
 
 	// Terminal dimensions
 	width, height int
@@ -133,7 +139,7 @@ func (m *Model) initCharts(w, h int) {
 	m.chartL2TxSpeed = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartL2TxCount = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartL1TxCount = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartPostFreq = timeserieslinechart.New(cw, ch, opts()...)
+	m.chartSafeHeadLag = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartDeposits = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartDeposits.SetDataSetStyle("deposits", depositColor)
 	m.chartDeposits.SetDataSetStyle("withdrawals", withdrawColor)
@@ -184,7 +190,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chartL2TxSpeed.Resize(cw, ch)
 		m.chartL2TxCount.Resize(cw, ch)
 		m.chartL1TxCount.Resize(cw, ch)
-		m.chartPostFreq.Resize(cw, ch)
+		m.chartSafeHeadLag.Resize(cw, ch)
 		m.chartDeposits.Resize(cw, ch)
 		return m, nil
 
@@ -268,7 +274,7 @@ func (m *Model) refreshCharts() {
 	m.replaceSeries(&m.chartL2TxSpeed, snap.L2TxSpeed)
 	m.replaceSeries(&m.chartL2TxCount, snap.L2TxCount)
 	m.replaceSeries(&m.chartL1TxCount, snap.L1TxCount)
-	m.replaceSeries(&m.chartPostFreq, snap.PostingFreq)
+	m.replaceSeries(&m.chartSafeHeadLag, snap.SafeHeadLag)
 
 	m.chartDeposits.ClearAllData()
 	for _, tv := range snap.Deposits {
@@ -301,20 +307,30 @@ func (m Model) View() string {
 	snap := m.metrics.GetSnapshot()
 	cw, _ := m.chartSize(m.width, m.height)
 
-	// Header: two lines — block info + balances/pending
+	// Header: two lines — block info + balances/pending + batcher status
+	l2Info := fmt.Sprintf("L2: #%d", snap.LatestL2Block)
+	if snap.SafeL2 > 0 {
+		lag := uint64(0)
+		if snap.UnsafeL2 > snap.SafeL2 {
+			lag = snap.UnsafeL2 - snap.SafeL2
+		}
+		l2Info = fmt.Sprintf("L2: #%d (safe: #%d, lag: %d)", snap.LatestL2Block, snap.SafeL2, lag)
+	}
 	headerLine1 := titleStyle.Render(fmt.Sprintf(
-		"Rollup Monitor  |  L1: #%d  L2: #%d  |  L2 Txs: %d  Dep: %d  Wdl: %d",
-		snap.LatestL1Block, snap.LatestL2Block, snap.TotalL2Txs,
+		"Rollup Monitor  |  L1: #%d  %s  |  L2 Txs: %d  Dep: %d  Wdl: %d",
+		snap.LatestL1Block, l2Info, snap.TotalL2Txs,
 		snap.TotalDeposits, snap.TotalWithdrawals,
 	))
 	balStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	pendStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("215"))
+	batcherStr := renderBatcherStatus(snap)
 	headerLine2 := fmt.Sprintf(
-		"%s  L1: %.4f  L2: %.4f RBTC   %s  L1: %d  L2: %d",
+		"%s  L1: %.4f  L2: %.4f RBTC   %s  L1: %d  L2: %d   %s",
 		balStyle.Render("Bal"),
 		snap.L1Balance, snap.L2Balance,
 		pendStyle.Render("Pending"),
 		snap.L1PendingTxs, snap.L2PendingTxs,
+		batcherStr,
 	)
 	header := headerLine1 + "\n" + headerLine2
 
@@ -342,10 +358,10 @@ func (m Model) View() string {
 		renderPanel(&m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"),
 	)
 
-	// Row 3: Txs per L1 Block | Posting Frequency
+	// Row 3: Txs per L1 Block | Safe Head Lag
 	row3 := lipgloss.JoinHorizontal(lipgloss.Top,
 		renderPanel(&m.chartL1TxCount, labelL1TxCount, snap.L1TxCount, snap.SumL1Count, "%.0f"),
-		renderPanel(&m.chartPostFreq, labelPostingFreq, snap.PostingFreq, snap.SumPostFreq, "%.1f"),
+		renderPanel(&m.chartSafeHeadLag, labelSafeHeadLag, snap.SafeHeadLag, snap.SumSafeHeadLag, "%.0f"),
 	)
 
 	// Row 4: Deposits & Withdrawals
@@ -397,10 +413,12 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 	for _, entry := range entries[start:] {
 		ts := logTimeStyle.Render(entry.Time.Format("15:04:05"))
 		msg := entry.Message
-		// Color errors red
+		// Color errors/warnings
 		style := logMsgStyle
-		if strings.Contains(msg, "error") || strings.Contains(msg, "FAILED") {
+		if strings.Contains(msg, "error") || strings.Contains(msg, "FAILED") || strings.Contains(msg, "STALE") {
 			style = logErrorStyle
+		} else if strings.Contains(msg, "WARNING") || strings.Contains(msg, "SLOW") {
+			style = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 		}
 		lines = append(lines, fmt.Sprintf("%s %s", ts, style.Render(msg)))
 	}
@@ -417,6 +435,21 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 	content := strings.Join(lines, "\n")
 	title := logLabelStyle.Render(" Action Log")
 	return logBorderStyle.Width(width).Render(title + "\n" + content)
+}
+
+// renderBatcherStatus returns a styled batcher status string for the header.
+func renderBatcherStatus(snap Snapshot) string {
+	if snap.BatcherStaleness < 0 {
+		return batcherUnknownStyle.Render("Batcher: UNKNOWN (no posts detected)")
+	}
+	secs := snap.BatcherStaleness
+	if secs < 120 {
+		return batcherOKStyle.Render(fmt.Sprintf("Batcher: OK (last post %.0fs ago)", secs))
+	}
+	if secs < 300 {
+		return batcherWarnStyle.Render(fmt.Sprintf("Batcher: SLOW (no posts in %.0fs)", secs))
+	}
+	return batcherErrStyle.Render(fmt.Sprintf("Batcher: STALE (no posts in %.0fs)", secs))
 }
 
 // lastValueStr returns the formatted last value from a series, or "-" if empty.

@@ -2,15 +2,17 @@ package monitor
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/big"
+	"sort"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/rpc"
 )
 
 const weiPerRBTC = 1e18
@@ -25,6 +27,7 @@ type Collector struct {
 	metrics *MetricsStore
 	l1      *ethclient.Client
 	l2      *ethclient.Client
+	nodeRPC *rpc.Client // op-node RPC for optimism_syncStatus
 
 	lastL2Block uint64
 	lastL1Block uint64
@@ -39,14 +42,28 @@ type Collector struct {
 
 	// Account address for balance/pending tracking (derived from private key)
 	account common.Address
+
+	// Backfill configuration (set before Run is called)
+	startL2Block  uint64 // if > 0, resume from this L2 block (from CSV)
+	startL1Block  uint64 // if > 0, resume from this L1 block (from CSV)
+	historyBlocks int    // if > 0, backfill the last N L2 blocks on startup
+
+	// Enhanced diagnostics for batch inbox detection
+	l1DiagDone          bool
+	l1DiagBlocks        int                    // L1 blocks with txs processed for diagnostics
+	l1DiagTxsScanned    int                    // total L1 txs scanned for diagnostics
+	l1DiagDestCounts    map[common.Address]int // tx destination counts for diagnostics
+	l1DiagSummaryLogged bool                   // whether the diagnostic summary has been logged
+	batcherWarningLogged bool                  // whether the "no batcher" warning has been logged
 }
 
 // NewCollector creates a new Collector. Dials L1 and L2 RPCs.
 func NewCollector(ctx context.Context, cfg *Config, metrics *MetricsStore) (*Collector, error) {
 	c := &Collector{
-		ctx:     ctx,
-		cfg:     cfg,
-		metrics: metrics,
+		ctx:              ctx,
+		cfg:              cfg,
+		metrics:          metrics,
+		l1DiagDestCounts: make(map[common.Address]int),
 	}
 
 	// Dial L2
@@ -66,11 +83,29 @@ func NewCollector(ctx context.Context, cfg *Config, metrics *MetricsStore) (*Col
 		}
 	}
 
+	// Dial op-node RPC for sync status (optional: safe head tracking won't work without it)
+	if cfg.NodeRPC != "" {
+		nodeClient, err := rpc.DialContext(ctx, cfg.NodeRPC)
+		if err != nil {
+			metrics.AppendLog("[collector] op-node dial failed (%s): %v — safe head tracking disabled", cfg.NodeRPC, err)
+		} else {
+			c.nodeRPC = nodeClient
+			metrics.AppendLog("[collector] op-node connected (%s) — safe head tracking enabled", cfg.NodeRPC)
+		}
+	}
+
 	// Set up batcher detection addresses from rollup config
 	if cfg.Rollup != nil {
 		c.batchInbox = cfg.Rollup.BatchInbox()
 		c.batcherAddr = cfg.Rollup.BatcherAddress()
 		c.depositPortal = cfg.Rollup.DepositContract()
+		if c.batchInbox == (common.Address{}) {
+			metrics.AppendLog("[collector] WARNING: batch_inbox_address is zero — rollup.json may be missing or malformed")
+		} else {
+			metrics.AppendLog("[collector] batchInbox=%s batcher=%s", c.batchInbox.Hex(), c.batcherAddr.Hex())
+		}
+	} else {
+		metrics.AppendLog("[collector] no rollup config: batcher detection disabled")
 	}
 
 	// Derive account address from private key for balance/pending tracking
@@ -85,8 +120,26 @@ func NewCollector(ctx context.Context, cfg *Config, metrics *MetricsStore) (*Col
 	return c, nil
 }
 
+// SetStartBlocks sets the starting block numbers (typically from a CSV import).
+// Must be called before Run.
+func (c *Collector) SetStartBlocks(l2, l1 uint64) {
+	c.startL2Block = l2
+	c.startL1Block = l1
+}
+
+// SetHistoryBlocks sets the number of L2 blocks to backfill on startup.
+// Must be called before Run.
+func (c *Collector) SetHistoryBlocks(n int) {
+	c.historyBlocks = n
+}
+
 // Run starts the main polling loops. Blocks until ctx is cancelled.
+// If start blocks or history blocks are configured, it backfills
+// historical data before entering the live polling loop.
 func (c *Collector) Run() {
+	// Perform backfill before live polling
+	c.backfill()
+
 	l2Ticker := time.NewTicker(c.cfg.PollInterval)
 	defer l2Ticker.Stop()
 
@@ -107,13 +160,122 @@ func (c *Collector) Run() {
 	}
 }
 
-// Close closes L1 and L2 clients.
+// backfill replays historical L2 (and L1) blocks on startup so the charts
+// start with data instead of being empty.
+func (c *Collector) backfill() {
+	// Get current chain heights
+	l2Height, err := c.l2.BlockNumber(c.ctx)
+	if err != nil {
+		c.metrics.AppendLog("[backfill] failed to get L2 height: %v", err)
+		return
+	}
+
+	var l1Height uint64
+	if c.l1 != nil {
+		h, err := c.l1.BlockNumber(c.ctx)
+		if err == nil {
+			l1Height = h
+		}
+	}
+
+	// Determine L2 start block
+	var fromL2 uint64
+	if c.startL2Block > 0 {
+		// Resume from CSV — start after the last imported block
+		fromL2 = c.startL2Block + 1
+	} else if c.historyBlocks > 0 && l2Height > uint64(c.historyBlocks) {
+		fromL2 = l2Height - uint64(c.historyBlocks)
+	} else if c.historyBlocks > 0 {
+		fromL2 = 1 // start from the beginning if chain is shorter than historyBlocks
+	} else {
+		// No backfill configured — set baseline at current height
+		c.lastL2Block = l2Height
+		c.metrics.SetLatestBlocks(l1Height, l2Height)
+		if c.l1 != nil {
+			c.lastL1Block = l1Height
+		}
+		return
+	}
+
+	if fromL2 > l2Height {
+		// CSV is ahead of (or at) chain head — nothing to backfill
+		c.lastL2Block = l2Height
+		c.metrics.SetLatestBlocks(l1Height, l2Height)
+		if c.l1 != nil {
+			c.lastL1Block = l1Height
+		}
+		return
+	}
+
+	numL2Blocks := l2Height - fromL2 + 1
+	c.metrics.AppendLog("[backfill] replaying L2 #%d..#%d (%d blocks)", fromL2, l2Height, numL2Blocks)
+	c.metrics.SetStatus(fmt.Sprintf("Backfilling L2 #%d..#%d...", fromL2, l2Height))
+
+	// Process L2 blocks
+	for blockNum := fromL2; blockNum <= l2Height; blockNum++ {
+		select {
+		case <-c.ctx.Done():
+			return
+		default:
+		}
+		c.processL2Block(blockNum)
+
+		// Log progress every 100 blocks
+		if (blockNum-fromL2)%100 == 99 {
+			c.metrics.SetStatus(fmt.Sprintf("Backfilling L2 #%d/%d...", blockNum, l2Height))
+		}
+	}
+	c.lastL2Block = l2Height
+	c.metrics.SetLatestBlocks(0, l2Height)
+
+	// Determine L1 start block and backfill
+	if c.l1 != nil && l1Height > 0 {
+		var fromL1 uint64
+		if c.startL1Block > 0 {
+			fromL1 = c.startL1Block + 1
+		} else if c.historyBlocks > 0 {
+			// Estimate L1 range: L1 block time ~30s on RSK, L2 block time ~2s
+			// So for N L2 blocks, we need roughly N * (L2blockTime/L1blockTime) L1 blocks
+			estimatedL1Blocks := numL2Blocks * 2 / 30
+			if estimatedL1Blocks < 50 {
+				estimatedL1Blocks = 50
+			}
+			if l1Height > estimatedL1Blocks {
+				fromL1 = l1Height - estimatedL1Blocks
+			} else {
+				fromL1 = 1
+			}
+		}
+
+		if fromL1 > 0 && fromL1 <= l1Height {
+			c.metrics.AppendLog("[backfill] replaying L1 #%d..#%d (%d blocks)", fromL1, l1Height, l1Height-fromL1+1)
+			for blockNum := fromL1; blockNum <= l1Height; blockNum++ {
+				select {
+				case <-c.ctx.Done():
+					return
+				default:
+				}
+				c.processL1Block(blockNum)
+			}
+		}
+		c.lastL1Block = l1Height
+		c.metrics.SetLatestBlocks(l1Height, 0)
+	}
+
+	c.metrics.AppendLog("[backfill] done. Entering live polling.")
+	c.fetchPendingAndBalances()
+}
+
+// Close closes L1, L2, and op-node clients.
 func (c *Collector) Close() {
 	if c.l1 != nil {
 		c.l1.Close()
 	}
 	if c.l2 != nil {
 		c.l2.Close()
+	}
+	if c.nodeRPC != nil {
+		c.nodeRPC.Close()
 	}
 }
 
@@ -205,20 +367,18 @@ func (c *Collector) processL2Block(blockNum uint64) {
 	// Tx count
 	c.metrics.AddL2TxCount(blockTime, float64(userTxCount))
 
-	// Tx cost (average for this block); push 0 when no user txs so chart keeps advancing
+	// Tx cost (average for this block). Only push when we have actual cost data;
+	// pushing 0 for "no measurement" creates invisible chart lines since real
+	// costs (~0.00000002 RBTC) get dwarfed by the 0-to-max y-axis range.
 	if costCount > 0 {
 		avgCost := new(big.Int).Div(&totalCost, big.NewInt(int64(costCount)))
 		costRBTC := weiToFloat(avgCost)
 		c.metrics.AddL2TxCost(blockTime, costRBTC)
-	} else {
-		c.metrics.AddL2TxCost(blockTime, 0)
 	}
 
-	// L2 Tx Speed: push 0 from collector to keep the chart timeline advancing.
-	// Actual latency measurements are pushed by the traffic simulator when active.
-	if userTxCount == 0 {
-		c.metrics.AddL2TxSpeed(blockTime, 0)
-	}
+	// L2 Tx Speed: actual latency measurements are pushed by the traffic
+	// simulator when active. Don't push 0 from the collector — it would
+	// flatten the chart when no traffic is running.
 
 	// Deposits: subtract 1 for the L1 attributes system deposit that every
 	// OP Stack L2 block includes as its first transaction.
@@ -255,6 +415,7 @@ func (c *Collector) pollL1() {
 	if c.lastL1Block == 0 {
 		c.lastL1Block = height
 		c.metrics.SetLatestBlocks(height, 0)
+		c.pollSyncStatus()
 		return
 	}
 
@@ -265,6 +426,12 @@ func (c *Collector) pollL1() {
 
 	c.lastL1Block = height
 	c.metrics.SetLatestBlocks(height, 0)
+
+	// Update batcher staleness
+	c.updateBatcherStaleness()
+
+	// Poll op-node sync status for safe head tracking
+	c.pollSyncStatus()
 }
 
 // processL1Block extracts metrics from a single L1 block.
@@ -278,40 +445,30 @@ func (c *Collector) processL1Block(blockNum uint64) {
 	txCount := len(block.Transactions())
 	c.metrics.AddL1TxCount(blockTime, float64(txCount))
 
-	// Detect batcher txs for posting frequency
+	// Detect batcher txs for posting frequency.
+	// Match on tx.To() == batchInbox. The batch inbox is a unique address that
+	// only the batcher sends to, so sender verification is not needed (and
+	// sender recovery fails on RSK due to non-standard signatures).
 	if c.batchInbox == (common.Address{}) {
-		// No batch inbox configured; push 0 to keep chart advancing
-		c.metrics.AddPostingFreq(blockTime, 0)
 		return
 	}
 
-	foundBatcher := false
+	for _, tx := range block.Transactions() {
+		to := tx.To()
 
-	for i, tx := range block.Transactions() {
-		if tx.To() == nil || *tx.To() != c.batchInbox {
-			continue
-		}
-
-		// Use TransactionSender which reads the "from" field cached from the
-		// RPC response (BlockByNumber returns full txs). Falls back to local
-		// signature recovery. This works correctly on RSK where local recovery
-		// may fail due to non-standard signature encoding.
-		sender, err := c.l1.TransactionSender(c.ctx, tx, block.Hash(), uint(i))
-		if err != nil {
-			// Fallback: try local recovery
-			signer := types.LatestSignerForChainID(big.NewInt(int64(c.l1ChainID())))
-			sender, err = types.Sender(signer, tx)
-			if err != nil {
-				c.metrics.AppendLog("[batcher] sender recovery failed L1 #%d tx %d: %v", blockNum, i, err)
-				continue
+		// Enhanced diagnostics: track all tx destinations in first 3 L1 blocks with txs
+		if txCount > 0 && c.l1DiagBlocks < 3 {
+			c.l1DiagTxsScanned++
+			if to != nil {
+				c.l1DiagDestCounts[*to]++
 			}
 		}
-		if sender != c.batcherAddr {
+
+		if to == nil || *to != c.batchInbox {
 			continue
 		}
 
 		// Batcher tx found -- record posting frequency
-		foundBatcher = true
 		if !c.lastBatcherTxTime.IsZero() {
 			interval := blockTime.Sub(c.lastBatcherTxTime).Seconds()
 			c.metrics.AddPostingFreq(blockTime, interval)
@@ -320,12 +477,122 @@ func (c *Collector) processL1Block(blockNum uint64) {
 			c.metrics.AppendLog("[batcher] first post detected L1 #%d", blockNum)
 		}
 		c.lastBatcherTxTime = blockTime
+		c.metrics.SetBatcherStaleness(0, blockTime)
 	}
 
-	// Push 0 when no batcher tx in this block to keep the chart advancing
-	if !foundBatcher {
-		c.metrics.AddPostingFreq(blockTime, 0)
+	// Enhanced diagnostics: after processing an L1 block with txs, log all unique destinations
+	if txCount > 0 && c.l1DiagBlocks < 3 {
+		c.l1DiagBlocks++
+		if c.l1DiagBlocks == 3 {
+			c.logDiagnosticSummary(blockNum)
+		}
 	}
+
+	// Don't push 0 for posting freq when there's no batcher tx in this block.
+	// Pushing 0 flattens the chart (real intervals like 30s become invisible
+	// against the zero baseline). Only push actual intervals.
+}
+
+// logDiagnosticSummary logs a summary of L1 tx destinations after scanning the first few blocks.
+func (c *Collector) logDiagnosticSummary(upToBlock uint64) {
+	if c.l1DiagSummaryLogged {
+		return
+	}
+	c.l1DiagSummaryLogged = true
+
+	// Sort destinations by count (descending)
+	type destCount struct {
+		addr  common.Address
+		count int
+	}
+	var dests []destCount
+	for addr, count := range c.l1DiagDestCounts {
+		dests = append(dests, destCount{addr, count})
+	}
+	sort.Slice(dests, func(i, j int) bool { return dests[i].count > dests[j].count })
+
+	matched := 0
+	for _, d := range dests {
+		if d.addr == c.batchInbox {
+			matched = d.count
+		}
+	}
+
+	c.metrics.AppendLog("[diag] scanned %d L1 txs in %d blocks up to #%d, %d matched batch inbox %s",
+		c.l1DiagTxsScanned, c.l1DiagBlocks, upToBlock, matched, c.batchInbox.Hex()[:10]+"...")
+
+	// Show top 5 destinations
+	limit := 5
+	if len(dests) < limit {
+		limit = len(dests)
+	}
+	for i := 0; i < limit; i++ {
+		c.metrics.AppendLog("[diag]   %s (%d txs)", dests[i].addr.Hex(), dests[i].count)
+	}
+
+	// Free the map — no longer needed
+	c.l1DiagDestCounts = nil
+}
+
+// updateBatcherStaleness computes how long since the last batcher post and updates metrics.
+func (c *Collector) updateBatcherStaleness() {
+	if c.lastBatcherTxTime.IsZero() {
+		// Never seen a batcher post
+		c.metrics.SetBatcherStaleness(-1, time.Time{})
+
+		// Warn after processing 10+ L1 blocks with no match
+		if c.l1DiagBlocks >= 3 && !c.batcherWarningLogged {
+			c.batcherWarningLogged = true
+			c.metrics.AppendLog("[batcher] WARNING: no batcher posts detected after scanning %d L1 blocks. Verify batcher is running and batch inbox matches.", c.l1DiagBlocks)
+		}
+		return
+	}
+
+	staleness := time.Since(c.lastBatcherTxTime).Seconds()
+	c.metrics.SetBatcherStaleness(staleness, c.lastBatcherTxTime)
+}
+
+// syncStatusResult holds the relevant fields from optimism_syncStatus response.
+type syncStatusResult struct {
+	UnsafeL2 struct {
+		Number uint64 `json:"number"`
+	} `json:"unsafe_l2"`
+	SafeL2 struct {
+		Number uint64 `json:"number"`
+	} `json:"safe_l2"`
+	FinalizedL2 struct {
+		Number uint64 `json:"number"`
+	} `json:"finalized_l2"`
+}
+
+// pollSyncStatus queries the op-node for sync status and updates safe head lag.
+func (c *Collector) pollSyncStatus() {
+	if c.nodeRPC == nil {
+		return
+	}
+
+	var raw json.RawMessage
+	err := c.nodeRPC.CallContext(c.ctx, &raw, "optimism_syncStatus")
+	if err != nil {
+		c.metrics.AppendLog("[sync] optimism_syncStatus error: %v", err)
+		return
+	}
+
+	var status syncStatusResult
+	if err := json.Unmarshal(raw, &status); err != nil {
+		c.metrics.AppendLog("[sync] failed to parse syncStatus: %v", err)
+		return
+	}
+
+	unsafeL2 := status.UnsafeL2.Number
+	safeL2 := status.SafeL2.Number
+	c.metrics.SetSyncStatus(unsafeL2, safeL2)
+
+	var lag float64
+	if unsafeL2 > safeL2 {
+		lag = float64(unsafeL2 - safeL2)
+	}
+	c.metrics.AddSafeHeadLag(time.Now(), lag)
 }
 
 // fetchPendingAndBalances queries L1 and L2 for pending tx counts and balances.
@@ -374,14 +641,6 @@ func (c *Collector) blockTimeSeconds() uint64 {
 		return c.cfg.Rollup.BlockTime
 	}
 	return 2
-}
-
-// l1ChainID returns the L1 chain ID from config, or mainnet (1) as fallback.
-func (c *Collector) l1ChainID() uint64 {
-	if c.cfg.Rollup != nil && c.cfg.Rollup.L1ChainID > 0 {
-		return c.cfg.Rollup.L1ChainID
-	}
-	return params.MainnetChainConfig.ChainID.Uint64()
 }
 
 // txCostFromReceipt computes the total tx cost from receipt (gas + L1 fee).

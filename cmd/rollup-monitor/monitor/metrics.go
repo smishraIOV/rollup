@@ -1,8 +1,10 @@
 package monitor
 
 import (
+	"encoding/csv"
 	"fmt"
 	"io"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -187,16 +189,18 @@ type MetricsStore struct {
 	PostingFreq  *RingBuffer // Seconds since last batcher posting
 	Deposits     *RingBuffer // Number of deposits per L2 block
 	Withdrawals  *RingBuffer // Number of withdrawals per L2 block
+	SafeHeadLag  *RingBuffer // Blocks between unsafe and safe L2 head
 
 	// Per-metric peak/average summaries
-	sumTPS      MetricSummary
-	sumL2Cost   MetricSummary
-	sumL2Speed  MetricSummary
-	sumL2Count  MetricSummary
-	sumL1Count  MetricSummary
-	sumPostFreq MetricSummary
-	sumDeposits MetricSummary
-	sumWithdraw MetricSummary
+	sumTPS         MetricSummary
+	sumL2Cost      MetricSummary
+	sumL2Speed     MetricSummary
+	sumL2Count     MetricSummary
+	sumL1Count     MetricSummary
+	sumPostFreq    MetricSummary
+	sumDeposits    MetricSummary
+	sumWithdraw    MetricSummary
+	sumSafeHeadLag MetricSummary
 
 	// Current traffic context (set by TUI when traffic state changes)
 	trafficCtx string
@@ -209,6 +213,14 @@ type MetricsStore struct {
 	// Latest block numbers
 	LatestL2Block uint64
 	LatestL1Block uint64
+
+	// Sync status from op-node (optimism_syncStatus)
+	UnsafeL2 uint64 // latest unsafe L2 head from op-node
+	SafeL2   uint64 // latest safe L2 head from op-node
+
+	// Batcher staleness: seconds since last detected batcher post (-1 = never seen)
+	BatcherStaleness float64
+	LastBatcherPost  time.Time // time of last detected batcher tx (zero = never)
 
 	// Pending txs and balances
 	L1PendingTxs uint64
@@ -232,17 +244,148 @@ type MetricsStore struct {
 // NewMetricsStore creates a MetricsStore with the given history size for all ring buffers.
 func NewMetricsStore(historySize int) *MetricsStore {
 	return &MetricsStore{
-		TPS:         NewRingBuffer(historySize),
-		L2TxCost:    NewRingBuffer(historySize),
-		L2TxSpeed:   NewRingBuffer(historySize),
-		L2TxCount:   NewRingBuffer(historySize),
-		L1TxCount:   NewRingBuffer(historySize),
-		PostingFreq: NewRingBuffer(historySize),
-		Deposits:    NewRingBuffer(historySize),
-		Withdrawals: NewRingBuffer(historySize),
-		Status:      "Initializing...",
-		Log:         NewLogBuffer(50),
+		TPS:              NewRingBuffer(historySize),
+		L2TxCost:         NewRingBuffer(historySize),
+		L2TxSpeed:        NewRingBuffer(historySize),
+		L2TxCount:        NewRingBuffer(historySize),
+		L1TxCount:        NewRingBuffer(historySize),
+		PostingFreq:      NewRingBuffer(historySize),
+		Deposits:         NewRingBuffer(historySize),
+		Withdrawals:      NewRingBuffer(historySize),
+		SafeHeadLag:      NewRingBuffer(historySize),
+		BatcherStaleness: -1, // -1 = never seen
+		Status:           "Initializing...",
+		Log:              NewLogBuffer(50),
 	}
+}
+
+// LoadFromCSV reads a previously exported stats CSV file and populates the ring buffers,
+// metric summaries, and cumulative counters. Returns the last L2 and L1 block numbers
+// seen so the collector knows where to resume. Only the last N rows (matching the ring
+// buffer capacity) are kept to avoid memory waste on very large files.
+func (m *MetricsStore) LoadFromCSV(r io.Reader) (lastL2Block uint64, lastL1Block uint64, rowCount int, err error) {
+	reader := csv.NewReader(r)
+	reader.FieldsPerRecord = -1 // allow variable number of fields
+	reader.TrimLeadingSpace = true
+
+	// Read all records
+	records, err := reader.ReadAll()
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("read CSV: %w", err)
+	}
+	if len(records) < 2 {
+		return 0, 0, 0, nil // header only or empty
+	}
+
+	// Skip header row
+	dataRows := records[1:]
+
+	// Only keep the last N rows (matching ring buffer capacity)
+	cap := m.TPS.cap
+	startIdx := 0
+	if len(dataRows) > cap {
+		startIdx = len(dataRows) - cap
+	}
+	dataRows = dataRows[startIdx:]
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	for _, row := range dataRows {
+		if len(row) < 11 {
+			continue // skip malformed rows
+		}
+
+		// Parse timestamp
+		t, terr := time.Parse("2006-01-02T15:04:05.000Z", row[0])
+		if terr != nil {
+			// Try alternate format without millis
+			t, terr = time.Parse("2006-01-02T15:04:05Z", row[0])
+			if terr != nil {
+				continue
+			}
+		}
+
+		l2Block := parseUint64(row[1])
+		l1Block := parseUint64(row[2])
+		tps := parseFloat64(row[3])
+		l2TxCost := parseFloat64(row[4])
+		l2TxSpeed := parseFloat64(row[5])
+		l2TxCount := parseFloat64(row[6])
+		l1TxCount := parseFloat64(row[7])
+		postFreq := parseFloat64(row[8])
+		deposits := parseFloat64(row[9])
+		wdls := parseFloat64(row[10])
+
+		// Push into ring buffers (no peak logging during import)
+		m.TPS.Add(TimeValue{Time: t, Value: tps})
+		m.sumTPS.record(tps, t, "csv-import")
+		m.L2TxCost.Add(TimeValue{Time: t, Value: l2TxCost})
+		m.sumL2Cost.record(l2TxCost, t, "csv-import")
+		m.L2TxSpeed.Add(TimeValue{Time: t, Value: l2TxSpeed})
+		m.sumL2Speed.record(l2TxSpeed, t, "csv-import")
+		m.L2TxCount.Add(TimeValue{Time: t, Value: l2TxCount})
+		m.sumL2Count.record(l2TxCount, t, "csv-import")
+		m.L1TxCount.Add(TimeValue{Time: t, Value: l1TxCount})
+		m.sumL1Count.record(l1TxCount, t, "csv-import")
+		m.PostingFreq.Add(TimeValue{Time: t, Value: postFreq})
+		m.sumPostFreq.record(postFreq, t, "csv-import")
+		m.Deposits.Add(TimeValue{Time: t, Value: deposits})
+		m.sumDeposits.record(deposits, t, "csv-import")
+		m.Withdrawals.Add(TimeValue{Time: t, Value: wdls})
+		m.sumWithdraw.record(wdls, t, "csv-import")
+
+		// Safe head lag (column 18, optional — may not be present in older CSVs)
+		if len(row) >= 19 {
+			safeHeadLag := parseFloat64(row[18])
+			m.SafeHeadLag.Add(TimeValue{Time: t, Value: safeHeadLag})
+			m.sumSafeHeadLag.record(safeHeadLag, t, "csv-import")
+		}
+
+		// Track block numbers
+		if l2Block > lastL2Block {
+			lastL2Block = l2Block
+		}
+		if l1Block > lastL1Block {
+			lastL1Block = l1Block
+		}
+
+		rowCount++
+	}
+
+	// Restore cumulative counters from the last row (columns 11-17 if present)
+	if len(dataRows) > 0 {
+		lastRow := dataRows[len(dataRows)-1]
+		if len(lastRow) >= 14 {
+			m.TotalL2Txs = int64(parseUint64(lastRow[11]))
+			m.TotalDeposits = int64(parseUint64(lastRow[12]))
+			m.TotalWithdrawals = int64(parseUint64(lastRow[13]))
+		}
+		if len(lastRow) >= 18 {
+			m.L1PendingTxs = parseUint64(lastRow[14])
+			m.L2PendingTxs = parseUint64(lastRow[15])
+			m.L1Balance = parseFloat64(lastRow[16])
+			m.L2Balance = parseFloat64(lastRow[17])
+		}
+	}
+
+	// Set latest block numbers
+	m.LatestL1Block = lastL1Block
+	m.LatestL2Block = lastL2Block
+
+	return lastL2Block, lastL1Block, rowCount, nil
+}
+
+// parseFloat64 parses a string to float64, returning 0 on error.
+func parseFloat64(s string) float64 {
+	v, _ := strconv.ParseFloat(s, 64)
+	return v
+}
+
+// parseUint64 parses a string to uint64, returning 0 on error.
+func parseUint64(s string) uint64 {
+	v, _ := strconv.ParseUint(s, 10, 64)
+	return v
 }
 
 // SetTrafficContext updates the traffic context string used to annotate peaks.
@@ -327,6 +470,32 @@ func (m *MetricsStore) AddWithdrawals(t time.Time, count float64) {
 	m.TotalWithdrawals += int64(count)
 }
 
+// AddSafeHeadLag records the gap between unsafe and safe L2 heads.
+func (m *MetricsStore) AddSafeHeadLag(t time.Time, lagBlocks float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.SafeHeadLag, &m.sumSafeHeadLag, "Safe Head Lag", t, lagBlocks)
+}
+
+// SetSyncStatus updates the unsafe and safe L2 head numbers from op-node.
+func (m *MetricsStore) SetSyncStatus(unsafeL2, safeL2 uint64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.UnsafeL2 = unsafeL2
+	m.SafeL2 = safeL2
+}
+
+// SetBatcherStaleness updates the batcher staleness (seconds since last post).
+// Use -1 to indicate no batcher post has ever been detected.
+func (m *MetricsStore) SetBatcherStaleness(seconds float64, lastPost time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.BatcherStaleness = seconds
+	if !lastPost.IsZero() {
+		m.LastBatcherPost = lastPost
+	}
+}
+
 // SetLatestBlocks updates the latest block numbers.
 func (m *MetricsStore) SetLatestBlocks(l1, l2 uint64) {
 	m.mu.Lock()
@@ -370,7 +539,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -389,16 +558,19 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		return
 	}
 
-	// Get latest L1 tx count and posting freq from ring buffers
-	var l1TxCount, postFreq float64
+	// Get latest L1 tx count, posting freq, and safe head lag from ring buffers
+	var l1TxCount, postFreq, safeHeadLag float64
 	if last, ok := m.L1TxCount.Last(); ok {
 		l1TxCount = last.Value
 	}
 	if last, ok := m.PostingFreq.Last(); ok {
 		postFreq = last.Value
 	}
+	if last, ok := m.SafeHeadLag.Last(); ok {
+		safeHeadLag = last.Value
+	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f\n",
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
@@ -417,6 +589,7 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		m.L2PendingTxs,
 		m.L1Balance,
 		m.L2Balance,
+		safeHeadLag,
 	)
 }
 
@@ -442,16 +615,18 @@ type Snapshot struct {
 	PostingFreq []TimeValue
 	Deposits    []TimeValue
 	Withdrawals []TimeValue
+	SafeHeadLag []TimeValue
 
 	// Per-metric summaries (peak + avg)
-	SumTPS      SummarySnapshot
-	SumL2Cost   SummarySnapshot
-	SumL2Speed  SummarySnapshot
-	SumL2Count  SummarySnapshot
-	SumL1Count  SummarySnapshot
-	SumPostFreq SummarySnapshot
-	SumDeposits SummarySnapshot
-	SumWithdraw SummarySnapshot
+	SumTPS         SummarySnapshot
+	SumL2Cost      SummarySnapshot
+	SumL2Speed     SummarySnapshot
+	SumL2Count     SummarySnapshot
+	SumL1Count     SummarySnapshot
+	SumPostFreq    SummarySnapshot
+	SumDeposits    SummarySnapshot
+	SumWithdraw    SummarySnapshot
+	SumSafeHeadLag SummarySnapshot
 
 	TotalDeposits    int64
 	TotalWithdrawals int64
@@ -459,6 +634,14 @@ type Snapshot struct {
 
 	LatestL1Block uint64
 	LatestL2Block uint64
+
+	// Sync status from op-node
+	UnsafeL2 uint64
+	SafeL2   uint64
+
+	// Batcher staleness: seconds since last post (-1 = never seen)
+	BatcherStaleness float64
+	LastBatcherPost  time.Time
 
 	L1PendingTxs uint64
 	L2PendingTxs uint64
@@ -497,6 +680,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		PostingFreq:      m.PostingFreq.Entries(),
 		Deposits:         m.Deposits.Entries(),
 		Withdrawals:      m.Withdrawals.Entries(),
+		SafeHeadLag:      m.SafeHeadLag.Entries(),
 		SumTPS:           summarySnap(&m.sumTPS, false),
 		SumL2Cost:        summarySnap(&m.sumL2Cost, true),
 		SumL2Speed:       summarySnap(&m.sumL2Speed, true),
@@ -505,11 +689,16 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		SumPostFreq:      summarySnap(&m.sumPostFreq, true),
 		SumDeposits:      summarySnap(&m.sumDeposits, false),
 		SumWithdraw:      summarySnap(&m.sumWithdraw, false),
+		SumSafeHeadLag:   summarySnap(&m.sumSafeHeadLag, false),
 		TotalDeposits:    m.TotalDeposits,
 		TotalWithdrawals: m.TotalWithdrawals,
 		TotalL2Txs:       m.TotalL2Txs,
 		LatestL1Block:    m.LatestL1Block,
 		LatestL2Block:    m.LatestL2Block,
+		UnsafeL2:         m.UnsafeL2,
+		SafeL2:           m.SafeL2,
+		BatcherStaleness: m.BatcherStaleness,
+		LastBatcherPost:  m.LastBatcherPost,
 		L1PendingTxs:     m.L1PendingTxs,
 		L2PendingTxs:     m.L2PendingTxs,
 		L1Balance:        m.L1Balance,

@@ -37,6 +37,11 @@ func main() {
 				EnvVars: []string{"L2_RPC_URL"},
 			},
 			&cli.StringFlag{
+				Name:    "node-rpc",
+				Usage:   "op-node RPC URL for sync status (overrides config)",
+				EnvVars: []string{"NODE_RPC_URL"},
+			},
+			&cli.StringFlag{
 				Name:    "workdir",
 				Usage:   "Working directory containing rollup.json and l1.json",
 				EnvVars: []string{"WORKDIR"},
@@ -45,6 +50,16 @@ func main() {
 				Name:    "private-key",
 				Usage:   "Private key (hex) for sending txs; env: ROLLUP_STATS_PRIVATE_KEY",
 				EnvVars: []string{"ROLLUP_STATS_PRIVATE_KEY"},
+			},
+			&cli.IntFlag{
+				Name:    "history-blocks",
+				Usage:   "Number of L2 blocks to replay from chain on startup (0 = disabled)",
+				EnvVars: []string{"HISTORY_BLOCKS"},
+			},
+			&cli.StringFlag{
+				Name:    "load-stats",
+				Usage:   "Path to CSV stats file to load on startup (auto-detected from workdir if not set)",
+				EnvVars: []string{"LOAD_STATS"},
 			},
 		},
 		Action: run,
@@ -80,7 +95,7 @@ func run(c *cli.Context) error {
 
 	// Resolve config with CLI overrides
 	pk := strings.TrimSpace(strings.TrimPrefix(c.String("private-key"), "0x"))
-	cfg, err := monitor.ResolveConfig(file, c.String("l1-rpc"), c.String("l2-rpc"), c.String("workdir"), pk)
+	cfg, err := monitor.ResolveConfig(file, c.String("l1-rpc"), c.String("l2-rpc"), c.String("node-rpc"), c.String("workdir"), pk, c.String("load-stats"), c.Int("history-blocks"))
 	if err != nil {
 		return fmt.Errorf("resolve config: %w", err)
 	}
@@ -102,11 +117,38 @@ func run(c *cli.Context) error {
 		metrics.AppendLog("--- rollup-monitor started (L1=%s L2=%s workdir=%s) ---", cfg.L1RPC, cfg.L2RPC, cfg.WorkDir)
 	}
 
-	// Open stats CSV file for analytics export
+	// Determine stats CSV path
 	statsPath := "rollup-monitor-stats.csv"
 	if cfg.WorkDir != "" {
 		statsPath = filepath.Join(cfg.WorkDir, "rollup-monitor-stats.csv")
 	}
+
+	// Load historical data from CSV if available
+	var csvLastL2, csvLastL1 uint64
+	csvLoaded := false
+	loadPath := cfg.LoadStatsPath
+	if loadPath == "" {
+		// Auto-detect: use the stats CSV from workdir if it exists
+		if _, serr := os.Stat(statsPath); serr == nil {
+			loadPath = statsPath
+		}
+	}
+	if loadPath != "" {
+		if csvFile, oerr := os.Open(loadPath); oerr == nil {
+			l2, l1, rows, lerr := metrics.LoadFromCSV(csvFile)
+			csvFile.Close()
+			if lerr != nil {
+				metrics.AppendLog("[startup] CSV load error: %v", lerr)
+			} else if rows > 0 {
+				csvLastL2 = l2
+				csvLastL1 = l1
+				csvLoaded = true
+				metrics.AppendLog("[startup] loaded %d data points from %s (L2 #%d, L1 #%d)", rows, loadPath, l2, l1)
+			}
+		}
+	}
+
+	// Open stats CSV file for analytics export (append mode)
 	statsFile, err := os.OpenFile(statsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: could not open stats file %s: %v\n", statsPath, err)
@@ -132,6 +174,12 @@ func run(c *cli.Context) error {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: collector init failed: %v (charts will show no data until connection is available)\n", err)
 	} else {
+		// Configure backfill
+		if csvLoaded {
+			collector.SetStartBlocks(csvLastL2, csvLastL1)
+		} else if cfg.HistoryBlocks > 0 {
+			collector.SetHistoryBlocks(cfg.HistoryBlocks)
+		}
 		m.SetCollector(collector)
 		go collector.Run()
 	}

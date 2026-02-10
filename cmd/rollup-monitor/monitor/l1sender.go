@@ -4,11 +4,21 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/ethclient/gethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+
+	"github.com/ethereum-optimism/optimism/op-node/bindings"
+	bindingspreview "github.com/ethereum-optimism/optimism/op-node/bindings/preview"
+	"github.com/ethereum-optimism/optimism/op-node/withdrawals"
 )
 
 // L1Sender handles sending deposits (L1->L2) and withdrawals (L2->L1).
@@ -18,6 +28,7 @@ type L1Sender struct {
 	metrics *MetricsStore
 	l1      *ethclient.Client
 	l2      *ethclient.Client
+	l2RPC   *rpc.Client // raw RPC client for gethclient (eth_getProof)
 
 	bridgeAmountWei *big.Int
 }
@@ -45,6 +56,13 @@ func NewL1Sender(ctx context.Context, cfg *Config, metrics *MetricsStore) (*L1Se
 		return nil, fmt.Errorf("dial L2 for sender: %w", err)
 	}
 
+	l2RPC, err := rpc.DialContext(ctx, cfg.L2RPC)
+	if err != nil {
+		l1.Close()
+		l2.Close()
+		return nil, fmt.Errorf("dial L2 RPC for sender: %w", err)
+	}
+
 	// Parse bridge amount
 	amount := parseBridgeAmount(cfg.BridgeAmountRBTC)
 
@@ -54,6 +72,7 @@ func NewL1Sender(ctx context.Context, cfg *Config, metrics *MetricsStore) (*L1Se
 		metrics:         metrics,
 		l1:              l1,
 		l2:              l2,
+		l2RPC:           l2RPC,
 		bridgeAmountWei: amount,
 	}, nil
 }
@@ -130,7 +149,13 @@ func (s *L1Sender) Deposit() {
 	s.metrics.AppendLog("[deposit] tx %s sent (receipt timeout after 120s)", signed.Hash().Hex()[:10])
 }
 
-// Withdraw initiates a withdrawal from L2 to L1 by sending value to L2ToL1MessagePasser.
+// Withdraw performs the full L2-to-L1 withdrawal flow:
+// 1. Initiate withdrawal on L2 (send to L2ToL1MessagePasser)
+// 2. Wait for dispute game covering the L2 block
+// 3. Prove withdrawal on L1
+// 4. Resolve dispute game
+// 5. Wait for challenge period
+// 6. Finalize withdrawal on L1
 func (s *L1Sender) Withdraw() {
 	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
@@ -140,12 +165,13 @@ func (s *L1Sender) Withdraw() {
 
 	from := crypto.PubkeyToAddress(pk.PublicKey)
 
-	s.metrics.AppendLog("[withdraw] sending %s RBTC from %s to L2ToL1MessagePasser...",
+	// ---- Step 1: Initiate withdrawal on L2 ----
+	s.metrics.AppendLog("[withdraw] step 1/6: initiating %s RBTC from %s on L2...",
 		weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10])
 
-	chainID, err := s.l2.ChainID(s.ctx)
+	l2ChainID, err := s.l2.ChainID(s.ctx)
 	if err != nil {
-		s.metrics.AppendLog("[withdraw] chainID error: %v", err)
+		s.metrics.AppendLog("[withdraw] L2 chainID error: %v", err)
 		return
 	}
 
@@ -165,7 +191,7 @@ func (s *L1Sender) Withdraw() {
 	}
 
 	tx := types.NewTransaction(nonce, l2ToL1MessagePasserAddr, s.bridgeAmountWei, 100_000, gasPrice, nil)
-	signed, err := types.SignTx(tx, types.LatestSignerForChainID(chainID), pk)
+	signed, err := types.SignTx(tx, types.LatestSignerForChainID(l2ChainID), pk)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] sign error: %v", err)
 		return
@@ -176,30 +202,374 @@ func (s *L1Sender) Withdraw() {
 		return
 	}
 
-	s.metrics.AppendLog("[withdraw] tx sent %s, waiting for L2 receipt...", signed.Hash().Hex()[:10])
+	s.metrics.AppendLog("[withdraw] L2 tx sent %s, waiting for receipt...", signed.Hash().Hex()[:10])
 
-	// Wait for receipt
+	// Wait for L2 receipt
+	var l2Receipt *types.Receipt
 	for i := 0; i < 60; i++ {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-time.After(2 * time.Second):
 		}
-
 		receipt, err := s.l2.TransactionReceipt(s.ctx, signed.Hash())
 		if err == nil && receipt != nil {
 			if receipt.Status != 1 {
 				s.metrics.AppendLog("[withdraw] FAILED at L2 block #%d", receipt.BlockNumber.Uint64())
 				return
 			}
-			s.metrics.AppendLog("[withdraw] initiated at L2 #%d (%s RBTC). Prove+finalize on L1 after challenge period.",
-				receipt.BlockNumber.Uint64(), weiToRBTCStr(s.bridgeAmountWei))
+			l2Receipt = receipt
+			break
+		}
+	}
+	if l2Receipt == nil {
+		s.metrics.AppendLog("[withdraw] receipt timeout after 120s")
+		return
+	}
+
+	s.metrics.AppendLog("[withdraw] initiated at L2 #%d. Starting prove+finalize pipeline...",
+		l2Receipt.BlockNumber.Uint64())
+
+	// Continue in the same goroutine (Withdraw is already called in a goroutine from TUI)
+	s.proveAndFinalize(from, signed.Hash(), l2Receipt)
+}
+
+// proveAndFinalize handles steps 2-6 of the withdrawal flow.
+func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l2Receipt *types.Receipt) {
+	privKey, err := crypto.HexToECDSA(s.cfg.PrivateKey)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] key error: %v", err)
+		return
+	}
+
+	portalAddr := s.cfg.L1Addrs.OptimismPortal()
+	dgfAddr := s.cfg.L1Addrs.DisputeGameFactory()
+
+	if portalAddr == (common.Address{}) {
+		s.metrics.AppendLog("[withdraw] OptimismPortalProxy not configured in l1.json")
+		return
+	}
+	if dgfAddr == (common.Address{}) {
+		s.metrics.AppendLog("[withdraw] DisputeGameFactoryProxy not configured in l1.json")
+		return
+	}
+
+	// ---- Step 2: Wait for dispute game covering our L2 block ----
+	s.metrics.AppendLog("[withdraw] step 2/6: waiting for dispute game covering L2 #%d...", l2Receipt.BlockNumber.Uint64())
+
+	dgfCaller, err := bindings.NewDisputeGameFactoryCaller(dgfAddr, s.l1)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] create DGF caller error: %v", err)
+		return
+	}
+	portal2Caller, err := bindingspreview.NewOptimismPortal2Caller(portalAddr, s.l1)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] create portal2 caller error: %v", err)
+		return
+	}
+
+	// Poll until a dispute game covers our L2 block
+	var gameL2BlockNumber *big.Int
+	deadline := time.After(10 * time.Minute)
+	for {
+		select {
+		case <-s.ctx.Done():
 			return
+		case <-deadline:
+			s.metrics.AppendLog("[withdraw] timeout waiting for dispute game (10m). Is op-proposer running?")
+			return
+		case <-time.After(5 * time.Second):
+		}
+
+		latestGame, err := withdrawals.FindLatestGame(s.ctx, dgfCaller, portal2Caller)
+		if err != nil {
+			// No games yet, keep waiting
+			continue
+		}
+		gameL2BlockNumber = new(big.Int).SetBytes(latestGame.ExtraData[0:32])
+		if gameL2BlockNumber.Cmp(l2Receipt.BlockNumber) >= 0 {
+			s.metrics.AppendLog("[withdraw] dispute game found covering L2 #%d (game covers up to #%d)",
+				l2Receipt.BlockNumber.Uint64(), gameL2BlockNumber.Uint64())
+			break
 		}
 	}
 
-	s.metrics.AppendLog("[withdraw] tx %s sent (receipt timeout after 120s)", signed.Hash().Hex()[:10])
+	// Wait one more L1 block for timestamp safety
+	time.Sleep(5 * time.Second)
+
+	// ---- Step 3: Prove withdrawal on L1 ----
+	s.metrics.AppendLog("[withdraw] step 3/6: building withdrawal proof...")
+
+	proofCl := gethclient.New(s.l2RPC)
+	params, err := withdrawals.ProveWithdrawalParametersFaultProofs(
+		s.ctx, proofCl, s.l2, s.l2, l2TxHash, dgfCaller, portal2Caller,
+	)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] build proof error: %v", err)
+		return
+	}
+
+	l1ChainID, err := s.l1.ChainID(s.ctx)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] L1 chainID error: %v", err)
+		return
+	}
+
+	portal, err := bindings.NewOptimismPortal(portalAddr, s.l1)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] create portal error: %v", err)
+		return
+	}
+
+	opts, err := bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] create transactor error: %v", err)
+		return
+	}
+
+	s.metrics.AppendLog("[withdraw] sending proveWithdrawalTransaction on L1...")
+
+	var proveTx *types.Transaction
+	// Retry because estimateGas may fail if the game was just created in the current block
+	for attempt := 0; attempt < 10; attempt++ {
+		proveTx, err = portal.ProveWithdrawalTransaction(
+			opts,
+			bindings.TypesWithdrawalTransaction{
+				Nonce:    params.Nonce,
+				Sender:   params.Sender,
+				Target:   params.Target,
+				Value:    params.Value,
+				GasLimit: params.GasLimit,
+				Data:     params.Data,
+			},
+			params.L2OutputIndex,
+			params.OutputRootProof,
+			params.WithdrawalProof,
+		)
+		if err == nil {
+			break
+		}
+		s.metrics.AppendLog("[withdraw] prove attempt %d failed: %v", attempt+1, err)
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] prove failed after retries: %v", err)
+		return
+	}
+
+	// Wait for prove receipt
+	proveReceipt := s.waitForL1Receipt(proveTx.Hash(), "prove")
+	if proveReceipt == nil {
+		return
+	}
+	if proveReceipt.Status != types.ReceiptStatusSuccessful {
+		s.metrics.AppendLog("[withdraw] prove tx REVERTED at L1 #%d", proveReceipt.BlockNumber.Uint64())
+		return
+	}
+	s.metrics.AppendLog("[withdraw] proved at L1 #%d", proveReceipt.BlockNumber.Uint64())
+
+	// ---- Step 4: Resolve dispute game ----
+	s.metrics.AppendLog("[withdraw] step 4/6: resolving dispute game...")
+
+	// Get the dispute game proxy address from the proven withdrawal
+	wdHash, err := withdrawals.WithdrawalHash(&bindings.L2ToL1MessagePasserMessagePassed{
+		Nonce:    params.Nonce,
+		Sender:   params.Sender,
+		Target:   params.Target,
+		Value:    params.Value,
+		GasLimit: params.GasLimit,
+		Data:     params.Data,
+	})
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] compute withdrawal hash error: %v", err)
+		return
+	}
+
+	proven, err := portal2Caller.ProvenWithdrawals(&bind.CallOpts{Context: s.ctx}, wdHash, from)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] get proven withdrawal error: %v", err)
+		return
+	}
+
+	gameProxy := proven.DisputeGameProxy
+	s.metrics.AppendLog("[withdraw] dispute game at %s, resolving...", gameProxy.Hex()[:10])
+
+	// Build minimal ABI for resolveClaim and resolve
+	if err := s.resolveDisputeGame(l1ChainID, gameProxy); err != nil {
+		s.metrics.AppendLog("[withdraw] game resolution error: %v", err)
+		return
+	}
+
+	// ---- Step 5: Wait for challenge period ----
+	s.metrics.AppendLog("[withdraw] step 5/6: waiting for challenge period...")
+
+	// Poll CheckWithdrawal until it succeeds
+	checkDeadline := time.After(10 * time.Minute)
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-checkDeadline:
+			s.metrics.AppendLog("[withdraw] timeout waiting for challenge period (10m)")
+			return
+		case <-time.After(5 * time.Second):
+		}
+
+		err := portal2Caller.CheckWithdrawal(&bind.CallOpts{Context: s.ctx}, wdHash, from)
+		if err == nil {
+			s.metrics.AppendLog("[withdraw] withdrawal ready for finalization!")
+			break
+		}
+	}
+
+	// ---- Step 6: Finalize withdrawal on L1 ----
+	s.metrics.AppendLog("[withdraw] step 6/6: finalizing withdrawal on L1...")
+
+	// Need fresh opts with a new nonce
+	opts, err = bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] create transactor error: %v", err)
+		return
+	}
+
+	finalizeTx, err := portal.FinalizeWithdrawalTransaction(
+		opts,
+		bindings.TypesWithdrawalTransaction{
+			Nonce:    params.Nonce,
+			Sender:   params.Sender,
+			Target:   params.Target,
+			Value:    params.Value,
+			GasLimit: params.GasLimit,
+			Data:     params.Data,
+		},
+	)
+	if err != nil {
+		s.metrics.AppendLog("[withdraw] finalize tx error: %v", err)
+		return
+	}
+
+	finalizeReceipt := s.waitForL1Receipt(finalizeTx.Hash(), "finalize")
+	if finalizeReceipt == nil {
+		return
+	}
+	if finalizeReceipt.Status != types.ReceiptStatusSuccessful {
+		s.metrics.AppendLog("[withdraw] finalize REVERTED at L1 #%d", finalizeReceipt.BlockNumber.Uint64())
+		return
+	}
+
+	s.metrics.AppendLog("[withdraw] COMPLETE! %s RBTC returned to %s at L1 #%d",
+		weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10], finalizeReceipt.BlockNumber.Uint64())
 }
+
+// resolveDisputeGame calls resolveClaim(0, 0) then resolve() on the dispute game proxy.
+func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Address) error {
+	privKey, err := crypto.HexToECDSA(s.cfg.PrivateKey)
+	if err != nil {
+		return fmt.Errorf("key error: %w", err)
+	}
+
+	// Parse minimal ABI for FaultDisputeGame
+	gameABI, err := abi.JSON(strings.NewReader(faultDisputeGameABI))
+	if err != nil {
+		return fmt.Errorf("parse game ABI: %w", err)
+	}
+
+	contract := bind.NewBoundContract(gameProxy, gameABI, s.l1, s.l1, s.l1)
+
+	opts, err := bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
+	if err != nil {
+		return fmt.Errorf("create transactor: %w", err)
+	}
+
+	// Retry resolveClaim until it succeeds (game clock may not have expired yet)
+	resolveClaimDeadline := time.After(10 * time.Minute)
+	for {
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-resolveClaimDeadline:
+			return fmt.Errorf("timeout waiting for game clock to expire")
+		case <-time.After(10 * time.Second):
+		}
+
+		tx, err := contract.Transact(opts, "resolveClaim", big.NewInt(0), big.NewInt(0))
+		if err != nil {
+			// Game clock hasn't expired yet, keep waiting
+			continue
+		}
+
+		receipt := s.waitForL1Receipt(tx.Hash(), "resolveClaim")
+		if receipt != nil && receipt.Status == types.ReceiptStatusSuccessful {
+			s.metrics.AppendLog("[withdraw] resolveClaim succeeded at L1 #%d", receipt.BlockNumber.Uint64())
+			break
+		}
+		// If reverted, the claim may already be resolved; try resolve() next
+		if receipt != nil {
+			break
+		}
+	}
+
+	// Call resolve()
+	opts, err = bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
+	if err != nil {
+		return fmt.Errorf("create transactor: %w", err)
+	}
+
+	tx, err := contract.Transact(opts, "resolve")
+	if err != nil {
+		// Game may already be resolved
+		s.metrics.AppendLog("[withdraw] resolve() call error (may already be resolved): %v", err)
+		return nil
+	}
+
+	receipt := s.waitForL1Receipt(tx.Hash(), "resolve")
+	if receipt != nil && receipt.Status == types.ReceiptStatusSuccessful {
+		s.metrics.AppendLog("[withdraw] game resolved at L1 #%d", receipt.BlockNumber.Uint64())
+	} else if receipt != nil {
+		s.metrics.AppendLog("[withdraw] resolve may have been front-run (game likely already resolved)")
+	}
+
+	return nil
+}
+
+// waitForL1Receipt polls for a transaction receipt on L1.
+func (s *L1Sender) waitForL1Receipt(txHash common.Hash, label string) *types.Receipt {
+	for i := 0; i < 60; i++ {
+		select {
+		case <-s.ctx.Done():
+			return nil
+		case <-time.After(2 * time.Second):
+		}
+		receipt, err := s.l1.TransactionReceipt(s.ctx, txHash)
+		if err == nil && receipt != nil {
+			return receipt
+		}
+	}
+	s.metrics.AppendLog("[withdraw] %s receipt timeout (tx %s)", label, txHash.Hex()[:10])
+	return nil
+}
+
+// Minimal ABI for FaultDisputeGame contract (only resolveClaim and resolve).
+const faultDisputeGameABI = `[
+	{
+		"inputs": [{"name": "_claimIndex", "type": "uint256"}, {"name": "_numToResolve", "type": "uint256"}],
+		"name": "resolveClaim",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "resolve",
+		"outputs": [{"name": "status_", "type": "uint8"}],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	}
+]`
 
 // parseBridgeAmount converts an RBTC string like "0.01" to wei.
 func parseBridgeAmount(rbtcStr string) *big.Int {

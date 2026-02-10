@@ -18,16 +18,18 @@ import (
 type GeneralConfig struct {
 	L1RPC      string `toml:"l1_rpc"`
 	L2RPC      string `toml:"l2_rpc"`
+	NodeRPC    string `toml:"node_rpc"`
 	WorkDir    string `toml:"workdir"`
 	PrivateKey string `toml:"private_key"`
 }
 
 // MonitorConfig is the [monitor] section of the TOML config file.
 type MonitorConfig struct {
-	PollInterval    string  `toml:"poll_interval"`
-	HistorySize     int     `toml:"history_size"`
-	TrafficRate     float64 `toml:"traffic_rate"`
-	BridgeAmountRBTC string `toml:"bridge_amount_rbtc"`
+	PollInterval     string  `toml:"poll_interval"`
+	HistorySize      int     `toml:"history_size"`
+	HistoryBlocks    int     `toml:"history_blocks"`
+	TrafficRate      float64 `toml:"traffic_rate"`
+	BridgeAmountRBTC string  `toml:"bridge_amount_rbtc"`
 }
 
 // ConfigFile is the full TOML file structure.
@@ -40,11 +42,14 @@ type ConfigFile struct {
 type Config struct {
 	L1RPC      string
 	L2RPC      string
+	NodeRPC    string // op-node RPC for sync status (optimism_syncStatus)
 	WorkDir    string
 	PrivateKey string
 
 	PollInterval     time.Duration
 	HistorySize      int
+	HistoryBlocks    int    // Number of L2 blocks to replay on startup (0 = disabled)
+	LoadStatsPath    string // Path to CSV stats file to load on startup (empty = auto-detect)
 	TrafficRate      float64
 	BridgeAmountRBTC string
 
@@ -56,12 +61,14 @@ type Config struct {
 func DefaultConfigFile() ConfigFile {
 	return ConfigFile{
 		General: GeneralConfig{
-			L1RPC:  "https://public-node.testnet.rsk.co",
-			L2RPC:  "http://127.0.0.1:8545",
+			L1RPC:   "https://public-node.testnet.rsk.co",
+			L2RPC:   "http://127.0.0.1:8545",
+			NodeRPC: "http://127.0.0.1:9545",
 		},
 		Monitor: MonitorConfig{
 			PollInterval:     "2s",
 			HistorySize:      100,
+			HistoryBlocks:    500,
 			TrafficRate:      0,
 			BridgeAmountRBTC: "0.01",
 		},
@@ -90,13 +97,15 @@ func LoadConfigFile(path string) (ConfigFile, error) {
 
 // ResolveConfig merges ConfigFile defaults with CLI flag overrides and loads rollup data
 // from the workdir.
-func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagWorkDir, flagPrivateKey string) (*Config, error) {
+func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkDir, flagPrivateKey, flagLoadStats string, flagHistoryBlocks int) (*Config, error) {
 	cfg := &Config{
 		L1RPC:            file.General.L1RPC,
 		L2RPC:            file.General.L2RPC,
+		NodeRPC:          file.General.NodeRPC,
 		WorkDir:          file.General.WorkDir,
 		PrivateKey:       NormalizePrivateKey(file.General.PrivateKey),
 		HistorySize:      file.Monitor.HistorySize,
+		HistoryBlocks:    file.Monitor.HistoryBlocks,
 		TrafficRate:      file.Monitor.TrafficRate,
 		BridgeAmountRBTC: file.Monitor.BridgeAmountRBTC,
 	}
@@ -108,11 +117,23 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagWorkDir, flagPriva
 	if flagL2RPC != "" {
 		cfg.L2RPC = flagL2RPC
 	}
+	if flagNodeRPC != "" {
+		cfg.NodeRPC = flagNodeRPC
+	}
 	if flagWorkDir != "" {
 		cfg.WorkDir = flagWorkDir
 	}
 	if flagPrivateKey != "" {
 		cfg.PrivateKey = NormalizePrivateKey(flagPrivateKey)
+	}
+
+	// History blocks override
+	if flagHistoryBlocks > 0 {
+		cfg.HistoryBlocks = flagHistoryBlocks
+	}
+	// Load stats path override
+	if flagLoadStats != "" {
+		cfg.LoadStatsPath = flagLoadStats
 	}
 
 	// Env overrides
@@ -207,6 +228,11 @@ func (l L1Contracts) OptimismPortal() common.Address {
 	return common.HexToAddress(l["OptimismPortalProxy"])
 }
 
+// DisputeGameFactory returns the DisputeGameFactory proxy address.
+func (l L1Contracts) DisputeGameFactory() common.Address {
+	return common.HexToAddress(l["DisputeGameFactoryProxy"])
+}
+
 // LoadRollupConfig reads rollup.json from workdir.
 func LoadRollupConfig(workDir string) (*RollupConfig, error) {
 	path := filepath.Join(workDir, "rollup.json")
@@ -244,6 +270,8 @@ func DefaultConfigFileContent() string {
 l1_rpc = "https://public-node.testnet.rsk.co"
 # L2 RPC URL (e.g. local op-geth)
 l2_rpc = "http://127.0.0.1:8545"
+# op-node RPC URL for sync status (safe/unsafe head tracking)
+node_rpc = "http://127.0.0.1:9545"
 # Working directory containing rollup.json and l1.json
 workdir = ""
 # Private key (hex) for sending txs; or set env ROLLUP_STATS_PRIVATE_KEY
@@ -254,6 +282,8 @@ private_key = ""
 poll_interval = "2s"
 # Number of data points to keep in charts
 history_size = 100
+# Number of L2 blocks to replay from chain on startup (0 = disabled)
+history_blocks = 500
 # L2 traffic rate (txs/second, 0 = off). Toggle with 't' in the TUI.
 traffic_rate = 0
 # Amount of RBTC for deposit/withdraw operations
