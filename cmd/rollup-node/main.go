@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -698,7 +699,7 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 		L1: &config.L1EndpointConfig{
 			L1NodeAddr:       cliCtx.String("l1-rpc"),
 			L1TrustRPC:       true, // Hardcoded: trust L1 RPC for PoW chains like RSK
-			L1RPCKind:        sources.RPCKindStandard,
+			L1RPCKind:        sources.RPCKindBasic, // RSK doesn't support eth_getBlockReceipts; use per-tx receipts
 			RateLimit:        0,
 			BatchSize:        20,
 			HttpPollInterval: time.Millisecond * 100,
@@ -722,9 +723,12 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			EnableAdmin: true,
 		},
 		Sync: sync.Config{
-			SyncMode: sync.CLSync,
+			SyncMode:           sync.CLSync,
+			SkipSyncStartCheck: true, // Skip L1-origin sanity checks during walk-back to speed up reset
 		},
-		InteropConfig: &interop.Config{}, // Empty config to disable indexing mode
+		L1EpochPollInterval: 0, // Disabled: RSK doesn't support "safe"/"finalized" block labels
+		SafeDBPath:          filepath.Join(cliCtx.String("datadir"), "safedb"), // Persist safe head progress across restarts
+		InteropConfig:       &interop.Config{},                                // Empty config to disable indexing mode
 		Cancel: func(err error) {
 			log.Warn("op-node requested shutdown", "err", err)
 		},
@@ -852,6 +856,40 @@ func loadL1ChainConfigFromFile(path string, expectedChainID *big.Int) (*params.C
 	return genesis.Config, nil
 }
 
+// gasPriceSuggester is implemented by ethclient.Client but not part of the txmgr.ETHBackend interface.
+type gasPriceSuggester interface {
+	SuggestGasPrice(ctx context.Context) (*big.Int, error)
+}
+
+// rskGasPriceEstimator is a custom gas price estimator for RSK (PoW chain).
+// RSK doesn't support EIP-1559 (no baseFee in headers) or EIP-4844 (no blobs).
+// This estimator uses eth_gasPrice as the base fee, with a minimal tip, so
+// the txmgr's DynamicFeeTx has gasFeeCap ~= 2 * gasPrice (safe overhead).
+func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.Int, *big.Int, *big.Int, error) {
+	// Get gas price from eth_gasPrice (legacy gas pricing)
+	var gasPrice *big.Int
+	if gps, ok := backend.(gasPriceSuggester); ok {
+		var err error
+		gasPrice, err = gps.SuggestGasPrice(ctx)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("eth_gasPrice failed: %w", err)
+		}
+	} else {
+		// Fallback: use a reasonable default for RSK testnet
+		gasPrice = big.NewInt(65_164_000) // ~0.065 gwei (RSK minimum gas price)
+		log.Warn("Backend doesn't support SuggestGasPrice, using default", "gasPrice", gasPrice)
+	}
+
+	// Use gasPrice as baseFee and a minimal tip (1 wei).
+	// The txmgr computes gasFeeCap = baseFee*2 + tip, which gives us ~2x gasPrice headroom.
+	tip := big.NewInt(1)
+
+	log.Debug("RSK gas price estimate", "gasPrice", gasPrice, "tip", tip)
+
+	// Return nil for blob base fee - RSK doesn't support EIP-4844
+	return tip, gasPrice, nil, nil
+}
+
 // startBatcher starts the batch submitter service
 func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherService, error) {
 	l1RPC := cliCtx.String("l1-rpc")
@@ -898,8 +936,8 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 			SafeAbortNonceTooLowCount: 3,
 			FeeLimitMultiplier:        5,
 			FeeLimitThresholdGwei:     100.0,
-			MinTipCapGwei:             1.0,
-			MinBaseFeeGwei:            1.0,
+			MinTipCapGwei:             0,     // RSK uses legacy gas pricing; tip is not meaningful
+			MinBaseFeeGwei:            0,     // Let RSK's eth_gasPrice drive the fee (currently ~0.0076 gwei)
 			RebroadcastInterval:       12 * time.Second,
 			ResubmissionTimeout:       48 * time.Second,
 			NetworkTimeout:            10 * time.Second,
@@ -908,6 +946,8 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 			TxSendTimeout:             0,
 			TxNotInMempoolTimeout:     2 * time.Minute,
 			ReceiptQueryInterval:      1 * time.Second,
+			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
+			UseLegacyTx:              true,                  // RSK doesn't support EIP-1559 tx type
 		},
 
 		LogConfig: oplog.CLIConfig{
@@ -1014,8 +1054,8 @@ func startProposer(ctx context.Context, cliCtx *cli.Context) (*ps.ProposerServic
 			SafeAbortNonceTooLowCount: 3,
 			FeeLimitMultiplier:        5,
 			FeeLimitThresholdGwei:     100.0,
-			MinTipCapGwei:             1.0,
-			MinBaseFeeGwei:            1.0,
+			MinTipCapGwei:             0,     // RSK uses legacy gas pricing
+			MinBaseFeeGwei:            0,     // Let RSK's eth_gasPrice drive the fee
 			RebroadcastInterval:       12 * time.Second,
 			ResubmissionTimeout:       48 * time.Second,
 			NetworkTimeout:            10 * time.Second,
@@ -1024,6 +1064,8 @@ func startProposer(ctx context.Context, cliCtx *cli.Context) (*ps.ProposerServic
 			TxSendTimeout:             0,
 			TxNotInMempoolTimeout:     2 * time.Minute,
 			ReceiptQueryInterval:      1 * time.Second,
+			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
+			UseLegacyTx:              true,                  // RSK doesn't support EIP-1559 tx type
 		},
 
 		LogConfig: oplog.CLIConfig{
