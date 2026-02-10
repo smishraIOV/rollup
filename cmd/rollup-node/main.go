@@ -32,6 +32,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
 	batcherconfig "github.com/ethereum-optimism/optimism/op-batcher/config"
 	"github.com/ethereum-optimism/optimism/op-batcher/flags"
+	ps "github.com/ethereum-optimism/optimism/op-proposer/proposer"
 	"github.com/ethereum-optimism/optimism/op-node/config"
 	"github.com/ethereum-optimism/optimism/op-node/metrics"
 	opnode "github.com/ethereum-optimism/optimism/op-node/node"
@@ -176,6 +177,35 @@ func main() {
 				Value:   0,
 				EnvVars: []string{"BATCHER_MAX_CHANNEL_DURATION"},
 			},
+			// Proposer flags
+			&cli.BoolFlag{
+				Name:    "with-proposer",
+				Usage:   "Enable proposer (L2 output submitter) in the same process",
+				Value:   false,
+				EnvVars: []string{"WITH_PROPOSER"},
+			},
+			&cli.StringFlag{
+				Name:    "proposer-private-key",
+				Usage:   "Private key for proposer to sign proposals (required if --with-proposer is enabled)",
+				EnvVars: []string{"PROPOSER_PRIVATE_KEY"},
+			},
+			&cli.StringFlag{
+				Name:    "dispute-game-factory-address",
+				Usage:   "DisputeGameFactory contract address on L1 (required if --with-proposer is enabled)",
+				EnvVars: []string{"DISPUTE_GAME_FACTORY_ADDRESS"},
+			},
+			&cli.DurationFlag{
+				Name:    "proposer-proposal-interval",
+				Usage:   "Delay between submitting L2 output proposals",
+				Value:   2 * time.Minute,
+				EnvVars: []string{"PROPOSER_PROPOSAL_INTERVAL"},
+			},
+			&cli.UintFlag{
+				Name:    "proposer-game-type",
+				Usage:   "Dispute game type (1 = permissioned)",
+				Value:   1,
+				EnvVars: []string{"PROPOSER_GAME_TYPE"},
+			},
 		},
 		Action: runRollupNode,
 	}
@@ -219,7 +249,10 @@ func runRollupNode(ctx *cli.Context) error {
 	// Initialize op-geth if needed
 	totalSteps := 4
 	if ctx.Bool("with-batcher") {
-		totalSteps = 5
+		totalSteps++
+	}
+	if ctx.Bool("with-proposer") {
+		totalSteps++
 	}
 
 	logStep(fmt.Sprintf("STEP 1/%d: Initializing op-geth datadir if needed...", totalSteps))
@@ -272,13 +305,17 @@ func runRollupNode(ctx *cli.Context) error {
 	log.Info("op-geth WebSocket RPC", "endpoint", fmt.Sprintf("ws://%s:%d", ctx.String("l2-ws-addr"), ctx.Int("l2-ws-port")))
 	log.Info("op-node RPC", "endpoint", fmt.Sprintf("http://%s:%d", ctx.String("op-node-rpc-addr"), ctx.Int("op-node-rpc-port")))
 
+	// Track the current step number for optional components
+	currentStep := 5
+
 	// Optionally start the batcher (after op-node since batcher needs op-node RPC)
 	var batcherService *batcher.BatcherService
 	if ctx.Bool("with-batcher") {
 		// Wait a moment for op-node RPC to be ready
 		time.Sleep(2 * time.Second)
 
-		logStep(fmt.Sprintf("STEP 5/%d: Starting batcher...", totalSteps))
+		logStep(fmt.Sprintf("STEP %d/%d: Starting batcher...", currentStep, totalSteps))
+		currentStep++
 
 		batcherPrivateKey := ctx.String("batcher-private-key")
 		if batcherPrivateKey == "" {
@@ -301,6 +338,43 @@ func runRollupNode(ctx *cli.Context) error {
 
 		logStep("✓ Batcher started successfully!")
 		log.Info("Batcher RPC", "endpoint", "http://127.0.0.1:8548")
+	}
+
+	// Optionally start the proposer (after op-node since proposer needs op-node RPC)
+	var proposerService *ps.ProposerService
+	if ctx.Bool("with-proposer") {
+		// Wait a moment for op-node RPC to be ready (if batcher didn't already wait)
+		if !ctx.Bool("with-batcher") {
+			time.Sleep(2 * time.Second)
+		}
+
+		logStep(fmt.Sprintf("STEP %d/%d: Starting proposer...", currentStep, totalSteps))
+
+		proposerPrivateKey := ctx.String("proposer-private-key")
+		if proposerPrivateKey == "" {
+			return fmt.Errorf("--proposer-private-key is required when --with-proposer is enabled")
+		}
+		dgfAddress := ctx.String("dispute-game-factory-address")
+		if dgfAddress == "" {
+			return fmt.Errorf("--dispute-game-factory-address is required when --with-proposer is enabled")
+		}
+
+		var err error
+		proposerService, err = startProposer(mainCtx, ctx)
+		if err != nil {
+			return fmt.Errorf("failed to start proposer: %w", err)
+		}
+		defer func() {
+			log.Info("Stopping proposer...")
+			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer stopCancel()
+			if err := proposerService.Stop(stopCtx); err != nil {
+				log.Error("Error stopping proposer", "err", err)
+			}
+		}()
+
+		logStep("✓ Proposer started successfully!")
+		log.Info("Proposer RPC", "endpoint", proposerService.HTTPEndpoint())
 	}
 
 	// Wait for context cancellation
@@ -892,6 +966,107 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 	// Start the batcher
 	if err := service.Start(ctx); err != nil {
 		return nil, fmt.Errorf("failed to start batcher: %w", err)
+	}
+
+	return service, nil
+}
+
+// startProposer starts the L2 output proposer service.
+func startProposer(ctx context.Context, cliCtx *cli.Context) (*ps.ProposerService, error) {
+	l1RPC := cliCtx.String("l1-rpc")
+	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
+
+	privateKey := cliCtx.String("proposer-private-key")
+	// Ensure private key has 0x prefix
+	if len(privateKey) > 0 && privateKey[0] != '0' {
+		privateKey = "0x" + privateKey
+	}
+
+	dgfAddress := cliCtx.String("dispute-game-factory-address")
+	proposalInterval := cliCtx.Duration("proposer-proposal-interval")
+	gameType := uint32(cliCtx.Uint("proposer-game-type"))
+
+	log.Info("Starting proposer",
+		"l1_rpc", l1RPC,
+		"rollup_rpc", rollupRPC,
+		"dgf_address", dgfAddress,
+		"proposal_interval", proposalInterval,
+		"game_type", gameType,
+	)
+
+	cfg := &ps.CLIConfig{
+		L1EthRpc:          l1RPC,
+		RollupRpc:         rollupRPC,
+		PollInterval:      2 * time.Second,
+		AllowNonFinalized: true, // Required for PoW L1 chains like RSK (no finality beacon)
+
+		DGFAddress:       dgfAddress,
+		ProposalInterval: proposalInterval,
+		DisputeGameType:  gameType,
+
+		ActiveSequencerCheckDuration: 5 * time.Second,
+		WaitNodeSync:                 false,
+
+		TxMgrConfig: txmgr.CLIConfig{
+			L1RPCURL:                  l1RPC,
+			PrivateKey:                privateKey,
+			NumConfirmations:          1,
+			SafeAbortNonceTooLowCount: 3,
+			FeeLimitMultiplier:        5,
+			FeeLimitThresholdGwei:     100.0,
+			MinTipCapGwei:             1.0,
+			MinBaseFeeGwei:            1.0,
+			RebroadcastInterval:       12 * time.Second,
+			ResubmissionTimeout:       48 * time.Second,
+			NetworkTimeout:            10 * time.Second,
+			RetryInterval:             1 * time.Second,
+			MaxRetries:                10,
+			TxSendTimeout:             0,
+			TxNotInMempoolTimeout:     2 * time.Minute,
+			ReceiptQueryInterval:      1 * time.Second,
+		},
+
+		LogConfig: oplog.CLIConfig{
+			Level:  slog.LevelInfo,
+			Color:  true,
+			Format: oplog.FormatTerminal,
+		},
+
+		MetricsConfig: opmetrics.CLIConfig{
+			Enabled: false,
+		},
+
+		PprofConfig: oppprof.CLIConfig{
+			ListenEnabled: false,
+		},
+
+		RPCConfig: oprpc.CLIConfig{
+			ListenAddr:  "127.0.0.1",
+			ListenPort:  8560,
+			EnableAdmin: true,
+		},
+	}
+
+	// Validate config
+	if err := cfg.Check(); err != nil {
+		return nil, fmt.Errorf("invalid proposer configuration: %w", err)
+	}
+
+	// Create proposer logger with prefix
+	proposerLogger := log.NewLogger(&prefixHandler{
+		Handler: log.NewTerminalHandler(os.Stdout, true),
+		prefix:  "[PROPOSER]",
+	})
+
+	// Create proposer service
+	service, err := ps.ProposerServiceFromCLIConfig(ctx, "embedded", cfg, proposerLogger)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create proposer service: %w", err)
+	}
+
+	// Start the proposer
+	if err := service.Start(ctx); err != nil {
+		return nil, fmt.Errorf("failed to start proposer: %w", err)
 	}
 
 	return service, nil
