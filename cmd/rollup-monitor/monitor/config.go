@@ -25,15 +25,17 @@ type GeneralConfig struct {
 
 // MonitorConfig is the [monitor] section of the TOML config file.
 type MonitorConfig struct {
-	PollInterval      string  `toml:"poll_interval"`
-	HistorySize       int     `toml:"history_size"`
-	HistoryBlocks     int     `toml:"history_blocks"`
-	TrafficRate       float64 `toml:"traffic_rate"`
-	BridgeAmountRBTC  string  `toml:"bridge_amount_rbtc"`
-	USDRIFTokenL1     string  `toml:"usdrif_token_l1"`
-	USDRIFTokenL2     string  `toml:"usdrif_token_l2"`
-	BridgeAmountUSDRIF string `toml:"bridge_amount_usdrif"`
-	BatcherMetricsURL string  `toml:"batcher_metrics_url"`
+	PollInterval       string  `toml:"poll_interval"`
+	HistorySize        int     `toml:"history_size"`
+	HistoryBlocks      int     `toml:"history_blocks"`
+	TrafficRate        float64 `toml:"traffic_rate"`
+	TrafficWorkers     int     `toml:"traffic_workers"`
+	TrafficAccounts    int     `toml:"traffic_accounts"`
+	BridgeAmountRBTC   string  `toml:"bridge_amount_rbtc"`
+	USDRIFTokenL1      string  `toml:"usdrif_token_l1"`
+	USDRIFTokenL2      string  `toml:"usdrif_token_l2"`
+	BridgeAmountUSDRIF string  `toml:"bridge_amount_usdrif"`
+	BatcherMetricsURL  string  `toml:"batcher_metrics_url"`
 }
 
 // ConfigFile is the full TOML file structure.
@@ -55,6 +57,8 @@ type Config struct {
 	HistoryBlocks      int    // Number of L2 blocks to replay on startup (0 = disabled)
 	LoadStatsPath      string // Path to CSV stats file to load on startup (empty = auto-detect)
 	TrafficRate        float64
+	TrafficWorkers     int // Number of concurrent traffic sender goroutines (default 64)
+	TrafficAccounts    int // Number of funded L2 sender accounts (default 1 = master only)
 	BridgeAmountRBTC   string
 	USDRIFTokenL1      string // L1 USDRIF token address (hex)
 	USDRIFTokenL2      string // L2 USDRIF token address (hex)
@@ -115,6 +119,8 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 		HistorySize:        file.Monitor.HistorySize,
 		HistoryBlocks:      file.Monitor.HistoryBlocks,
 		TrafficRate:        file.Monitor.TrafficRate,
+		TrafficWorkers:     file.Monitor.TrafficWorkers,
+		TrafficAccounts:    file.Monitor.TrafficAccounts,
 		BridgeAmountRBTC:   file.Monitor.BridgeAmountRBTC,
 		USDRIFTokenL1:      file.Monitor.USDRIFTokenL1,
 		USDRIFTokenL2:      file.Monitor.USDRIFTokenL2,
@@ -166,6 +172,12 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 	}
 	if cfg.BridgeAmountRBTC == "" {
 		cfg.BridgeAmountRBTC = "0.001"
+	}
+	if cfg.TrafficWorkers <= 0 {
+		cfg.TrafficWorkers = 64
+	}
+	if cfg.TrafficAccounts <= 0 {
+		cfg.TrafficAccounts = 1
 	}
 
 	// Load rollup config and L1 contracts from workdir (optional — collector needs them)
@@ -298,6 +310,10 @@ history_size = 100
 history_blocks = 500
 # L2 traffic rate (txs/second, 0 = off). Toggle with 't' in the TUI.
 traffic_rate = 0
+# Number of concurrent traffic sender goroutines (higher = more throughput at high rates)
+traffic_workers = 64
+# Number of funded L2 sender accounts (1 = master only; increase with [ / ] in TUI)
+traffic_accounts = 1
 # Amount of RBTC for deposit/withdraw operations
 bridge_amount_rbtc = "0.01"
 # USDRIF token addresses for ERC20 bridge operations (leave empty to disable)

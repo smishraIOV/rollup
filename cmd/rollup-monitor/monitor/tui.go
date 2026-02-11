@@ -13,13 +13,13 @@ import (
 
 // Chart panel labels.
 const (
-	labelTPS              = "TPS"
-	labelL2TxCost         = "L2 Tx Cost (RBTC)"
-	labelL2TxSpeed        = "L2 Tx Speed (s)"
-	labelL2TxCount        = "Txs / L2 Block"
-	labelBatcherPostCost  = "Batcher Post Cost (RBTC)"
-	labelBatcherData      = "Batch Data (bytes)"
-	labelDeposits         = "Deposits & Withdrawals"
+	labelTPS             = "TPS"
+	labelL2TxCost        = "L2 Tx Cost (RBTC)"
+	labelL2TxSpeed       = "L2 Tx Speed (s)"
+	labelL2TxCount       = "Txs / L2 Block"
+	labelBatcherPostCost = "Batcher Post Cost (RBTC)"
+	labelBatcherData     = "Batch Data (bytes)"
+	labelDeposits        = "Deposits & Withdrawals"
 )
 
 // logLines is the number of visible log entries in the Action Log panel.
@@ -27,6 +27,9 @@ const logLines = 3
 
 // Keyboard message types
 type tickMsg time.Time
+
+// defaultMaxTrafficRate is the fallback cap before theoretical max TPS is known.
+const defaultMaxTrafficRate = 100_000
 
 // Styles
 var (
@@ -65,7 +68,7 @@ var (
 	batcherOKStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))  // green
 	batcherWarnStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214")) // yellow/orange
 	batcherErrStyle     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")) // red
-	batcherUnknownStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))             // dim grey
+	batcherUnknownStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))            // dim grey
 )
 
 // Model is the Bubble Tea model for the monitor TUI.
@@ -86,8 +89,9 @@ type Model struct {
 	width, height int
 
 	// Traffic simulator state
-	trafficOn   bool
-	trafficRate float64
+	trafficOn       bool
+	trafficRate     float64
+	trafficAccounts int // target number of sender accounts
 
 	// Collector references (set after Init)
 	collector  *Collector
@@ -97,12 +101,17 @@ type Model struct {
 
 // NewModel creates a new TUI Model.
 func NewModel(cfg *Config, metrics *MetricsStore) Model {
+	numAccounts := cfg.TrafficAccounts
+	if numAccounts <= 0 {
+		numAccounts = 1
+	}
 	m := Model{
-		cfg:         cfg,
-		metrics:     metrics,
-		width:       80,
-		height:      40,
-		trafficRate: cfg.TrafficRate,
+		cfg:             cfg,
+		metrics:         metrics,
+		width:           80,
+		height:          40,
+		trafficRate:     cfg.TrafficRate,
+		trafficAccounts: numAccounts,
 	}
 	m.initCharts(80, 40)
 	return m
@@ -203,8 +212,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.trafficOn = !m.trafficOn
 			if m.trafficSim != nil {
 				if m.trafficOn {
-					m.metrics.AppendLog("[key] starting traffic at %.0f tx/s", m.trafficRate)
-					m.metrics.SetTrafficContext(fmt.Sprintf("traffic ON @ %.0f tx/s", m.trafficRate))
+					m.trafficSim.SetNumAccounts(m.trafficAccounts)
+					m.metrics.AppendLog("[key] starting traffic at %.0f tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
+					m.metrics.SetTrafficContext(m.trafficContextStr())
 					m.trafficSim.Start(m.trafficRate)
 				} else {
 					m.metrics.AppendLog("[key] stopping traffic")
@@ -240,26 +250,54 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "+", "=":
-			m.trafficRate += 1
-			if m.trafficRate > 100 {
-				m.trafficRate = 100
+			step := rateStep(m.trafficRate)
+			m.trafficRate += step
+			maxRate := m.maxTrafficRate()
+			if m.trafficRate > maxRate {
+				m.trafficRate = maxRate
 			}
 			if m.trafficOn && m.trafficSim != nil {
 				m.trafficSim.SetRate(m.trafficRate)
-				m.metrics.SetTrafficContext(fmt.Sprintf("traffic ON @ %.0f tx/s", m.trafficRate))
+				m.metrics.SetTrafficContext(m.trafficContextStr())
 			}
 			m.metrics.AppendLog("[key] traffic rate -> %.0f tx/s", m.trafficRate)
 			return m, nil
 		case "-":
-			m.trafficRate -= 1
+			step := rateStep(m.trafficRate)
+			m.trafficRate -= step
 			if m.trafficRate < 0 {
 				m.trafficRate = 0
 			}
 			if m.trafficOn && m.trafficSim != nil {
 				m.trafficSim.SetRate(m.trafficRate)
-				m.metrics.SetTrafficContext(fmt.Sprintf("traffic ON @ %.0f tx/s", m.trafficRate))
+				m.metrics.SetTrafficContext(m.trafficContextStr())
 			}
 			m.metrics.AppendLog("[key] traffic rate -> %.0f tx/s", m.trafficRate)
+			return m, nil
+		case "]":
+			step := int(rateStep(float64(m.trafficAccounts)))
+			m.trafficAccounts += step
+			if m.trafficSim != nil {
+				m.trafficSim.SetNumAccounts(m.trafficAccounts)
+			}
+			m.metrics.AppendLog("[key] traffic accounts -> %d", m.trafficAccounts)
+			if m.trafficOn {
+				m.metrics.SetTrafficContext(m.trafficContextStr())
+			}
+			return m, nil
+		case "[":
+			step := int(rateStep(float64(m.trafficAccounts)))
+			m.trafficAccounts -= step
+			if m.trafficAccounts < 1 {
+				m.trafficAccounts = 1
+			}
+			if m.trafficSim != nil {
+				m.trafficSim.SetNumAccounts(m.trafficAccounts)
+			}
+			m.metrics.AppendLog("[key] traffic accounts -> %d", m.trafficAccounts)
+			if m.trafficOn {
+				m.metrics.SetTrafficContext(m.trafficContextStr())
+			}
 			return m, nil
 		}
 
@@ -423,11 +461,14 @@ func (m Model) View() string {
 
 	// Footer: status bar
 	trafficStr := "OFF"
-	if m.trafficOn {
-		trafficStr = fmt.Sprintf("ON (%.0f tx/s)", m.trafficRate)
+	if m.trafficOn && m.trafficSim != nil {
+		target, ready := m.trafficSim.NumAccounts()
+		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d/%d accts)", m.trafficRate, ready, target)
+	} else if m.trafficOn {
+		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 	}
 	footer := statusStyle.Render(fmt.Sprintf(
-		"%s  |  Traffic: %s  |  q: quit  t: traffic  d: deposit  w: withdraw  u: usdrif  +/-: rate",
+		"%s  |  Traffic: %s  |  q: quit  t: traffic  +/-: rate  [/]: accts  d/w/u: bridge",
 		snap.Status, trafficStr,
 	))
 
@@ -558,4 +599,39 @@ func fmtDuration(seconds float64) string {
 		return fmt.Sprintf("%dh%dm", s/3600, (s%3600)/60)
 	}
 	return fmt.Sprintf("%dd%dh", s/86400, (s%86400)/3600)
+}
+
+// rateStep returns the increment/decrement step size for the traffic rate,
+// scaling logarithmically so that low rates change by 1 and high rates change faster.
+func rateStep(current float64) float64 {
+	switch {
+	case current >= 10000:
+		return 1000
+	case current >= 1000:
+		return 100
+	case current >= 100:
+		return 10
+	default:
+		return 1
+	}
+}
+
+// trafficContextStr returns a context string for metrics annotation (e.g. peak labels).
+func (m *Model) trafficContextStr() string {
+	if m.trafficSim != nil {
+		target, ready := m.trafficSim.NumAccounts()
+		return fmt.Sprintf("traffic ON @ %.0f tx/s, %d/%d accts", m.trafficRate, ready, target)
+	}
+	return fmt.Sprintf("traffic ON @ %.0f tx/s, %d accts", m.trafficRate, m.trafficAccounts)
+}
+
+// maxTrafficRate returns the dynamic maximum traffic rate. If theoretical max TPS
+// has been computed from the chain's gas limit, that value is used as the cap.
+// Otherwise falls back to defaultMaxTrafficRate.
+func (m *Model) maxTrafficRate() float64 {
+	snap := m.metrics.GetSnapshot()
+	if snap.TheoreticalMaxTPS > 0 {
+		return snap.TheoreticalMaxTPS
+	}
+	return defaultMaxTrafficRate
 }

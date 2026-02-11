@@ -2,18 +2,33 @@ package monitor
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
+// trafficAccount represents a single sender account used by the traffic simulator.
+// Each account has its own private key, address, and nonce counter to eliminate
+// cross-account nonce contention.
+type trafficAccount struct {
+	key    *ecdsa.PrivateKey
+	addr   common.Address
+	nonce  atomic.Uint64
+	funded atomic.Bool
+}
+
 // TrafficSimulator sends self-transfer L2 transactions at a configurable rate,
-// measuring send-to-receipt latency.
+// measuring send-to-receipt latency. Uses a worker pool with multiple funded
+// accounts for realistic high-throughput traffic.
 type TrafficSimulator struct {
 	ctx     context.Context
 	cfg     *Config
@@ -24,6 +39,13 @@ type TrafficSimulator struct {
 	running bool
 	rate    float64 // txs per second
 	stopCh  chan struct{}
+
+	// Multi-account state. accounts slice is append-only (protected by accountsMu).
+	// targetAccounts is the desired count; readyAccounts tracks how many are funded.
+	accounts       []*trafficAccount
+	accountsMu     sync.RWMutex
+	targetAccounts atomic.Int32
+	readyAccounts  atomic.Int32
 }
 
 // NewTrafficSimulator creates a new TrafficSimulator. Requires a private key.
@@ -32,8 +54,8 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 		return nil, fmt.Errorf("private key required for traffic simulator")
 	}
 
-	// Validate private key
-	if _, err := crypto.HexToECDSA(cfg.PrivateKey); err != nil {
+	pk, err := crypto.HexToECDSA(cfg.PrivateKey)
+	if err != nil {
 		return nil, fmt.Errorf("invalid private key: %w", err)
 	}
 
@@ -42,13 +64,45 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 		return nil, fmt.Errorf("dial L2 for traffic: %w", err)
 	}
 
-	return &TrafficSimulator{
-		ctx:     ctx,
-		cfg:     cfg,
-		metrics: metrics,
-		l2:      l2,
-		rate:    cfg.TrafficRate,
-	}, nil
+	// Account 0 is the master (configured private key), always considered funded.
+	master := &trafficAccount{
+		key:  pk,
+		addr: crypto.PubkeyToAddress(pk.PublicKey),
+	}
+	master.funded.Store(true)
+
+	numAccounts := cfg.TrafficAccounts
+	if numAccounts <= 0 {
+		numAccounts = 1
+	}
+
+	ts := &TrafficSimulator{
+		ctx:      ctx,
+		cfg:      cfg,
+		metrics:  metrics,
+		l2:       l2,
+		rate:     cfg.TrafficRate,
+		accounts: []*trafficAccount{master},
+	}
+	ts.targetAccounts.Store(int32(numAccounts))
+	ts.readyAccounts.Store(1) // master is always ready
+
+	return ts, nil
+}
+
+// deriveAccount creates a deterministic traffic account from the master key and an index.
+// Key = ToECDSA(keccak256(masterKeyBytes || bigEndian(index)))
+// Deterministic derivation means the same accounts are reused across restarts,
+// avoiding the need to re-fund.
+func deriveAccount(masterKey *ecdsa.PrivateKey, index int) *trafficAccount {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(index))
+	seed := crypto.Keccak256(masterKey.D.Bytes(), buf[:])
+	key, _ := crypto.ToECDSA(seed) // keccak256 output is always a valid scalar
+	return &trafficAccount{
+		key:  key,
+		addr: crypto.PubkeyToAddress(key.PublicKey),
+	}
 }
 
 // Start begins sending traffic at the given rate (txs/second).
@@ -95,14 +149,32 @@ func (ts *TrafficSimulator) IsRunning() bool {
 	return ts.running
 }
 
-func (ts *TrafficSimulator) loop() {
-	pk, err := crypto.HexToECDSA(ts.cfg.PrivateKey)
-	if err != nil {
-		ts.metrics.AppendLog("[traffic] key error: %v", err)
-		return
+// SetNumAccounts sets the target number of traffic accounts.
+// New accounts are funded asynchronously by the funder goroutine inside loop().
+func (ts *TrafficSimulator) SetNumAccounts(n int) {
+	if n < 1 {
+		n = 1
 	}
+	ts.targetAccounts.Store(int32(n))
+}
 
-	from := crypto.PubkeyToAddress(pk.PublicKey)
+// NumAccounts returns (target, ready) account counts for TUI display.
+func (ts *TrafficSimulator) NumAccounts() (target, ready int) {
+	return int(ts.targetAccounts.Load()), int(ts.readyAccounts.Load())
+}
+
+// loop is the main traffic generation loop. It uses a dispatcher+worker-pool
+// architecture with multiple funded accounts for high throughput:
+//
+//   - A funder goroutine monitors targetAccounts and funds new derived accounts
+//     from the master account via L2 value transfers.
+//   - A dispatcher fires at 100 ticks/sec, round-robining work items across
+//     funded accounts and pushing them into a buffered work channel.
+//   - A pool of worker goroutines reads work items and sends self-transfer txs
+//     using the assigned account's key and per-account atomic nonce.
+//   - Gas price is refreshed every 30s by a background goroutine.
+func (ts *TrafficSimulator) loop() {
+	master := ts.accounts[0]
 
 	chainID, err := ts.l2.ChainID(ts.ctx)
 	if err != nil {
@@ -112,15 +184,7 @@ func (ts *TrafficSimulator) loop() {
 
 	signer := types.LatestSignerForChainID(chainID)
 
-	// Fetch initial nonce once; track locally to avoid repeated PendingNonceAt
-	// calls racing at high send rates.
-	nonce, err := ts.l2.PendingNonceAt(ts.ctx, from)
-	if err != nil {
-		ts.metrics.AppendLog("[traffic] nonce error: %v", err)
-		return
-	}
-
-	// Fetch gas price once (refresh periodically)
+	// Fetch gas price once (refreshed periodically by background goroutine).
 	gasPrice, err := ts.l2.SuggestGasPrice(ts.ctx)
 	if err != nil {
 		ts.metrics.AppendLog("[traffic] gasPrice error: %v", err)
@@ -130,73 +194,324 @@ func (ts *TrafficSimulator) loop() {
 		gasPrice = big.NewInt(1_000_000)
 	}
 
-	var sent, errors int
-	gasPriceRefresh := time.Now()
+	// Re-sync nonces for all funded accounts (handles stop/restart correctly).
+	ts.accountsMu.RLock()
+	for _, acc := range ts.accounts {
+		if acc.funded.Load() {
+			if nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
+				acc.nonce.Store(nonce)
+			}
+		}
+	}
+	ts.accountsMu.RUnlock()
 
-	ts.metrics.AppendLog("[traffic] started addr=%s nonce=%d gasPrice=%s", from.Hex()[:10], nonce, gasPrice.String())
+	// --- Shared state ---
+
+	var sent, errCount atomic.Int64
+
+	// Gas price protected by RWMutex: refresher writes, workers read.
+	var gasMu sync.RWMutex
+	currentGasPrice := new(big.Int).Set(gasPrice)
+
+	numWorkers := ts.cfg.TrafficWorkers
+	if numWorkers <= 0 {
+		numWorkers = 64
+	}
+
+	workCh := make(chan *trafficAccount, numWorkers*2)
+
+	ts.metrics.AppendLog("[traffic] started master=%s nonce=%d gasPrice=%s workers=%d accounts=%d",
+		master.addr.Hex()[:10], master.nonce.Load(), gasPrice.String(), numWorkers,
+		ts.targetAccounts.Load())
+
+	// sendOneTx builds, signs, and sends one self-transfer transaction
+	// using the given account's key and per-account nonce.
+	sendOneTx := func(acc *trafficAccount) {
+		n := acc.nonce.Add(1) - 1
+
+		gasMu.RLock()
+		gp := new(big.Int).Set(currentGasPrice)
+		gasMu.RUnlock()
+
+		tx := types.NewTransaction(n, acc.addr, big.NewInt(0), 21000, gp, nil)
+		signed, signErr := types.SignTx(tx, signer, acc.key)
+		if signErr != nil {
+			errCount.Add(1)
+			ts.metrics.AppendLog("[traffic] sign error: %v", signErr)
+			return
+		}
+
+		start := time.Now()
+		if sendErr := ts.l2.SendTransaction(ts.ctx, signed); sendErr != nil {
+			ec := errCount.Add(1)
+			if ec <= 3 || ec%50 == 0 {
+				ts.metrics.AppendLog("[traffic] send error (acct=%s nonce=%d): %v",
+					acc.addr.Hex()[:10], n, sendErr)
+			}
+			// Re-sync nonce periodically on sustained errors.
+			if ec%50 == 0 {
+				if freshNonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
+					old := acc.nonce.Load()
+					if freshNonce > old {
+						acc.nonce.Store(freshNonce)
+						ts.metrics.AppendLog("[traffic] re-synced nonce %s: %d -> %d",
+							acc.addr.Hex()[:10], old, freshNonce)
+					}
+				}
+			}
+			return
+		}
+
+		s := sent.Add(1)
+		if s == 1 || s%100 == 0 {
+			ts.metrics.AppendLog("[traffic] sent=%d err=%d (acct=%s nonce=%d)",
+				s, errCount.Load(), acc.addr.Hex()[:10], n+1)
+		}
+
+		go ts.waitForReceipt(signed.Hash(), start)
+	}
+
+	// done is closed when loop() exits, signaling helper goroutines to stop.
+	done := make(chan struct{})
+	defer close(done)
+
+	// Start worker pool.
+	var wg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for acc := range workCh {
+				sendOneTx(acc)
+			}
+		}()
+	}
+
+	// Gas price refresh goroutine.
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if gp, gpErr := ts.l2.SuggestGasPrice(ts.ctx); gpErr == nil && gp.Sign() > 0 {
+					gasMu.Lock()
+					currentGasPrice.Set(gp)
+					gasMu.Unlock()
+				}
+			}
+		}
+	}()
+
+	// Funder goroutine: watches targetAccounts and funds new derived accounts.
+	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				ts.fundPendingAccounts(signer, &gasMu, currentGasPrice, done)
+			}
+		}
+	}()
+
+	// Dispatcher: fixed tick rate, batch N items per tick, round-robin across funded accounts.
+	const ticksPerSec = 100
+	dispatchTicker := time.NewTicker(time.Second / ticksPerSec)
+	defer dispatchTicker.Stop()
+
+	var accum float64
+	var nextIdx uint64
 
 	for {
-		ts.mu.Lock()
-		rate := ts.rate
-		ts.mu.Unlock()
-
-		if rate <= 0 {
-			rate = 1
-		}
-		interval := time.Duration(float64(time.Second) / rate)
-
 		select {
 		case <-ts.ctx.Done():
+			close(workCh)
+			wg.Wait()
 			return
 		case <-ts.stopCh:
-			ts.metrics.AppendLog("[traffic] stopped (sent=%d err=%d)", sent, errors)
+			close(workCh)
+			wg.Wait()
+			ts.metrics.AppendLog("[traffic] stopped (sent=%d err=%d)", sent.Load(), errCount.Load())
 			return
-		case <-time.After(interval):
-		}
+		case <-dispatchTicker.C:
+			ts.mu.Lock()
+			rate := ts.rate
+			ts.mu.Unlock()
 
-		// Refresh gas price every 30 seconds
-		if time.Since(gasPriceRefresh) > 30*time.Second {
-			if gp, err := ts.l2.SuggestGasPrice(ts.ctx); err == nil {
-				if gp.Sign() > 0 {
-					gasPrice = gp
+			if rate <= 0 {
+				continue
+			}
+
+			// Active accounts = min(ready, target) so decreasing target takes effect immediately.
+			readyCount := int(ts.readyAccounts.Load())
+			targetCount := int(ts.targetAccounts.Load())
+			activeCount := readyCount
+			if targetCount < activeCount {
+				activeCount = targetCount
+			}
+			if activeCount <= 0 {
+				continue
+			}
+
+			ts.accountsMu.RLock()
+			accts := ts.accounts[:activeCount]
+			ts.accountsMu.RUnlock()
+
+			accum += rate / ticksPerSec
+			batch := int(accum)
+			accum -= float64(batch)
+
+			for i := 0; i < batch; i++ {
+				acc := accts[nextIdx%uint64(len(accts))]
+				nextIdx++
+				select {
+				case workCh <- acc:
+				default:
+					// Workers saturated; drop to avoid blocking the dispatcher.
 				}
 			}
-			gasPriceRefresh = time.Now()
+		}
+	}
+}
+
+// fundPendingAccounts generates and funds accounts up to targetAccounts.
+// Called periodically by the funder goroutine inside loop().
+func (ts *TrafficSimulator) fundPendingAccounts(
+	signer types.Signer,
+	gasMu *sync.RWMutex,
+	currentGasPrice *big.Int,
+	done <-chan struct{},
+) {
+	target := int(ts.targetAccounts.Load())
+	ready := int(ts.readyAccounts.Load())
+
+	if ready >= target {
+		return
+	}
+
+	master := ts.accounts[0]
+
+	// Ensure we have enough account slots generated (append-only).
+	ts.accountsMu.Lock()
+	for len(ts.accounts) < target {
+		idx := len(ts.accounts)
+		acc := deriveAccount(master.key, idx)
+		ts.accounts = append(ts.accounts, acc)
+	}
+	ts.accountsMu.Unlock()
+
+	// Fund each unfunded account sequentially.
+	for i := ready; i < target; i++ {
+		select {
+		case <-done:
+			return
+		default:
 		}
 
-		// Build and sign a self-transfer (0 value, 21000 gas)
-		tx := types.NewTransaction(nonce, from, big.NewInt(0), 21000, gasPrice, nil)
-		signed, err := types.SignTx(tx, signer, pk)
+		ts.accountsMu.RLock()
+		acc := ts.accounts[i]
+		ts.accountsMu.RUnlock()
+
+		if acc.funded.Load() {
+			// Already funded (e.g. from a previous session); just sync nonce.
+			if nonce, err := ts.l2.PendingNonceAt(ts.ctx, acc.addr); err == nil {
+				acc.nonce.Store(nonce)
+			}
+			ts.readyAccounts.Store(int32(i + 1))
+			continue
+		}
+
+		// Check if already has sufficient balance (deterministic keys survive restarts).
+		bal, err := ts.l2.BalanceAt(ts.ctx, acc.addr, nil)
 		if err != nil {
-			errors++
-			ts.metrics.AppendLog("[traffic] sign error: %v", err)
-			continue
+			ts.metrics.AppendLog("[traffic] balance check error for %s: %v", acc.addr.Hex()[:10], err)
+			return // retry next tick
 		}
 
-		// Send and measure latency
-		start := time.Now()
-		if err := ts.l2.SendTransaction(ts.ctx, signed); err != nil {
-			errors++
-			ts.metrics.AppendLog("[traffic] send error (nonce=%d): %v", nonce, err)
-			// On repeated errors, re-sync nonce from chain
-			if errors%5 == 0 {
-				if freshNonce, nerr := ts.l2.PendingNonceAt(ts.ctx, from); nerr == nil {
-					ts.metrics.AppendLog("[traffic] re-synced nonce: %d -> %d", nonce, freshNonce)
-					nonce = freshNonce
-				}
+		gasMu.RLock()
+		gp := new(big.Int).Set(currentGasPrice)
+		gasMu.RUnlock()
+
+		// Minimum balance: enough for 10000 self-transfers.
+		minBalance := new(big.Int).Mul(gp, big.NewInt(21000*10000))
+		// Also ensure at least 0.001 ETH (1e15 wei).
+		ethMin := new(big.Int).Exp(big.NewInt(10), big.NewInt(15), nil)
+		if minBalance.Cmp(ethMin) < 0 {
+			minBalance = ethMin
+		}
+
+		if bal.Cmp(minBalance) >= 0 {
+			// Already funded from a prior run.
+			if nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
+				acc.nonce.Store(nonce)
 			}
+			acc.funded.Store(true)
+			ts.readyAccounts.Store(int32(i + 1))
+			ts.metrics.AppendLog("[traffic] account %d/%d %s already funded (bal=%s)",
+				i+1, target, acc.addr.Hex()[:10], bal.String())
 			continue
 		}
 
-		sent++
-		nonce++ // increment locally after successful send
+		// Fund from master account via L2 value transfer.
+		fundAmount := new(big.Int).Set(minBalance)
+		n := master.nonce.Add(1) - 1
 
-		if sent == 1 || sent%10 == 0 {
-			ts.metrics.AppendLog("[traffic] sent=%d err=%d nonce=%d", sent, errors, nonce)
+		tx := types.NewTransaction(n, acc.addr, fundAmount, 21000, gp, nil)
+		signed, signErr := types.SignTx(tx, signer, master.key)
+		if signErr != nil {
+			ts.metrics.AppendLog("[traffic] fund sign error: %v", signErr)
+			master.nonce.Add(^uint64(0)) // rollback nonce claim
+			return
 		}
 
-		// Wait for receipt in background to not block the send loop
-		go ts.waitForReceipt(signed.Hash(), start)
+		if sendErr := ts.l2.SendTransaction(ts.ctx, signed); sendErr != nil {
+			ts.metrics.AppendLog("[traffic] fund send error for %s: %v",
+				acc.addr.Hex()[:10], sendErr)
+			master.nonce.Add(^uint64(0)) // rollback nonce claim
+			// Re-sync master nonce.
+			if freshNonce, nerr := ts.l2.PendingNonceAt(ts.ctx, master.addr); nerr == nil {
+				master.nonce.Store(freshNonce)
+			}
+			return
+		}
+
+		ts.metrics.AppendLog("[traffic] funding account %d/%d %s (amount=%s)",
+			i+1, target, acc.addr.Hex()[:10], fundAmount.String())
+
+		// Wait for receipt before marking funded (ensures balance is available).
+		hash := signed.Hash()
+		funded := false
+		for attempt := 0; attempt < 60; attempt++ {
+			select {
+			case <-done:
+				return
+			case <-time.After(500 * time.Millisecond):
+			}
+			receipt, rErr := ts.l2.TransactionReceipt(ts.ctx, hash)
+			if rErr == nil && receipt != nil {
+				funded = true
+				break
+			}
+		}
+
+		if !funded {
+			ts.metrics.AppendLog("[traffic] fund timeout for %s", acc.addr.Hex()[:10])
+			return
+		}
+
+		// Fetch nonce for the newly funded account.
+		if nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
+			acc.nonce.Store(nonce)
+		}
+
+		acc.funded.Store(true)
+		ts.readyAccounts.Store(int32(i + 1))
+		ts.metrics.AppendLog("[traffic] account %d/%d %s ready", i+1, target, acc.addr.Hex()[:10])
 	}
 }
 
