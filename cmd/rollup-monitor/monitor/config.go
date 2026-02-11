@@ -170,6 +170,11 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 	if cfg.HistorySize <= 0 {
 		cfg.HistorySize = 100
 	}
+	// Ensure ring buffer can hold at least history_blocks data points,
+	// otherwise replayed blocks and CSV rows get silently truncated.
+	if cfg.HistoryBlocks > cfg.HistorySize {
+		cfg.HistorySize = cfg.HistoryBlocks
+	}
 	if cfg.BridgeAmountRBTC == "" {
 		cfg.BridgeAmountRBTC = "0.001"
 	}

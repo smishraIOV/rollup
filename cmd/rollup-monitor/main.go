@@ -181,11 +181,14 @@ func run(c *cli.Context) error {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: collector init failed: %v (charts will show no data until connection is available)\n", err)
 	} else {
-		// Configure backfill
+		// Configure backfill. history_blocks takes priority so the user
+		// always gets the requested replay depth. When a CSV is also
+		// loaded, both are set and backfill() uses the wider range.
+		if cfg.HistoryBlocks > 0 {
+			collector.SetHistoryBlocks(cfg.HistoryBlocks)
+		}
 		if csvLoaded {
 			collector.SetStartBlocks(csvLastL2, csvLastL1)
-		} else if cfg.HistoryBlocks > 0 {
-			collector.SetHistoryBlocks(cfg.HistoryBlocks)
 		}
 		m.SetCollector(collector)
 		go collector.Run()

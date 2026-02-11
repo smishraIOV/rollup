@@ -185,15 +185,33 @@ func (c *Collector) backfill() {
 		}
 	}
 
-	// Determine L2 start block
+	// Determine L2 start block. When both CSV (startL2Block) and
+	// history_blocks are configured, use the wider (earlier) range so
+	// the user gets the full requested replay depth.
 	var fromL2 uint64
-	if c.startL2Block > 0 {
-		// Resume from CSV — start after the last imported block
-		fromL2 = c.startL2Block + 1
-	} else if c.historyBlocks > 0 && l2Height > uint64(c.historyBlocks) {
-		fromL2 = l2Height - uint64(c.historyBlocks)
-	} else if c.historyBlocks > 0 {
-		fromL2 = 1 // start from the beginning if chain is shorter than historyBlocks
+	hasCSV := c.startL2Block > 0
+	hasHistory := c.historyBlocks > 0
+
+	if hasCSV || hasHistory {
+		fromL2 = l2Height // start high, then pick the earlier candidate
+
+		if hasCSV {
+			csvFrom := c.startL2Block + 1
+			if csvFrom < fromL2 {
+				fromL2 = csvFrom
+			}
+		}
+		if hasHistory {
+			var histFrom uint64
+			if l2Height > uint64(c.historyBlocks) {
+				histFrom = l2Height - uint64(c.historyBlocks)
+			} else {
+				histFrom = 1
+			}
+			if histFrom < fromL2 {
+				fromL2 = histFrom
+			}
+		}
 	} else {
 		// No backfill configured — set baseline at current height
 		c.lastL2Block = l2Height
