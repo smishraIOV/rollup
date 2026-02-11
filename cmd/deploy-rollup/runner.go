@@ -170,6 +170,30 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // buildSteps creates the list of deployment steps
 func (r *Runner) buildSteps() []DeploymentStep {
+	// Deploy dispute game mode: only build + deploy the dispute game stub
+	if r.cfg.DeployDisputeGame {
+		return []DeploymentStep{
+			{
+				Name:    "Build Contracts",
+				LogFile: "00_build_contracts.log",
+				Run:     r.buildContracts,
+				Skip:    r.skipBuildContracts,
+			},
+			{
+				Name:    "Deploy Dispute Game Stub",
+				LogFile: "07_deploy_dispute_game.log",
+				Run:     r.deployDisputeGameStub,
+				Skip:    r.skipDisputeGame,
+			},
+			{
+				Name:    "Extract Configuration Files",
+				LogFile: "06_extract_configs.log",
+				Run:     r.extractConfigs,
+				Skip:    nil, // Always run to update l1.json
+			},
+		}
+	}
+
 	steps := []DeploymentStep{
 		{
 			Name:    "Build Contracts",

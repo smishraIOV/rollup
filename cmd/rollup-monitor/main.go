@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
@@ -56,11 +58,16 @@ func main() {
 				Usage:   "Number of L2 blocks to replay from chain on startup (0 = disabled)",
 				EnvVars: []string{"HISTORY_BLOCKS"},
 			},
-			&cli.StringFlag{
-				Name:    "load-stats",
-				Usage:   "Path to CSV stats file to load on startup (auto-detected from workdir if not set)",
-				EnvVars: []string{"LOAD_STATS"},
-			},
+		&cli.StringFlag{
+			Name:    "load-stats",
+			Usage:   "Path to CSV stats file to load on startup (auto-detected from workdir if not set)",
+			EnvVars: []string{"LOAD_STATS"},
+		},
+		&cli.BoolFlag{
+			Name:    "headless",
+			Usage:   "Run without TUI (log-only mode, for use in scripts/CI)",
+			EnvVars: []string{"HEADLESS"},
+		},
 		},
 		Action: run,
 	}
@@ -198,6 +205,25 @@ func run(c *cli.Context) error {
 		fmt.Fprintf(os.Stderr, "Warning: L1 sender init failed: %v\n", err)
 	} else {
 		m.SetL1Sender(l1Sender)
+	}
+
+	// Run headless or TUI mode
+	if c.Bool("headless") {
+		// Headless mode: block until signal
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		metrics.AppendLog("[headless] running without TUI, send SIGINT/SIGTERM to stop")
+
+		// Trigger a single withdrawal for testing
+		if l1Sender != nil {
+			metrics.AppendLog("[headless] triggering L2 withdrawal...")
+			go l1Sender.Withdraw()
+		}
+
+		<-sigCh
+		metrics.AppendLog("[headless] shutting down...")
+		cancel()
+		return nil
 	}
 
 	// Run the TUI

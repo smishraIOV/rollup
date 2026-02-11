@@ -466,6 +466,7 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 }
 
 // resolveDisputeGame calls resolveClaim(0, 0) then resolve() on the dispute game proxy.
+// If the game is already resolved (status != 0), it skips both calls.
 func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Address) error {
 	privKey, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
@@ -480,13 +481,26 @@ func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Addre
 
 	contract := bind.NewBoundContract(gameProxy, gameABI, s.l1, s.l1, s.l1)
 
+	// Check if the game is already resolved before attempting resolveClaim/resolve.
+	var statusResult []interface{}
+	err = contract.Call(&bind.CallOpts{Context: s.ctx}, &statusResult, "status")
+	if err == nil && len(statusResult) > 0 {
+		if st, ok := statusResult[0].(uint8); ok && st != 0 {
+			s.metrics.AppendLog("[withdraw] game already resolved (status=%d), skipping resolution", st)
+			return nil
+		}
+	}
+
 	opts, err := bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
 	if err != nil {
 		return fmt.Errorf("create transactor: %w", err)
 	}
 
-	// Retry resolveClaim until it succeeds (game clock may not have expired yet)
+	// Retry resolveClaim until it succeeds (game clock may not have expired yet).
+	// Give up after a limited number of consecutive failures to handle stub games
+	// that don't need resolveClaim.
 	resolveClaimDeadline := time.After(10 * time.Minute)
+	consecutiveFailures := 0
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -498,9 +512,16 @@ func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Addre
 
 		tx, err := contract.Transact(opts, "resolveClaim", big.NewInt(0), big.NewInt(0))
 		if err != nil {
-			// Game clock hasn't expired yet, keep waiting
+			consecutiveFailures++
+			// After 3 consecutive failures, the game may not require resolveClaim (e.g. stub).
+			// Proceed directly to resolve().
+			if consecutiveFailures >= 3 {
+				s.metrics.AppendLog("[withdraw] resolveClaim failed %d times, skipping to resolve()", consecutiveFailures)
+				break
+			}
 			continue
 		}
+		consecutiveFailures = 0
 
 		receipt := s.waitForL1Receipt(tx.Hash(), "resolveClaim")
 		if receipt != nil && receipt.Status == types.ReceiptStatusSuccessful {
@@ -553,7 +574,7 @@ func (s *L1Sender) waitForL1Receipt(txHash common.Hash, label string) *types.Rec
 	return nil
 }
 
-// Minimal ABI for FaultDisputeGame contract (only resolveClaim and resolve).
+// Minimal ABI for FaultDisputeGame contract (resolveClaim, resolve, and status).
 const faultDisputeGameABI = `[
 	{
 		"inputs": [{"name": "_claimIndex", "type": "uint256"}, {"name": "_numToResolve", "type": "uint256"}],
@@ -567,6 +588,13 @@ const faultDisputeGameABI = `[
 		"name": "resolve",
 		"outputs": [{"name": "status_", "type": "uint8"}],
 		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [],
+		"name": "status",
+		"outputs": [{"name": "", "type": "uint8"}],
+		"stateMutability": "view",
 		"type": "function"
 	}
 ]`

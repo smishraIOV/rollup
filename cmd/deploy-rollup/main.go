@@ -159,6 +159,12 @@ Features:
 				Value:   false,
 				EnvVars: []string{"SKIP_FAULT_PROOFS"},
 			},
+			&cli.BoolFlag{
+				Name:    "deploy-dispute-game",
+				Usage:   "Deploy PermissionedDisputeGameStub to an existing chain (requires existing workdir with l1.json)",
+				Value:   false,
+				EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
+			},
 		},
 		Action: runDeploy,
 	}

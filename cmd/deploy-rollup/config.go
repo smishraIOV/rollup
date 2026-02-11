@@ -42,12 +42,13 @@ type Config struct {
 	MinBalance       string
 
 	// Options
-	DeployCREATE2   bool
-	Verbose         bool
-	ForceRedeploy   bool
-	FoundryProfile  string // Foundry profile for contract compilation (e.g., "rsk")
-	UseSplitDeploy  bool   // Use split deployment for RSK compatibility
-	SkipFaultProofs bool   // Skip deploying large fault proof contracts (RSK compatibility)
+	DeployCREATE2    bool
+	Verbose          bool
+	ForceRedeploy    bool
+	FoundryProfile   string // Foundry profile for contract compilation (e.g., "rsk")
+	UseSplitDeploy   bool   // Use split deployment for RSK compatibility
+	SkipFaultProofs  bool   // Skip deploying large fault proof contracts (RSK compatibility)
+	DeployDisputeGame bool  // Deploy dispute game stub to existing chain
 
 	// Internal
 	masterLogFile *os.File
@@ -106,12 +107,13 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		FundAmount:       cliCtx.String("fund-amount"),
 		MinBalance:       cliCtx.String("min-balance"),
 
-		DeployCREATE2:   cliCtx.Bool("deploy-create2"),
-		Verbose:         cliCtx.Bool("verbose"),
-		ForceRedeploy:   cliCtx.Bool("force-redeploy"),
-		FoundryProfile:  cliCtx.String("foundry-profile"),
-		UseSplitDeploy:  cliCtx.Bool("use-split-deploy"),
-		SkipFaultProofs: cliCtx.Bool("skip-fault-proofs"),
+		DeployCREATE2:     cliCtx.Bool("deploy-create2"),
+		Verbose:           cliCtx.Bool("verbose"),
+		ForceRedeploy:     cliCtx.Bool("force-redeploy"),
+		FoundryProfile:    cliCtx.String("foundry-profile"),
+		UseSplitDeploy:    cliCtx.Bool("use-split-deploy"),
+		SkipFaultProofs:   cliCtx.Bool("skip-fault-proofs"),
+		DeployDisputeGame: cliCtx.Bool("deploy-dispute-game"),
 	}
 
 	// Auto-detect RSK testnet (chain ID 31) and set appropriate defaults

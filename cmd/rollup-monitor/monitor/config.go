@@ -70,7 +70,7 @@ func DefaultConfigFile() ConfigFile {
 			HistorySize:      100,
 			HistoryBlocks:    500,
 			TrafficRate:      0,
-			BridgeAmountRBTC: "0.01",
+			BridgeAmountRBTC: "0.001",
 		},
 	}
 }
@@ -153,7 +153,7 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 		cfg.HistorySize = 100
 	}
 	if cfg.BridgeAmountRBTC == "" {
-		cfg.BridgeAmountRBTC = "0.01"
+		cfg.BridgeAmountRBTC = "0.001"
 	}
 
 	// Load rollup config and L1 contracts from workdir (optional — collector needs them)

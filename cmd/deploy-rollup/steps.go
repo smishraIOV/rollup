@@ -1158,3 +1158,211 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 
 	return nil
 }
+
+// deployDisputeGameStub deploys the PermissionedDisputeGameStub contract to an existing chain,
+// registers it in the DisputeGameFactory, and sets the respected game type.
+func (r *Runner) deployDisputeGameStub(ctx context.Context, logger *StepLogger) error {
+	// Validate that required OP chain addresses exist in state
+	if r.state.OpChain == nil {
+		return fmt.Errorf("no OP chain state found - run full deployment first or ensure workdir has deployment_state.json")
+	}
+	if r.state.OpChain.DisputeGameFactoryProxy == "" {
+		return fmt.Errorf("DisputeGameFactoryProxy not found in state")
+	}
+	if r.state.OpChain.AnchorStateRegistryProxy == "" {
+		return fmt.Errorf("AnchorStateRegistryProxy not found in state")
+	}
+	if r.state.OpChain.DelayedWETHPermissionedProxy == "" {
+		return fmt.Errorf("DelayedWETHPermissionedProxy not found in state")
+	}
+
+	logger.Printf("Deploying PermissionedDisputeGameStub for chain %d...\n", r.cfg.L2ChainID)
+	logger.Printf("  DisputeGameFactoryProxy: %s\n", r.state.OpChain.DisputeGameFactoryProxy)
+	logger.Printf("  AnchorStateRegistryProxy: %s\n", r.state.OpChain.AnchorStateRegistryProxy)
+	logger.Printf("  DelayedWETHPermissionedProxy: %s\n", r.state.OpChain.DelayedWETHPermissionedProxy)
+	logger.Printf("  Proposer: %s\n", r.cfg.Proposer)
+	logger.Printf("  Challenger: %s\n", r.cfg.Challenger)
+
+	// Step 1: Deploy the PermissionedDisputeGameStub implementation
+	logger.Printf("\n=== Step 1: Deploy PermissionedDisputeGameStub implementation ===\n")
+
+	// Use cast abi-encode to encode the DeployDisputeGame.Input struct
+	abiType := "f((string,string,uint32,bytes32,uint256,uint256,uint64,uint64,address,address,address,uint256,address,address))"
+	abiValue := fmt.Sprintf("(%s,%s,%d,%s,%d,%d,%d,%d,%s,%s,%s,%d,%s,%s)",
+		"develop",                    // release
+		"PermissionedDisputeGameStub", // gameKind
+		1,                             // gameType (PERMISSIONED_CANNON)
+		"0x0000000000000000000000000000000000000000000000000000000000000001", // absolutePrestate (placeholder)
+		0,  // maxGameDepth (not used by stub)
+		0,  // splitDepth (not used by stub)
+		0,  // clockExtension (not used by stub)
+		0,  // maxClockDuration (not used by stub)
+		r.state.OpChain.DelayedWETHPermissionedProxy,  // delayedWethProxy
+		r.state.OpChain.AnchorStateRegistryProxy,     // anchorStateRegistryProxy
+		"0x0000000000000000000000000000000000000000",  // vmAddress (not used by stub)
+		r.cfg.L2ChainID,                               // l2ChainId
+		r.cfg.Proposer,                                // proposer
+		r.cfg.Challenger,                              // challenger
+	)
+
+	abiEncodeCmd := exec.CommandContext(ctx, "cast", "abi-encode", abiType, abiValue)
+	encodedInputBytes, err := abiEncodeCmd.Output()
+	if err != nil {
+		return fmt.Errorf("failed to ABI-encode DeployDisputeGame input: %w", err)
+	}
+	encodedInput := strings.TrimSpace(string(encodedInputBytes))
+	logger.Printf("Encoded input: %s\n", encodedInput[:66]+"...")
+
+	result, err := r.forge.RunScript(ctx, ForgeScriptInput{
+		Script:  "scripts/deploy/DeployDisputeGame.s.sol:DeployDisputeGame",
+		Sig:     "runWithBytes(bytes)",
+		SigArgs: []string{encodedInput},
+	}, logger)
+	if err != nil {
+		return fmt.Errorf("DeployDisputeGame script failed: %w", err)
+	}
+
+	// Extract the deployed address from script output
+	outputAddrs := ParseScriptOutput(result.Output)
+	logger.Printf("\nAddresses from script output:\n")
+	for name, addr := range outputAddrs {
+		logger.Printf("  %s: %s\n", name, addr)
+	}
+
+	// Also try to extract from broadcast
+	var disputeGameImplAddr string
+	if result.BroadcastDir != "" {
+		broadcast, err := r.forge.ParseBroadcastJSON(result.BroadcastDir, result.SigName)
+		if err != nil {
+			logger.Printf("Warning: failed to parse broadcast: %v\n", err)
+		} else {
+			addresses, err := ExtractAllContractAddresses(broadcast)
+			if err != nil {
+				logger.Printf("Warning: failed to extract addresses: %v\n", err)
+			} else {
+				for name, addr := range addresses {
+					logger.Printf("  Broadcast: %s: %s\n", name, addr)
+				}
+				if addr, ok := addresses["PermissionedDisputeGameStub"]; ok {
+					disputeGameImplAddr = addr
+				}
+			}
+		}
+	}
+
+	// Prefer script output over broadcast
+	if addr, ok := outputAddrs["disputeGameImpl"]; ok && addr != "" {
+		disputeGameImplAddr = addr
+	}
+	if addr, ok := outputAddrs["PermissionedDisputeGameStubImpl"]; ok && addr != "" {
+		disputeGameImplAddr = addr
+	}
+
+	if disputeGameImplAddr == "" {
+		return fmt.Errorf("failed to extract PermissionedDisputeGameStub address from deployment output")
+	}
+
+	logger.Printf("\nPermissionedDisputeGameStub deployed at: %s\n", disputeGameImplAddr)
+
+	// Step 2: Register the game in DisputeGameFactory and set respected game type
+	logger.Printf("\n=== Step 2: Register in DisputeGameFactory and set respected game type ===\n")
+
+	// Build gameArgs for setImplementation using abi.encodePacked layout (tightly packed, NOT ABI-padded).
+	// Layout: bytes32(absolutePrestate) || address(vm) || address(anchorStateRegistry) || address(weth) || uint256(l2ChainId) || address(proposer) || address(challenger)
+	// Total: 32 + 20 + 20 + 20 + 32 + 20 + 20 = 164 bytes (matches LibGameArgs.PERMISSIONED_ARGS_LENGTH)
+	trimAddr := func(addr string) string {
+		return strings.ToLower(strings.TrimPrefix(addr, "0x"))
+	}
+	gameArgs := "0x" +
+		"0000000000000000000000000000000000000000000000000000000000000001" + // absolutePrestate (32 bytes)
+		"0000000000000000000000000000000000000000" + // vm address (20 bytes, placeholder)
+		trimAddr(r.state.OpChain.AnchorStateRegistryProxy) + // anchorStateRegistry (20 bytes)
+		trimAddr(r.state.OpChain.DelayedWETHPermissionedProxy) + // weth (20 bytes)
+		fmt.Sprintf("%064x", r.cfg.L2ChainID) + // l2ChainId (32 bytes)
+		trimAddr(r.cfg.Proposer) + // proposer (20 bytes)
+		trimAddr(r.cfg.Challenger) // challenger (20 bytes)
+
+	// Use SetDisputeGameImpl.s.sol to register the game
+	// We need to run this with the factory, impl, gameType, and gameArgs
+	result, err = r.forge.RunScript(ctx, ForgeScriptInput{
+		Script: "scripts/deploy/SetDisputeGameImpl.s.sol:SetDisputeGameImpl",
+		Sig:    "run(address,address,uint32,address,bytes)",
+		SigArgs: []string{
+			r.state.OpChain.DisputeGameFactoryProxy,
+			disputeGameImplAddr,
+			"1", // GameType PERMISSIONED_CANNON
+			r.state.OpChain.AnchorStateRegistryProxy,
+			gameArgs,
+		},
+	}, logger)
+	if err != nil {
+		// The SetDisputeGameImpl script might have a different interface.
+		// Fall back to using cast send directly.
+		logger.Printf("SetDisputeGameImpl script failed, falling back to direct cast send: %v\n", err)
+
+		// Call setImplementation(uint32,address,bytes) on the factory
+		logger.Printf("Calling DisputeGameFactory.setImplementation...\n")
+		setImplCmd := exec.CommandContext(ctx, "cast", "send",
+			"--rpc-url", r.cfg.RPCURL,
+			"--private-key", r.cfg.PrivateKeyWith0x(),
+			"--legacy",
+			r.state.OpChain.DisputeGameFactoryProxy,
+			"setImplementation(uint32,address,bytes)",
+			"1", // GameType PERMISSIONED_CANNON
+			disputeGameImplAddr,
+			gameArgs,
+		)
+		setImplCmd.Stdout = logger
+		setImplCmd.Stderr = logger
+		if err := setImplCmd.Run(); err != nil {
+			return fmt.Errorf("failed to call setImplementation: %w", err)
+		}
+		logger.Printf("setImplementation called successfully\n")
+
+		// Set respected game type in AnchorStateRegistry
+		logger.Printf("Calling AnchorStateRegistry.setRespectedGameType...\n")
+		setGameTypeCmd := exec.CommandContext(ctx, "cast", "send",
+			"--rpc-url", r.cfg.RPCURL,
+			"--private-key", r.cfg.PrivateKeyWith0x(),
+			"--legacy",
+			r.state.OpChain.AnchorStateRegistryProxy,
+			"setRespectedGameType(uint32)",
+			"1", // GameType PERMISSIONED_CANNON
+		)
+		setGameTypeCmd.Stdout = logger
+		setGameTypeCmd.Stderr = logger
+		if err := setGameTypeCmd.Run(); err != nil {
+			return fmt.Errorf("failed to call setRespectedGameType: %w", err)
+		}
+		logger.Printf("setRespectedGameType called successfully\n")
+	}
+
+	// Update state
+	if r.state.OpChain != nil {
+		r.state.OpChain.PermissionedDisputeGame = disputeGameImplAddr
+	}
+
+	logger.Printf("\n=== Dispute Game Stub deployment complete! ===\n")
+	logger.Printf("  PermissionedDisputeGameStub: %s\n", disputeGameImplAddr)
+	logger.Printf("  Registered in DisputeGameFactory: %s\n", r.state.OpChain.DisputeGameFactoryProxy)
+	logger.Printf("  GameType: 1 (PERMISSIONED_CANNON)\n")
+
+	return nil
+}
+
+// skipDisputeGame checks if the dispute game stub is already deployed
+func (r *Runner) skipDisputeGame(ctx context.Context) (bool, string, error) {
+	if r.state.OpChain == nil || r.state.OpChain.PermissionedDisputeGame == "" {
+		return false, "", nil
+	}
+
+	hasCode, err := r.checker.HasCode(ctx, r.state.OpChain.PermissionedDisputeGame)
+	if err != nil {
+		return false, "", err
+	}
+
+	if hasCode {
+		return true, fmt.Sprintf("PermissionedDisputeGame at %s has code", r.state.OpChain.PermissionedDisputeGame), nil
+	}
+	return false, "", nil
+}
