@@ -13,13 +13,13 @@ import (
 
 // Chart panel labels.
 const (
-	labelTPS         = "TPS"
-	labelL2TxCost    = "L2 Tx Cost (RBTC)"
-	labelL2TxSpeed   = "L2 Tx Speed (s)"
-	labelL2TxCount   = "Txs / L2 Block"
-	labelL1TxCount   = "Txs / L1 Block"
-	labelSafeHeadLag = "Safe Head Lag (blocks)"
-	labelDeposits    = "Deposits & Withdrawals"
+	labelTPS              = "TPS"
+	labelL2TxCost         = "L2 Tx Cost (RBTC)"
+	labelL2TxSpeed        = "L2 Tx Speed (s)"
+	labelL2TxCount        = "Txs / L2 Block"
+	labelBatcherPostCost  = "Batcher Post Cost (RBTC)"
+	labelBatcherData      = "Batch Data (bytes)"
+	labelDeposits         = "Deposits & Withdrawals"
 )
 
 // logLines is the number of visible log entries in the Action Log panel.
@@ -59,6 +59,7 @@ var (
 	withdrawColor = lipgloss.NewStyle().Foreground(lipgloss.Color("196")) // red
 	avgStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("244")) // dim grey
 	peakStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("220")) // gold
+	costStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("159")) // light cyan
 
 	// Batcher status indicator styles
 	batcherOKStyle      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))  // green
@@ -73,13 +74,13 @@ type Model struct {
 	metrics *MetricsStore
 
 	// Charts (7 panels: deposits+withdrawals share one)
-	chartTPS         timeserieslinechart.Model
-	chartL2TxCost    timeserieslinechart.Model
-	chartL2TxSpeed   timeserieslinechart.Model
-	chartL2TxCount   timeserieslinechart.Model
-	chartL1TxCount   timeserieslinechart.Model
-	chartSafeHeadLag timeserieslinechart.Model
-	chartDeposits    timeserieslinechart.Model // has "deposits" and "withdrawals" data sets
+	chartTPS             timeserieslinechart.Model
+	chartL2TxCost        timeserieslinechart.Model
+	chartL2TxSpeed       timeserieslinechart.Model
+	chartL2TxCount       timeserieslinechart.Model
+	chartBatcherPostCost timeserieslinechart.Model
+	chartBatcherData     timeserieslinechart.Model
+	chartDeposits        timeserieslinechart.Model // has "deposits" and "withdrawals" data sets
 
 	// Terminal dimensions
 	width, height int
@@ -138,8 +139,8 @@ func (m *Model) initCharts(w, h int) {
 	m.chartL2TxCost = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartL2TxSpeed = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartL2TxCount = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartL1TxCount = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartSafeHeadLag = timeserieslinechart.New(cw, ch, opts()...)
+	m.chartBatcherPostCost = timeserieslinechart.New(cw, ch, opts()...)
+	m.chartBatcherData = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartDeposits = timeserieslinechart.New(cw, ch, opts()...)
 	m.chartDeposits.SetDataSetStyle("deposits", depositColor)
 	m.chartDeposits.SetDataSetStyle("withdrawals", withdrawColor)
@@ -156,14 +157,14 @@ func (m *Model) chartSize(termW, termH int) (int, int) {
 	}
 
 	// Precise height budget:
-	//   header:    2 lines (block info + balances/pending)
+	//   header:    3 lines (block info + balances/pending + costs/maxTPS)
 	//   per chart row: chartH + 3 (2 border + 1 title)
 	//   log panel: logLines + 3 (2 border + 1 title)
 	//   footer:    1 line
-	// Total = 2 + chartRows*(chartH+3) + (logLines+3) + 1
-	//       = chartRows*chartH + chartRows*3 + logLines + 6
-	// Solve: chartH = (termH - chartRows*3 - logLines - 6) / chartRows
-	overhead := chartRows*3 + logLines + 6
+	// Total = 3 + chartRows*(chartH+3) + (logLines+3) + 1
+	//       = chartRows*chartH + chartRows*3 + logLines + 7
+	// Solve: chartH = (termH - chartRows*3 - logLines - 7) / chartRows
+	overhead := chartRows*3 + logLines + 7
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -189,8 +190,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chartL2TxCost.Resize(cw, ch)
 		m.chartL2TxSpeed.Resize(cw, ch)
 		m.chartL2TxCount.Resize(cw, ch)
-		m.chartL1TxCount.Resize(cw, ch)
-		m.chartSafeHeadLag.Resize(cw, ch)
+		m.chartBatcherPostCost.Resize(cw, ch)
+		m.chartBatcherData.Resize(cw, ch)
 		m.chartDeposits.Resize(cw, ch)
 		return m, nil
 
@@ -228,6 +229,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				go m.l1Sender.Withdraw()
 			} else {
 				m.metrics.AppendLog("[key] withdrawal not available (no private key or rollup config?)")
+			}
+			return m, nil
+		case "u":
+			if m.l1Sender != nil {
+				m.metrics.AppendLog("[key] triggering USDRIF deposit...")
+				go m.l1Sender.DepositUSDRIF()
+			} else {
+				m.metrics.AppendLog("[key] USDRIF deposit not available (no private key or rollup config?)")
 			}
 			return m, nil
 		case "+", "=":
@@ -273,8 +282,14 @@ func (m *Model) refreshCharts() {
 	m.replaceSeries(&m.chartL2TxCost, snap.L2TxCost)
 	m.replaceSeries(&m.chartL2TxSpeed, snap.L2TxSpeed)
 	m.replaceSeries(&m.chartL2TxCount, snap.L2TxCount)
-	m.replaceSeries(&m.chartL1TxCount, snap.L1TxCount)
-	m.replaceSeries(&m.chartSafeHeadLag, snap.SafeHeadLag)
+	m.replaceSeries(&m.chartBatcherPostCost, snap.BatcherPostCost)
+
+	// For batcher data chart: prefer compression ratio if available, else data size
+	if len(snap.CompressionRatio) > 0 {
+		m.replaceSeries(&m.chartBatcherData, snap.CompressionRatio)
+	} else {
+		m.replaceSeries(&m.chartBatcherData, snap.BatcherDataSize)
+	}
 
 	m.chartDeposits.ClearAllData()
 	for _, tv := range snap.Deposits {
@@ -307,7 +322,7 @@ func (m Model) View() string {
 	snap := m.metrics.GetSnapshot()
 	cw, _ := m.chartSize(m.width, m.height)
 
-	// Header: two lines — block info + balances/pending + batcher status
+	// Header line 1: block info + counters
 	l2Info := fmt.Sprintf("L2: #%d", snap.LatestL2Block)
 	if snap.SafeL2 > 0 {
 		lag := uint64(0)
@@ -333,6 +348,8 @@ func (m Model) View() string {
 		snap.LatestL1Block, l2Info, snap.TotalL2Txs,
 		snap.TotalDeposits, snap.TotalWithdrawals,
 	))
+
+	// Header line 2: balances, pending, batcher status
 	balStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
 	pendStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("215"))
 	batcherStr := renderBatcherStatus(snap)
@@ -344,7 +361,11 @@ func (m Model) View() string {
 		snap.L1PendingTxs, snap.L2PendingTxs,
 		batcherStr,
 	)
-	header := headerLine1 + "\n" + headerLine2
+
+	// Header line 3: costs, theoretical max TPS, compression
+	headerLine3 := renderCostLine(snap)
+
+	header := headerLine1 + "\n" + headerLine2 + "\n" + headerLine3
 
 	// Render each chart panel with current value, avg, and peak
 	renderPanel := func(chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
@@ -370,10 +391,20 @@ func (m Model) View() string {
 		renderPanel(&m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"),
 	)
 
-	// Row 3: Txs per L1 Block | Safe Head Lag
+	// Row 3: Batcher Post Cost | Batcher Data Size / Compression Ratio
+	batcherDataLabel := labelBatcherData
+	batcherDataSeries := snap.BatcherDataSize
+	batcherDataSum := snap.SumBatcherDataSize
+	batcherDataFmt := "%.0f"
+	if len(snap.CompressionRatio) > 0 {
+		batcherDataLabel = "Compression Ratio"
+		batcherDataSeries = snap.CompressionRatio
+		batcherDataSum = snap.SumCompressionRatio
+		batcherDataFmt = "%.3f"
+	}
 	row3 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(&m.chartL1TxCount, labelL1TxCount, snap.L1TxCount, snap.SumL1Count, "%.0f"),
-		renderPanel(&m.chartSafeHeadLag, labelSafeHeadLag, snap.SafeHeadLag, snap.SumSafeHeadLag, "%.0f"),
+		renderPanel(&m.chartBatcherPostCost, labelBatcherPostCost, snap.BatcherPostCost, snap.SumBatcherPostCost, "%.8f"),
+		renderPanel(&m.chartBatcherData, batcherDataLabel, batcherDataSeries, batcherDataSum, batcherDataFmt),
 	)
 
 	// Row 4: Deposits & Withdrawals
@@ -396,7 +427,7 @@ func (m Model) View() string {
 		trafficStr = fmt.Sprintf("ON (%.0f tx/s)", m.trafficRate)
 	}
 	footer := statusStyle.Render(fmt.Sprintf(
-		"%s  |  Traffic: %s  |  q: quit  t: traffic  d: deposit  w: withdraw  +/-: rate",
+		"%s  |  Traffic: %s  |  q: quit  t: traffic  d: deposit  w: withdraw  u: usdrif  +/-: rate",
 		snap.Status, trafficStr,
 	))
 
@@ -409,6 +440,37 @@ func (m Model) View() string {
 		logPanel,
 		footer,
 	)
+}
+
+// renderCostLine renders the third header line with costs, theoretical max TPS, and compression.
+func renderCostLine(snap Snapshot) string {
+	var parts []string
+
+	// Theoretical max TPS
+	if snap.TheoreticalMaxTPS > 0 {
+		parts = append(parts, costStyle.Render(fmt.Sprintf("MaxTPS(theory): %.0f", snap.TheoreticalMaxTPS)))
+	}
+
+	// Bridge deposit cost (RBTC)
+	if snap.LastDepositCostRBTC > 0 {
+		parts = append(parts, costStyle.Render(fmt.Sprintf("DepCost: %.6f RBTC", snap.LastDepositCostRBTC)))
+	}
+
+	// Exit cost without dispute (prove + finalize)
+	if snap.ExitCostRBTC > 0 {
+		parts = append(parts, costStyle.Render(fmt.Sprintf("ExitCost: %.6f RBTC (P:%.6f F:%.6f)",
+			snap.ExitCostRBTC, snap.LastProveCostRBTC, snap.LastFinalizeCostRBTC)))
+	}
+
+	// USDRIF bridge cost
+	if snap.LastUSDRIFDepositCostRBTC > 0 {
+		parts = append(parts, costStyle.Render(fmt.Sprintf("USDRIF DepCost: %.6f RBTC", snap.LastUSDRIFDepositCostRBTC)))
+	}
+
+	if len(parts) == 0 {
+		return costStyle.Render("Costs: (run d/w/u to measure bridge/exit costs)")
+	}
+	return strings.Join(parts, "  |  ")
 }
 
 // renderLogPanel renders the action log as a bordered panel.
@@ -436,7 +498,7 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 	}
 
 	if len(lines) == 0 {
-		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press t/d/w to interact)"))
+		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press t/d/w/u to interact)"))
 	}
 
 	// Pad to logLines for stable layout

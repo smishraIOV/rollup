@@ -181,26 +181,32 @@ type SummarySnapshot struct {
 type MetricsStore struct {
 	mu sync.RWMutex
 
-	TPS          *RingBuffer // Transactions per second (per L2 block)
-	L2TxCost     *RingBuffer // Average tx cost in RBTC (per L2 block)
-	L2TxSpeed    *RingBuffer // Tx send-to-receipt latency in seconds
-	L2TxCount    *RingBuffer // Number of user txs per L2 block
-	L1TxCount    *RingBuffer // Number of txs per L1 block
-	PostingFreq  *RingBuffer // Seconds since last batcher posting
-	Deposits     *RingBuffer // Number of deposits per L2 block
-	Withdrawals  *RingBuffer // Number of withdrawals per L2 block
-	SafeHeadLag  *RingBuffer // Blocks between unsafe and safe L2 head
+	TPS             *RingBuffer // Transactions per second (per L2 block)
+	L2TxCost        *RingBuffer // Average tx cost in RBTC (per L2 block)
+	L2TxSpeed       *RingBuffer // Tx send-to-receipt latency in seconds
+	L2TxCount       *RingBuffer // Number of user txs per L2 block
+	L1TxCount       *RingBuffer // Number of txs per L1 block
+	PostingFreq     *RingBuffer // Seconds since last batcher posting
+	Deposits        *RingBuffer // Number of deposits per L2 block
+	Withdrawals     *RingBuffer // Number of withdrawals per L2 block
+	SafeHeadLag     *RingBuffer // Blocks between unsafe and safe L2 head
+	BatcherPostCost *RingBuffer // Cost of each batcher L1 post in RBTC
+	BatcherDataSize *RingBuffer // Calldata size of each batcher L1 post in bytes
+	CompressionRatio *RingBuffer // Compression ratio from batcher metrics
 
 	// Per-metric peak/average summaries
-	sumTPS         MetricSummary
-	sumL2Cost      MetricSummary
-	sumL2Speed     MetricSummary
-	sumL2Count     MetricSummary
-	sumL1Count     MetricSummary
-	sumPostFreq    MetricSummary
-	sumDeposits    MetricSummary
-	sumWithdraw    MetricSummary
-	sumSafeHeadLag MetricSummary
+	sumTPS              MetricSummary
+	sumL2Cost           MetricSummary
+	sumL2Speed          MetricSummary
+	sumL2Count          MetricSummary
+	sumL1Count          MetricSummary
+	sumPostFreq         MetricSummary
+	sumDeposits         MetricSummary
+	sumWithdraw         MetricSummary
+	sumSafeHeadLag      MetricSummary
+	sumBatcherPostCost  MetricSummary
+	sumBatcherDataSize  MetricSummary
+	sumCompressionRatio MetricSummary
 
 	// Current traffic context (set by TUI when traffic state changes)
 	trafficCtx string
@@ -231,6 +237,17 @@ type MetricsStore struct {
 	L1Balance    float64 // in RBTC
 	L2Balance    float64 // in RBTC
 
+	// Bridge and exit cost tracking (set by l1sender after operations)
+	LastDepositCostRBTC  float64 // gas cost of last RBTC deposit on L1
+	LastWithdrawCostRBTC float64 // total gas cost of last RBTC withdrawal (prove + finalize)
+	LastProveCostRBTC    float64 // gas cost of prove step
+	LastFinalizeCostRBTC float64 // gas cost of finalize step
+	LastUSDRIFDepositCostRBTC float64 // gas cost of last USDRIF deposit (approve + bridge)
+	ExitCostRBTC         float64 // exit cost without dispute = prove + finalize
+
+	// Theoretical max TPS from block gas limit
+	TheoreticalMaxTPS float64
+
 	// Status message for the TUI status bar (collector status)
 	Status string
 
@@ -256,6 +273,9 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		Deposits:         NewRingBuffer(historySize),
 		Withdrawals:      NewRingBuffer(historySize),
 		SafeHeadLag:      NewRingBuffer(historySize),
+		BatcherPostCost:  NewRingBuffer(historySize),
+		BatcherDataSize:  NewRingBuffer(historySize),
+		CompressionRatio: NewRingBuffer(historySize),
 		BatcherStaleness: -1, // -1 = never seen
 		Status:           "Initializing...",
 		Log:              NewLogBuffer(50),
@@ -343,6 +363,29 @@ func (m *MetricsStore) LoadFromCSV(r io.Reader) (lastL2Block uint64, lastL1Block
 			safeHeadLag := parseFloat64(row[18])
 			m.SafeHeadLag.Add(TimeValue{Time: t, Value: safeHeadLag})
 			m.sumSafeHeadLag.record(safeHeadLag, t, "csv-import")
+		}
+
+		// Batcher post cost, data size, compression ratio (columns 21-23, optional)
+		if len(row) >= 22 {
+			batcherPostCost := parseFloat64(row[21])
+			if batcherPostCost > 0 {
+				m.BatcherPostCost.Add(TimeValue{Time: t, Value: batcherPostCost})
+				m.sumBatcherPostCost.record(batcherPostCost, t, "csv-import")
+			}
+		}
+		if len(row) >= 23 {
+			batcherDataSize := parseFloat64(row[22])
+			if batcherDataSize > 0 {
+				m.BatcherDataSize.Add(TimeValue{Time: t, Value: batcherDataSize})
+				m.sumBatcherDataSize.record(batcherDataSize, t, "csv-import")
+			}
+		}
+		if len(row) >= 24 {
+			compressionRatio := parseFloat64(row[23])
+			if compressionRatio > 0 {
+				m.CompressionRatio.Add(TimeValue{Time: t, Value: compressionRatio})
+				m.sumCompressionRatio.record(compressionRatio, t, "csv-import")
+			}
 		}
 
 		// Track block numbers
@@ -480,6 +523,58 @@ func (m *MetricsStore) AddSafeHeadLag(t time.Time, lagBlocks float64) {
 	m.addAndTrack(m.SafeHeadLag, &m.sumSafeHeadLag, "Safe Head Lag", t, lagBlocks)
 }
 
+// AddBatcherPostCost records the cost of a batcher L1 post in RBTC.
+func (m *MetricsStore) AddBatcherPostCost(t time.Time, costRBTC float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.BatcherPostCost, &m.sumBatcherPostCost, "Batcher Post Cost", t, costRBTC)
+}
+
+// AddBatcherDataSize records the calldata size of a batcher L1 post in bytes.
+func (m *MetricsStore) AddBatcherDataSize(t time.Time, bytes float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.BatcherDataSize, &m.sumBatcherDataSize, "Batcher Data Size", t, bytes)
+}
+
+// AddCompressionRatio records a compression ratio measurement.
+func (m *MetricsStore) AddCompressionRatio(t time.Time, ratio float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.CompressionRatio, &m.sumCompressionRatio, "Compression Ratio", t, ratio)
+}
+
+// SetDepositCost records the gas cost of a deposit operation.
+func (m *MetricsStore) SetDepositCost(costRBTC float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.LastDepositCostRBTC = costRBTC
+}
+
+// SetWithdrawCost records the gas cost of withdrawal steps.
+func (m *MetricsStore) SetWithdrawCost(proveCost, finalizeCost float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.LastProveCostRBTC = proveCost
+	m.LastFinalizeCostRBTC = finalizeCost
+	m.LastWithdrawCostRBTC = proveCost + finalizeCost
+	m.ExitCostRBTC = proveCost + finalizeCost
+}
+
+// SetUSDRIFDepositCost records the gas cost of a USDRIF deposit operation.
+func (m *MetricsStore) SetUSDRIFDepositCost(costRBTC float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.LastUSDRIFDepositCostRBTC = costRBTC
+}
+
+// SetTheoreticalMaxTPS records the theoretical max TPS from block gas limit.
+func (m *MetricsStore) SetTheoreticalMaxTPS(maxTPS float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.TheoreticalMaxTPS = maxTPS
+}
+
 // GetSafeL2 returns the current safe L2 head number under a read lock.
 func (m *MetricsStore) GetSafeL2() uint64 {
 	m.mu.RLock()
@@ -562,7 +657,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -592,8 +687,18 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 	if last, ok := m.SafeHeadLag.Last(); ok {
 		safeHeadLag = last.Value
 	}
+	var batcherPostCost, batcherDataSize, compressionRatio float64
+	if last, ok := m.BatcherPostCost.Last(); ok {
+		batcherPostCost = last.Value
+	}
+	if last, ok := m.BatcherDataSize.Last(); ok {
+		batcherDataSize = last.Value
+	}
+	if last, ok := m.CompressionRatio.Last(); ok {
+		compressionRatio = last.Value
+	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d\n",
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
@@ -615,6 +720,9 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		safeHeadLag,
 		m.UnsafeL2,
 		m.SafeL2,
+		batcherPostCost,
+		batcherDataSize,
+		compressionRatio,
 	)
 }
 
@@ -632,26 +740,32 @@ func (m *MetricsStore) AppendLog(format string, args ...interface{}) {
 
 // Snapshot returns a read-only copy of all current metrics data for rendering.
 type Snapshot struct {
-	TPS         []TimeValue
-	L2TxCost    []TimeValue
-	L2TxSpeed   []TimeValue
-	L2TxCount   []TimeValue
-	L1TxCount   []TimeValue
-	PostingFreq []TimeValue
-	Deposits    []TimeValue
-	Withdrawals []TimeValue
-	SafeHeadLag []TimeValue
+	TPS              []TimeValue
+	L2TxCost         []TimeValue
+	L2TxSpeed        []TimeValue
+	L2TxCount        []TimeValue
+	L1TxCount        []TimeValue
+	PostingFreq      []TimeValue
+	Deposits         []TimeValue
+	Withdrawals      []TimeValue
+	SafeHeadLag      []TimeValue
+	BatcherPostCost  []TimeValue
+	BatcherDataSize  []TimeValue
+	CompressionRatio []TimeValue
 
 	// Per-metric summaries (peak + avg)
-	SumTPS         SummarySnapshot
-	SumL2Cost      SummarySnapshot
-	SumL2Speed     SummarySnapshot
-	SumL2Count     SummarySnapshot
-	SumL1Count     SummarySnapshot
-	SumPostFreq    SummarySnapshot
-	SumDeposits    SummarySnapshot
-	SumWithdraw    SummarySnapshot
-	SumSafeHeadLag SummarySnapshot
+	SumTPS              SummarySnapshot
+	SumL2Cost           SummarySnapshot
+	SumL2Speed          SummarySnapshot
+	SumL2Count          SummarySnapshot
+	SumL1Count          SummarySnapshot
+	SumPostFreq         SummarySnapshot
+	SumDeposits         SummarySnapshot
+	SumWithdraw         SummarySnapshot
+	SumSafeHeadLag      SummarySnapshot
+	SumBatcherPostCost  SummarySnapshot
+	SumBatcherDataSize  SummarySnapshot
+	SumCompressionRatio SummarySnapshot
 
 	TotalDeposits    int64
 	TotalWithdrawals int64
@@ -673,6 +787,17 @@ type Snapshot struct {
 	L2PendingTxs uint64
 	L1Balance    float64
 	L2Balance    float64
+
+	// Bridge and exit costs
+	LastDepositCostRBTC       float64
+	LastWithdrawCostRBTC      float64
+	LastProveCostRBTC         float64
+	LastFinalizeCostRBTC      float64
+	LastUSDRIFDepositCostRBTC float64
+	ExitCostRBTC              float64
+
+	// Theoretical max TPS
+	TheoreticalMaxTPS float64
 
 	Status string
 	Log    []LogEntry
@@ -707,15 +832,21 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		Deposits:         m.Deposits.Entries(),
 		Withdrawals:      m.Withdrawals.Entries(),
 		SafeHeadLag:      m.SafeHeadLag.Entries(),
-		SumTPS:           summarySnap(&m.sumTPS, false),
-		SumL2Cost:        summarySnap(&m.sumL2Cost, true),
-		SumL2Speed:       summarySnap(&m.sumL2Speed, true),
-		SumL2Count:       summarySnap(&m.sumL2Count, false),
-		SumL1Count:       summarySnap(&m.sumL1Count, false),
-		SumPostFreq:      summarySnap(&m.sumPostFreq, true),
-		SumDeposits:      summarySnap(&m.sumDeposits, false),
-		SumWithdraw:      summarySnap(&m.sumWithdraw, false),
-		SumSafeHeadLag:   summarySnap(&m.sumSafeHeadLag, false),
+		BatcherPostCost:  m.BatcherPostCost.Entries(),
+		BatcherDataSize:  m.BatcherDataSize.Entries(),
+		CompressionRatio: m.CompressionRatio.Entries(),
+		SumTPS:              summarySnap(&m.sumTPS, false),
+		SumL2Cost:           summarySnap(&m.sumL2Cost, true),
+		SumL2Speed:          summarySnap(&m.sumL2Speed, true),
+		SumL2Count:          summarySnap(&m.sumL2Count, false),
+		SumL1Count:          summarySnap(&m.sumL1Count, false),
+		SumPostFreq:         summarySnap(&m.sumPostFreq, true),
+		SumDeposits:         summarySnap(&m.sumDeposits, false),
+		SumWithdraw:         summarySnap(&m.sumWithdraw, false),
+		SumSafeHeadLag:      summarySnap(&m.sumSafeHeadLag, false),
+		SumBatcherPostCost:  summarySnap(&m.sumBatcherPostCost, true),
+		SumBatcherDataSize:  summarySnap(&m.sumBatcherDataSize, true),
+		SumCompressionRatio: summarySnap(&m.sumCompressionRatio, true),
 		TotalDeposits:    m.TotalDeposits,
 		TotalWithdrawals: m.TotalWithdrawals,
 		TotalL2Txs:       m.TotalL2Txs,
@@ -730,7 +861,14 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		L2PendingTxs:     m.L2PendingTxs,
 		L1Balance:        m.L1Balance,
 		L2Balance:        m.L2Balance,
-		Status:           m.Status,
-		Log:              m.Log.Entries(),
+		LastDepositCostRBTC:       m.LastDepositCostRBTC,
+		LastWithdrawCostRBTC:      m.LastWithdrawCostRBTC,
+		LastProveCostRBTC:         m.LastProveCostRBTC,
+		LastFinalizeCostRBTC:      m.LastFinalizeCostRBTC,
+		LastUSDRIFDepositCostRBTC: m.LastUSDRIFDepositCostRBTC,
+		ExitCostRBTC:              m.ExitCostRBTC,
+		TheoreticalMaxTPS:         m.TheoreticalMaxTPS,
+		Status:                    m.Status,
+		Log:                       m.Log.Entries(),
 	}
 }

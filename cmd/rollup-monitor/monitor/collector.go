@@ -1,11 +1,15 @@
 package monitor
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net/http"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -163,6 +167,9 @@ func (c *Collector) Run() {
 // backfill replays historical L2 (and L1) blocks on startup so the charts
 // start with data instead of being empty.
 func (c *Collector) backfill() {
+	// Query theoretical max TPS on startup
+	c.queryTheoreticalMaxTPS()
+
 	// Get current chain heights
 	l2Height, err := c.l2.BlockNumber(c.ctx)
 	if err != nil {
@@ -432,6 +439,9 @@ func (c *Collector) pollL1() {
 
 	// Poll op-node sync status for safe head tracking
 	c.pollSyncStatus()
+
+	// Scrape batcher Prometheus for compression ratio (optional)
+	c.pollBatcherMetrics()
 }
 
 // processL1Block extracts metrics from a single L1 block.
@@ -478,6 +488,20 @@ func (c *Collector) processL1Block(blockNum uint64) {
 		}
 		c.lastBatcherTxTime = blockTime
 		c.metrics.SetBatcherStaleness(0, blockTime)
+
+		// Track batcher tx cost and calldata size
+		dataSize := float64(len(tx.Data()))
+		c.metrics.AddBatcherDataSize(blockTime, dataSize)
+
+		receipt, err := c.l1.TransactionReceipt(c.ctx, tx.Hash())
+		if err == nil && receipt != nil {
+			cost := txCostFromReceipt(tx, receipt)
+			if cost != nil {
+				costRBTC := weiToFloat(cost)
+				c.metrics.AddBatcherPostCost(blockTime, costRBTC)
+				c.metrics.AppendLog("[batcher] L1 post cost: %.8f RBTC, data: %.0f bytes", costRBTC, dataSize)
+			}
+		}
 	}
 
 	// Enhanced diagnostics: after processing an L1 block with txs, log all unique destinations
@@ -639,6 +663,72 @@ func (c *Collector) fetchPendingAndBalances() {
 	}
 
 	c.metrics.SetPendingAndBalances(l1Pending, l2Pending, l1Bal, l2Bal)
+}
+
+// pollBatcherMetrics scrapes the op-batcher Prometheus endpoint for compression ratio.
+func (c *Collector) pollBatcherMetrics() {
+	if c.cfg.BatcherMetricsURL == "" {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, "GET", c.cfg.BatcherMetricsURL, nil)
+	if err != nil {
+		return
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	// Parse Prometheus text format for op_batcher_channel_compr_ratio_sum and _count
+	var comprSum, comprCount float64
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "op_batcher_channel_compr_ratio_sum") {
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				comprSum, _ = strconv.ParseFloat(parts[1], 64)
+			}
+		}
+		if strings.HasPrefix(line, "op_batcher_channel_compr_ratio_count") {
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				comprCount, _ = strconv.ParseFloat(parts[1], 64)
+			}
+		}
+	}
+
+	if comprCount > 0 {
+		ratio := comprSum / comprCount
+		c.metrics.AddCompressionRatio(time.Now(), ratio)
+	}
+}
+
+// queryTheoreticalMaxTPS queries the L2 block gas limit and computes theoretical max TPS.
+// Called once on startup after connecting to L2.
+func (c *Collector) queryTheoreticalMaxTPS() {
+	block, err := c.l2.BlockByNumber(c.ctx, nil) // latest block
+	if err != nil {
+		return
+	}
+	gasLimit := block.GasLimit()
+	blockTime := float64(c.blockTimeSeconds())
+	if blockTime <= 0 {
+		blockTime = 2.0
+	}
+	// Simple transfer = 21000 gas
+	maxTPS := float64(gasLimit) / 21000.0 / blockTime
+	c.metrics.SetTheoreticalMaxTPS(maxTPS)
+	c.metrics.AppendLog("[collector] theoretical max TPS: %.1f (gasLimit=%d, blockTime=%.0fs)", maxTPS, gasLimit, blockTime)
 }
 
 // blockTimeSeconds returns the L2 block time from config, or 2 as default.

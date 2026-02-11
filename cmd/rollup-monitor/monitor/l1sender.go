@@ -140,8 +140,12 @@ func (s *L1Sender) Deposit() {
 				s.metrics.AppendLog("[deposit] FAILED at L1 block #%d", receipt.BlockNumber.Uint64())
 				return
 			}
-			s.metrics.AppendLog("[deposit] confirmed at L1 #%d (%s RBTC). L2 balance updates after sequencer processes.",
-				receipt.BlockNumber.Uint64(), weiToRBTCStr(s.bridgeAmountWei))
+			// Track deposit gas cost
+			gasCost := txCostFromReceipt(signed, receipt)
+			gasCostRBTC := weiToFloat(gasCost)
+			s.metrics.SetDepositCost(gasCostRBTC)
+			s.metrics.AppendLog("[deposit] confirmed at L1 #%d (%s RBTC). Gas cost: %.8f RBTC. L2 balance updates after sequencer processes.",
+				receipt.BlockNumber.Uint64(), weiToRBTCStr(s.bridgeAmountWei), gasCostRBTC)
 			return
 		}
 	}
@@ -309,6 +313,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 		return
 	}
 
+	s.metrics.AppendLog("[withdraw] proof built: gameIndex=%s proofNodes=%d",
+		params.L2OutputIndex.String(), len(params.WithdrawalProof))
+
 	l1ChainID, err := s.l1.ChainID(s.ctx)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] L1 chainID error: %v", err)
@@ -327,35 +334,29 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 		return
 	}
 
-	s.metrics.AppendLog("[withdraw] sending proveWithdrawalTransaction on L1...")
+	// RSK's eth_estimateGas incorrectly reverts for complex calls that succeed on-chain.
+	// Bypass gas estimation by setting a fixed gas limit.
+	opts.GasLimit = 500_000
+	// RSK also needs an explicit gas price (no EIP-1559 support)
+	opts.GasPrice = big.NewInt(500_000_000)
+
+	s.metrics.AppendLog("[withdraw] sending proveWithdrawalTransaction on L1 (gasLimit=500000)...")
 
 	var proveTx *types.Transaction
-	// Retry because estimateGas may fail if the game was just created in the current block
-	for attempt := 0; attempt < 10; attempt++ {
-		proveTx, err = portal.ProveWithdrawalTransaction(
-			opts,
-			bindings.TypesWithdrawalTransaction{
-				Nonce:    params.Nonce,
-				Sender:   params.Sender,
-				Target:   params.Target,
-				Value:    params.Value,
-				GasLimit: params.GasLimit,
-				Data:     params.Data,
-			},
-			params.L2OutputIndex,
-			params.OutputRootProof,
-			params.WithdrawalProof,
-		)
-		if err == nil {
-			break
-		}
-		s.metrics.AppendLog("[withdraw] prove attempt %d failed: %v", attempt+1, err)
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
-	}
+	proveTx, err = portal.ProveWithdrawalTransaction(
+		opts,
+		bindings.TypesWithdrawalTransaction{
+			Nonce:    params.Nonce,
+			Sender:   params.Sender,
+			Target:   params.Target,
+			Value:    params.Value,
+			GasLimit: params.GasLimit,
+			Data:     params.Data,
+		},
+		params.L2OutputIndex,
+		params.OutputRootProof,
+		params.WithdrawalProof,
+	)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] prove failed after retries: %v", err)
 		return
@@ -370,7 +371,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 		s.metrics.AppendLog("[withdraw] prove tx REVERTED at L1 #%d", proveReceipt.BlockNumber.Uint64())
 		return
 	}
-	s.metrics.AppendLog("[withdraw] proved at L1 #%d", proveReceipt.BlockNumber.Uint64())
+	proveCost := receiptGasCost(proveReceipt)
+	proveCostRBTC := weiToFloat(proveCost)
+	s.metrics.AppendLog("[withdraw] proved at L1 #%d (gas cost: %.8f RBTC)", proveReceipt.BlockNumber.Uint64(), proveCostRBTC)
 
 	// ---- Step 4: Resolve dispute game ----
 	s.metrics.AppendLog("[withdraw] step 4/6: resolving dispute game...")
@@ -407,22 +410,33 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	// ---- Step 5: Wait for challenge period ----
 	s.metrics.AppendLog("[withdraw] step 5/6: waiting for challenge period...")
 
-	// Poll CheckWithdrawal until it succeeds
-	checkDeadline := time.After(10 * time.Minute)
+	// Poll CheckWithdrawal until it succeeds.
+	// Since delays are set to 0, this should pass quickly once the game is resolved.
+	// RSK's eth_call may falsely fail, so we limit retries and proceed to finalize anyway.
+	checkDeadline := time.After(2 * time.Minute)
+	checkAttempts := 0
+checkLoop:
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-checkDeadline:
-			s.metrics.AppendLog("[withdraw] timeout waiting for challenge period (10m)")
-			return
+			s.metrics.AppendLog("[withdraw] checkWithdrawal did not pass within 2m, proceeding to finalize anyway (RSK eth_call may be unreliable)")
+			break checkLoop
 		case <-time.After(5 * time.Second):
 		}
+		checkAttempts++
 
 		err := portal2Caller.CheckWithdrawal(&bind.CallOpts{Context: s.ctx}, wdHash, from)
 		if err == nil {
 			s.metrics.AppendLog("[withdraw] withdrawal ready for finalization!")
-			break
+			break checkLoop
+		}
+		s.metrics.AppendLog("[withdraw] checkWithdrawal attempt %d: %v", checkAttempts, err)
+		// After delays=0 and game resolved, if eth_call keeps failing, proceed anyway
+		if checkAttempts >= 5 {
+			s.metrics.AppendLog("[withdraw] proceeding to finalize despite checkWithdrawal failures (delays=0)")
+			break checkLoop
 		}
 	}
 
@@ -435,6 +449,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 		s.metrics.AppendLog("[withdraw] create transactor error: %v", err)
 		return
 	}
+	// RSK gas estimation workaround
+	opts.GasLimit = 500_000
+	opts.GasPrice = big.NewInt(500_000_000)
 
 	finalizeTx, err := portal.FinalizeWithdrawalTransaction(
 		opts,
@@ -461,8 +478,15 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 		return
 	}
 
-	s.metrics.AppendLog("[withdraw] COMPLETE! %s RBTC returned to %s at L1 #%d",
-		weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10], finalizeReceipt.BlockNumber.Uint64())
+	finalizeCost := receiptGasCost(finalizeReceipt)
+	finalizeCostRBTC := weiToFloat(finalizeCost)
+
+	// Record withdraw cost = prove + finalize (exit cost without dispute)
+	s.metrics.SetWithdrawCost(proveCostRBTC, finalizeCostRBTC)
+
+	s.metrics.AppendLog("[withdraw] COMPLETE! %s RBTC returned to %s at L1 #%d. Exit cost (prove+finalize): %.8f RBTC (prove: %.8f, finalize: %.8f)",
+		weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10], finalizeReceipt.BlockNumber.Uint64(),
+		proveCostRBTC+finalizeCostRBTC, proveCostRBTC, finalizeCostRBTC)
 }
 
 // resolveDisputeGame calls resolveClaim(0, 0) then resolve() on the dispute game proxy.
@@ -495,6 +519,9 @@ func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Addre
 	if err != nil {
 		return fmt.Errorf("create transactor: %w", err)
 	}
+	// RSK gas estimation workaround
+	opts.GasLimit = 200_000
+	opts.GasPrice = big.NewInt(500_000_000)
 
 	// Retry resolveClaim until it succeeds (game clock may not have expired yet).
 	// Give up after a limited number of consecutive failures to handle stub games
@@ -539,6 +566,9 @@ func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Addre
 	if err != nil {
 		return fmt.Errorf("create transactor: %w", err)
 	}
+	// RSK gas estimation workaround
+	opts.GasLimit = 200_000
+	opts.GasPrice = big.NewInt(500_000_000)
 
 	tx, err := contract.Transact(opts, "resolve")
 	if err != nil {
@@ -598,6 +628,183 @@ const faultDisputeGameABI = `[
 		"type": "function"
 	}
 ]`
+
+// DepositUSDRIF performs an ERC20 deposit of USDRIF from L1 to L2 via L1StandardBridge.
+// Flow: approve L1StandardBridge to spend USDRIF, then call depositERC20.
+func (s *L1Sender) DepositUSDRIF() {
+	if s.cfg.USDRIFTokenL1 == "" || s.cfg.USDRIFTokenL2 == "" {
+		s.metrics.AppendLog("[usdrif] USDRIF token addresses not configured")
+		return
+	}
+
+	bridgeAddr := s.cfg.L1Addrs.L1StandardBridge()
+	if bridgeAddr == (common.Address{}) {
+		s.metrics.AppendLog("[usdrif] L1StandardBridgeProxy not configured in l1.json")
+		return
+	}
+
+	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] key error: %v", err)
+		return
+	}
+	from := crypto.PubkeyToAddress(pk.PublicKey)
+	l1Token := common.HexToAddress(s.cfg.USDRIFTokenL1)
+	l2Token := common.HexToAddress(s.cfg.USDRIFTokenL2)
+
+	// Parse bridge amount (USDRIF has 18 decimals like RBTC)
+	amount := parseBridgeAmount(s.cfg.BridgeAmountUSDRIF)
+	if amount.Sign() <= 0 {
+		amount = big.NewInt(1e15) // 0.001 USDRIF default
+	}
+
+	l1ChainID, err := s.l1.ChainID(s.ctx)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] chainID error: %v", err)
+		return
+	}
+
+	s.metrics.AppendLog("[usdrif] depositing %s USDRIF from %s via L1StandardBridge %s...",
+		weiToRBTCStr(amount), from.Hex()[:10], bridgeAddr.Hex()[:10])
+
+	// Parse minimal ABIs
+	erc20ABI, err := abi.JSON(strings.NewReader(erc20ApproveABI))
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] parse ERC20 ABI: %v", err)
+		return
+	}
+	bridgeABI, err := abi.JSON(strings.NewReader(l1StandardBridgeDepositABI))
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] parse bridge ABI: %v", err)
+		return
+	}
+
+	var totalGasCost big.Int
+
+	// Step 1: Approve L1StandardBridge to spend USDRIF
+	s.metrics.AppendLog("[usdrif] step 1/2: approving bridge to spend USDRIF...")
+	approveData, err := erc20ABI.Pack("approve", bridgeAddr, amount)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] pack approve: %v", err)
+		return
+	}
+
+	nonce, err := s.l1.PendingNonceAt(s.ctx, from)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] nonce error: %v", err)
+		return
+	}
+	gasPrice, err := s.l1.SuggestGasPrice(s.ctx)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] gasPrice error: %v", err)
+		return
+	}
+	if gasPrice.Sign() == 0 {
+		gasPrice = big.NewInt(60_000_000) // RSK minimum
+	}
+
+	approveTx := types.NewTransaction(nonce, l1Token, big.NewInt(0), 100_000, gasPrice, approveData)
+	signedApprove, err := types.SignTx(approveTx, types.NewEIP155Signer(l1ChainID), pk)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] sign approve: %v", err)
+		return
+	}
+	if err := s.l1.SendTransaction(s.ctx, signedApprove); err != nil {
+		s.metrics.AppendLog("[usdrif] send approve: %v", err)
+		return
+	}
+
+	approveReceipt := s.waitForL1Receipt(signedApprove.Hash(), "usdrif-approve")
+	if approveReceipt == nil {
+		return
+	}
+	if approveReceipt.Status != types.ReceiptStatusSuccessful {
+		s.metrics.AppendLog("[usdrif] approve REVERTED at L1 #%d", approveReceipt.BlockNumber.Uint64())
+		return
+	}
+	approveCost := receiptGasCost(approveReceipt)
+	totalGasCost.Add(&totalGasCost, approveCost)
+	s.metrics.AppendLog("[usdrif] approved at L1 #%d (gas: %.8f RBTC)", approveReceipt.BlockNumber.Uint64(), weiToFloat(approveCost))
+
+	// Step 2: Call depositERC20 on L1StandardBridge
+	s.metrics.AppendLog("[usdrif] step 2/2: depositing via L1StandardBridge...")
+	depositData, err := bridgeABI.Pack("depositERC20", l1Token, l2Token, amount, uint32(200_000), []byte{})
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] pack depositERC20: %v", err)
+		return
+	}
+
+	nonce, err = s.l1.PendingNonceAt(s.ctx, from)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] nonce error: %v", err)
+		return
+	}
+
+	depositTx := types.NewTransaction(nonce, bridgeAddr, big.NewInt(0), 300_000, gasPrice, depositData)
+	signedDeposit, err := types.SignTx(depositTx, types.NewEIP155Signer(l1ChainID), pk)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] sign deposit: %v", err)
+		return
+	}
+	if err := s.l1.SendTransaction(s.ctx, signedDeposit); err != nil {
+		s.metrics.AppendLog("[usdrif] send deposit: %v", err)
+		return
+	}
+
+	depositReceipt := s.waitForL1Receipt(signedDeposit.Hash(), "usdrif-deposit")
+	if depositReceipt == nil {
+		return
+	}
+	if depositReceipt.Status != types.ReceiptStatusSuccessful {
+		s.metrics.AppendLog("[usdrif] deposit REVERTED at L1 #%d", depositReceipt.BlockNumber.Uint64())
+		return
+	}
+	depositCost := receiptGasCost(depositReceipt)
+	totalGasCost.Add(&totalGasCost, depositCost)
+	totalCostRBTC := weiToFloat(&totalGasCost)
+
+	s.metrics.SetUSDRIFDepositCost(totalCostRBTC)
+	s.metrics.AppendLog("[usdrif] COMPLETE! %s USDRIF deposited at L1 #%d. Total gas cost: %.8f RBTC (approve: %.8f, deposit: %.8f)",
+		weiToRBTCStr(amount), depositReceipt.BlockNumber.Uint64(),
+		totalCostRBTC, weiToFloat(approveCost), weiToFloat(depositCost))
+}
+
+// Minimal ABI for ERC20 approve function.
+const erc20ApproveABI = `[
+	{
+		"inputs": [{"name": "spender", "type": "address"}, {"name": "amount", "type": "uint256"}],
+		"name": "approve",
+		"outputs": [{"name": "", "type": "bool"}],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	}
+]`
+
+// Minimal ABI for L1StandardBridge depositERC20 function.
+const l1StandardBridgeDepositABI = `[
+	{
+		"inputs": [
+			{"name": "_l1Token", "type": "address"},
+			{"name": "_l2Token", "type": "address"},
+			{"name": "_amount", "type": "uint256"},
+			{"name": "_minGasLimit", "type": "uint32"},
+			{"name": "_extraData", "type": "bytes"}
+		],
+		"name": "depositERC20",
+		"outputs": [],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	}
+]`
+
+// receiptGasCost computes the gas cost from a receipt: effectiveGasPrice * gasUsed.
+func receiptGasCost(receipt *types.Receipt) *big.Int {
+	gasPrice := receipt.EffectiveGasPrice
+	if gasPrice == nil || gasPrice.Sign() == 0 {
+		return big.NewInt(0)
+	}
+	return new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(receipt.GasUsed))
+}
 
 // parseBridgeAmount converts an RBTC string like "0.01" to wei.
 func parseBridgeAmount(rbtcStr string) *big.Int {

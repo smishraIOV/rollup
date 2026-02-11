@@ -25,11 +25,15 @@ type GeneralConfig struct {
 
 // MonitorConfig is the [monitor] section of the TOML config file.
 type MonitorConfig struct {
-	PollInterval     string  `toml:"poll_interval"`
-	HistorySize      int     `toml:"history_size"`
-	HistoryBlocks    int     `toml:"history_blocks"`
-	TrafficRate      float64 `toml:"traffic_rate"`
-	BridgeAmountRBTC string  `toml:"bridge_amount_rbtc"`
+	PollInterval      string  `toml:"poll_interval"`
+	HistorySize       int     `toml:"history_size"`
+	HistoryBlocks     int     `toml:"history_blocks"`
+	TrafficRate       float64 `toml:"traffic_rate"`
+	BridgeAmountRBTC  string  `toml:"bridge_amount_rbtc"`
+	USDRIFTokenL1     string  `toml:"usdrif_token_l1"`
+	USDRIFTokenL2     string  `toml:"usdrif_token_l2"`
+	BridgeAmountUSDRIF string `toml:"bridge_amount_usdrif"`
+	BatcherMetricsURL string  `toml:"batcher_metrics_url"`
 }
 
 // ConfigFile is the full TOML file structure.
@@ -46,12 +50,16 @@ type Config struct {
 	WorkDir    string
 	PrivateKey string
 
-	PollInterval     time.Duration
-	HistorySize      int
-	HistoryBlocks    int    // Number of L2 blocks to replay on startup (0 = disabled)
-	LoadStatsPath    string // Path to CSV stats file to load on startup (empty = auto-detect)
-	TrafficRate      float64
-	BridgeAmountRBTC string
+	PollInterval       time.Duration
+	HistorySize        int
+	HistoryBlocks      int    // Number of L2 blocks to replay on startup (0 = disabled)
+	LoadStatsPath      string // Path to CSV stats file to load on startup (empty = auto-detect)
+	TrafficRate        float64
+	BridgeAmountRBTC   string
+	USDRIFTokenL1      string // L1 USDRIF token address (hex)
+	USDRIFTokenL2      string // L2 USDRIF token address (hex)
+	BridgeAmountUSDRIF string // Amount of USDRIF for bridge operations (e.g. "0.001")
+	BatcherMetricsURL  string // Optional batcher Prometheus metrics URL for compression ratio
 
 	Rollup  *RollupConfig
 	L1Addrs L1Contracts
@@ -99,15 +107,19 @@ func LoadConfigFile(path string) (ConfigFile, error) {
 // from the workdir.
 func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkDir, flagPrivateKey, flagLoadStats string, flagHistoryBlocks int) (*Config, error) {
 	cfg := &Config{
-		L1RPC:            file.General.L1RPC,
-		L2RPC:            file.General.L2RPC,
-		NodeRPC:          file.General.NodeRPC,
-		WorkDir:          file.General.WorkDir,
-		PrivateKey:       NormalizePrivateKey(file.General.PrivateKey),
-		HistorySize:      file.Monitor.HistorySize,
-		HistoryBlocks:    file.Monitor.HistoryBlocks,
-		TrafficRate:      file.Monitor.TrafficRate,
-		BridgeAmountRBTC: file.Monitor.BridgeAmountRBTC,
+		L1RPC:              file.General.L1RPC,
+		L2RPC:              file.General.L2RPC,
+		NodeRPC:            file.General.NodeRPC,
+		WorkDir:            file.General.WorkDir,
+		PrivateKey:         NormalizePrivateKey(file.General.PrivateKey),
+		HistorySize:        file.Monitor.HistorySize,
+		HistoryBlocks:      file.Monitor.HistoryBlocks,
+		TrafficRate:        file.Monitor.TrafficRate,
+		BridgeAmountRBTC:   file.Monitor.BridgeAmountRBTC,
+		USDRIFTokenL1:      file.Monitor.USDRIFTokenL1,
+		USDRIFTokenL2:      file.Monitor.USDRIFTokenL2,
+		BridgeAmountUSDRIF: file.Monitor.BridgeAmountUSDRIF,
+		BatcherMetricsURL:  file.Monitor.BatcherMetricsURL,
 	}
 
 	// CLI flag overrides
@@ -288,5 +300,13 @@ history_blocks = 500
 traffic_rate = 0
 # Amount of RBTC for deposit/withdraw operations
 bridge_amount_rbtc = "0.01"
+# USDRIF token addresses for ERC20 bridge operations (leave empty to disable)
+usdrif_token_l1 = ""
+usdrif_token_l2 = ""
+# Amount of USDRIF for bridge operations
+bridge_amount_usdrif = "0.001"
+# Batcher Prometheus metrics URL for compression ratio (leave empty to disable)
+# e.g. "http://127.0.0.1:7300/metrics"
+batcher_metrics_url = ""
 `
 }
