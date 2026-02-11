@@ -181,17 +181,17 @@ type SummarySnapshot struct {
 type MetricsStore struct {
 	mu sync.RWMutex
 
-	TPS             *RingBuffer // Transactions per second (per L2 block)
-	L2TxCost        *RingBuffer // Average tx cost in RBTC (per L2 block)
-	L2TxSpeed       *RingBuffer // Tx send-to-receipt latency in seconds
-	L2TxCount       *RingBuffer // Number of user txs per L2 block
-	L1TxCount       *RingBuffer // Number of txs per L1 block
-	PostingFreq     *RingBuffer // Seconds since last batcher posting
-	Deposits        *RingBuffer // Number of deposits per L2 block
-	Withdrawals     *RingBuffer // Number of withdrawals per L2 block
-	SafeHeadLag     *RingBuffer // Blocks between unsafe and safe L2 head
-	BatcherPostCost *RingBuffer // Cost of each batcher L1 post in RBTC
-	BatcherDataSize *RingBuffer // Calldata size of each batcher L1 post in bytes
+	TPS              *RingBuffer // Transactions per second (per L2 block)
+	L2TxCost         *RingBuffer // Average tx cost in RBTC (per L2 block)
+	L2TxSpeed        *RingBuffer // Tx send-to-receipt latency in seconds
+	L2TxCount        *RingBuffer // Number of user txs per L2 block
+	L1TxCount        *RingBuffer // Number of txs per L1 block
+	PostingFreq      *RingBuffer // Seconds since last batcher posting
+	Deposits         *RingBuffer // Number of deposits per L2 block
+	Withdrawals      *RingBuffer // Number of withdrawals per L2 block
+	SafeHeadLag      *RingBuffer // Blocks between unsafe and safe L2 head
+	BatcherPostCost  *RingBuffer // Cost of each batcher L1 post in RBTC
+	BatcherDataSize  *RingBuffer // Calldata size of each batcher L1 post in bytes
 	CompressionRatio *RingBuffer // Compression ratio from batcher metrics
 
 	// Per-metric peak/average summaries
@@ -238,12 +238,12 @@ type MetricsStore struct {
 	L2Balance    float64 // in RBTC
 
 	// Bridge and exit cost tracking (set by l1sender after operations)
-	LastDepositCostRBTC  float64 // gas cost of last RBTC deposit on L1
-	LastWithdrawCostRBTC float64 // total gas cost of last RBTC withdrawal (prove + finalize)
-	LastProveCostRBTC    float64 // gas cost of prove step
-	LastFinalizeCostRBTC float64 // gas cost of finalize step
+	LastDepositCostRBTC       float64 // gas cost of last RBTC deposit on L1
+	LastWithdrawCostRBTC      float64 // total gas cost of last RBTC withdrawal (prove + finalize)
+	LastProveCostRBTC         float64 // gas cost of prove step
+	LastFinalizeCostRBTC      float64 // gas cost of finalize step
 	LastUSDRIFDepositCostRBTC float64 // gas cost of last USDRIF deposit (approve + bridge)
-	ExitCostRBTC         float64 // exit cost without dispute = prove + finalize
+	ExitCostRBTC              float64 // exit cost without dispute = prove + finalize
 
 	// Theoretical max TPS from block gas limit
 	TheoreticalMaxTPS float64
@@ -823,44 +823,44 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return Snapshot{
-		TPS:              m.TPS.Entries(),
-		L2TxCost:         m.L2TxCost.Entries(),
-		L2TxSpeed:        m.L2TxSpeed.Entries(),
-		L2TxCount:        m.L2TxCount.Entries(),
-		L1TxCount:        m.L1TxCount.Entries(),
-		PostingFreq:      m.PostingFreq.Entries(),
-		Deposits:         m.Deposits.Entries(),
-		Withdrawals:      m.Withdrawals.Entries(),
-		SafeHeadLag:      m.SafeHeadLag.Entries(),
-		BatcherPostCost:  m.BatcherPostCost.Entries(),
-		BatcherDataSize:  m.BatcherDataSize.Entries(),
-		CompressionRatio: m.CompressionRatio.Entries(),
-		SumTPS:              summarySnap(&m.sumTPS, false),
-		SumL2Cost:           summarySnap(&m.sumL2Cost, true),
-		SumL2Speed:          summarySnap(&m.sumL2Speed, true),
-		SumL2Count:          summarySnap(&m.sumL2Count, false),
-		SumL1Count:          summarySnap(&m.sumL1Count, false),
-		SumPostFreq:         summarySnap(&m.sumPostFreq, true),
-		SumDeposits:         summarySnap(&m.sumDeposits, false),
-		SumWithdraw:         summarySnap(&m.sumWithdraw, false),
-		SumSafeHeadLag:      summarySnap(&m.sumSafeHeadLag, false),
-		SumBatcherPostCost:  summarySnap(&m.sumBatcherPostCost, true),
-		SumBatcherDataSize:  summarySnap(&m.sumBatcherDataSize, true),
-		SumCompressionRatio: summarySnap(&m.sumCompressionRatio, true),
-		TotalDeposits:    m.TotalDeposits,
-		TotalWithdrawals: m.TotalWithdrawals,
-		TotalL2Txs:       m.TotalL2Txs,
-		LatestL1Block:    m.LatestL1Block,
-		LatestL2Block:    m.LatestL2Block,
-		UnsafeL2:         m.UnsafeL2,
-		SafeL2:           m.SafeL2,
-		SafeHeadVel:      m.SafeHeadVel,
-		BatcherStaleness: m.BatcherStaleness,
-		LastBatcherPost:  m.LastBatcherPost,
-		L1PendingTxs:     m.L1PendingTxs,
-		L2PendingTxs:     m.L2PendingTxs,
-		L1Balance:        m.L1Balance,
-		L2Balance:        m.L2Balance,
+		TPS:                       m.TPS.Entries(),
+		L2TxCost:                  m.L2TxCost.Entries(),
+		L2TxSpeed:                 m.L2TxSpeed.Entries(),
+		L2TxCount:                 m.L2TxCount.Entries(),
+		L1TxCount:                 m.L1TxCount.Entries(),
+		PostingFreq:               m.PostingFreq.Entries(),
+		Deposits:                  m.Deposits.Entries(),
+		Withdrawals:               m.Withdrawals.Entries(),
+		SafeHeadLag:               m.SafeHeadLag.Entries(),
+		BatcherPostCost:           m.BatcherPostCost.Entries(),
+		BatcherDataSize:           m.BatcherDataSize.Entries(),
+		CompressionRatio:          m.CompressionRatio.Entries(),
+		SumTPS:                    summarySnap(&m.sumTPS, false),
+		SumL2Cost:                 summarySnap(&m.sumL2Cost, true),
+		SumL2Speed:                summarySnap(&m.sumL2Speed, true),
+		SumL2Count:                summarySnap(&m.sumL2Count, false),
+		SumL1Count:                summarySnap(&m.sumL1Count, false),
+		SumPostFreq:               summarySnap(&m.sumPostFreq, true),
+		SumDeposits:               summarySnap(&m.sumDeposits, false),
+		SumWithdraw:               summarySnap(&m.sumWithdraw, false),
+		SumSafeHeadLag:            summarySnap(&m.sumSafeHeadLag, false),
+		SumBatcherPostCost:        summarySnap(&m.sumBatcherPostCost, true),
+		SumBatcherDataSize:        summarySnap(&m.sumBatcherDataSize, true),
+		SumCompressionRatio:       summarySnap(&m.sumCompressionRatio, true),
+		TotalDeposits:             m.TotalDeposits,
+		TotalWithdrawals:          m.TotalWithdrawals,
+		TotalL2Txs:                m.TotalL2Txs,
+		LatestL1Block:             m.LatestL1Block,
+		LatestL2Block:             m.LatestL2Block,
+		UnsafeL2:                  m.UnsafeL2,
+		SafeL2:                    m.SafeL2,
+		SafeHeadVel:               m.SafeHeadVel,
+		BatcherStaleness:          m.BatcherStaleness,
+		LastBatcherPost:           m.LastBatcherPost,
+		L1PendingTxs:              m.L1PendingTxs,
+		L2PendingTxs:              m.L2PendingTxs,
+		L1Balance:                 m.L1Balance,
+		L2Balance:                 m.L2Balance,
 		LastDepositCostRBTC:       m.LastDepositCostRBTC,
 		LastWithdrawCostRBTC:      m.LastWithdrawCostRBTC,
 		LastProveCostRBTC:         m.LastProveCostRBTC,

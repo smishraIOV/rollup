@@ -53,12 +53,12 @@ type Collector struct {
 	historyBlocks int    // if > 0, backfill the last N L2 blocks on startup
 
 	// Enhanced diagnostics for batch inbox detection
-	l1DiagDone          bool
-	l1DiagBlocks        int                    // L1 blocks with txs processed for diagnostics
-	l1DiagTxsScanned    int                    // total L1 txs scanned for diagnostics
-	l1DiagDestCounts    map[common.Address]int // tx destination counts for diagnostics
-	l1DiagSummaryLogged bool                   // whether the diagnostic summary has been logged
-	batcherWarningLogged bool                  // whether the "no batcher" warning has been logged
+	l1DiagDone           bool
+	l1DiagBlocks         int                    // L1 blocks with txs processed for diagnostics
+	l1DiagTxsScanned     int                    // total L1 txs scanned for diagnostics
+	l1DiagDestCounts     map[common.Address]int // tx destination counts for diagnostics
+	l1DiagSummaryLogged  bool                   // whether the diagnostic summary has been logged
+	batcherWarningLogged bool                   // whether the "no batcher" warning has been logged
 }
 
 // NewCollector creates a new Collector. Dials L1 and L2 RPCs.

@@ -58,16 +58,16 @@ func main() {
 				Usage:   "Number of L2 blocks to replay from chain on startup (0 = disabled)",
 				EnvVars: []string{"HISTORY_BLOCKS"},
 			},
-		&cli.StringFlag{
-			Name:    "load-stats",
-			Usage:   "Path to CSV stats file to load on startup (auto-detected from workdir if not set)",
-			EnvVars: []string{"LOAD_STATS"},
-		},
-		&cli.BoolFlag{
-			Name:    "headless",
-			Usage:   "Run without TUI (log-only mode, for use in scripts/CI)",
-			EnvVars: []string{"HEADLESS"},
-		},
+			&cli.StringFlag{
+				Name:    "load-stats",
+				Usage:   "Path to CSV stats file to load on startup (auto-detected from workdir if not set)",
+				EnvVars: []string{"LOAD_STATS"},
+			},
+			&cli.BoolFlag{
+				Name:    "headless",
+				Usage:   "Run without TUI (log-only mode, for use in scripts/CI)",
+				EnvVars: []string{"HEADLESS"},
+			},
 		},
 		Action: run,
 	}
