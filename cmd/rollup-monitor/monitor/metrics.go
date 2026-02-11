@@ -319,11 +319,16 @@ func (m *MetricsStore) LoadFromCSV(r io.Reader) (lastL2Block uint64, lastL1Block
 			continue // skip malformed rows
 		}
 
-		// Parse timestamp
-		t, terr := time.Parse("2006-01-02T15:04:05.000Z", row[0])
+		// Parse timestamp. Use ParseInLocation with time.Local because
+		// WriteStatsRow formats with t.Format("...Z") where "Z" is a
+		// literal character, not a timezone marker — the actual time is
+		// in the local timezone. Parsing with time.Parse would interpret
+		// the string as UTC, shifting every timestamp by the local UTC
+		// offset and pushing all data into the future on the chart.
+		t, terr := time.ParseInLocation("2006-01-02T15:04:05.000Z", row[0], time.Local)
 		if terr != nil {
 			// Try alternate format without millis
-			t, terr = time.Parse("2006-01-02T15:04:05Z", row[0])
+			t, terr = time.ParseInLocation("2006-01-02T15:04:05Z", row[0], time.Local)
 			if terr != nil {
 				continue
 			}
