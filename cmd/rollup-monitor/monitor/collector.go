@@ -586,7 +586,13 @@ func (c *Collector) pollSyncStatus() {
 
 	unsafeL2 := status.UnsafeL2.Number
 	safeL2 := status.SafeL2.Number
+
+	// Log when safe head advances
+	prevSafe := c.metrics.GetSafeL2()
 	c.metrics.SetSyncStatus(unsafeL2, safeL2)
+	if safeL2 > prevSafe && prevSafe > 0 {
+		c.metrics.AppendLog("[sync] safe head advanced: #%d -> #%d (+%d blocks)", prevSafe, safeL2, safeL2-prevSafe)
+	}
 
 	var lag float64
 	if unsafeL2 > safeL2 {

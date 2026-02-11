@@ -314,7 +314,19 @@ func (m Model) View() string {
 		if snap.UnsafeL2 > snap.SafeL2 {
 			lag = snap.UnsafeL2 - snap.SafeL2
 		}
-		l2Info = fmt.Sprintf("L2: #%d (safe: #%d, lag: %d)", snap.LatestL2Block, snap.SafeL2, lag)
+		if snap.SafeHeadVel > 0 {
+			// sequencer block time is ~2s, so production rate is ~0.5 blocks/s
+			const sequencerRate = 0.5
+			netRate := snap.SafeHeadVel - sequencerRate
+			if netRate > 0 {
+				etaSecs := float64(lag) / netRate
+				l2Info = fmt.Sprintf("L2: #%d (safe: #%d, lag: %d -, ETA: %s)", snap.LatestL2Block, snap.SafeL2, lag, fmtDuration(etaSecs))
+			} else {
+				l2Info = fmt.Sprintf("L2: #%d (safe: #%d, lag: %d +)", snap.LatestL2Block, snap.SafeL2, lag)
+			}
+		} else {
+			l2Info = fmt.Sprintf("L2: #%d (safe: #%d, lag: %d)", snap.LatestL2Block, snap.SafeL2, lag)
+		}
 	}
 	headerLine1 := titleStyle.Render(fmt.Sprintf(
 		"Rollup Monitor  |  L1: #%d  %s  |  L2 Txs: %d  Dep: %d  Wdl: %d",
@@ -466,4 +478,22 @@ func fmtSummaryVal(v float64, format string) string {
 		return "-"
 	}
 	return fmt.Sprintf(format, v)
+}
+
+// fmtDuration formats seconds into a human-readable duration like "1h23m" or "2d5h".
+func fmtDuration(seconds float64) string {
+	if seconds < 0 {
+		return "-"
+	}
+	s := int(seconds)
+	if s < 60 {
+		return fmt.Sprintf("%ds", s)
+	}
+	if s < 3600 {
+		return fmt.Sprintf("%dm%ds", s/60, s%60)
+	}
+	if s < 86400 {
+		return fmt.Sprintf("%dh%dm", s/3600, (s%3600)/60)
+	}
+	return fmt.Sprintf("%dd%dh", s/86400, (s%86400)/3600)
 }

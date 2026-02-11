@@ -215,8 +215,11 @@ type MetricsStore struct {
 	LatestL1Block uint64
 
 	// Sync status from op-node (optimism_syncStatus)
-	UnsafeL2 uint64 // latest unsafe L2 head from op-node
-	SafeL2   uint64 // latest safe L2 head from op-node
+	UnsafeL2       uint64    // latest unsafe L2 head from op-node
+	SafeL2         uint64    // latest safe L2 head from op-node
+	prevSafeL2     uint64    // previous safe L2 head (for velocity calc)
+	prevSafeL2Time time.Time // time of previous measurement
+	SafeHeadVel    float64   // blocks/sec safe head is advancing
 
 	// Batcher staleness: seconds since last detected batcher post (-1 = never seen)
 	BatcherStaleness float64
@@ -477,10 +480,30 @@ func (m *MetricsStore) AddSafeHeadLag(t time.Time, lagBlocks float64) {
 	m.addAndTrack(m.SafeHeadLag, &m.sumSafeHeadLag, "Safe Head Lag", t, lagBlocks)
 }
 
+// GetSafeL2 returns the current safe L2 head number under a read lock.
+func (m *MetricsStore) GetSafeL2() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.SafeL2
+}
+
 // SetSyncStatus updates the unsafe and safe L2 head numbers from op-node.
+// It also computes the safe head velocity (blocks/sec) when the safe head advances.
 func (m *MetricsStore) SetSyncStatus(unsafeL2, safeL2 uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Compute velocity if we have a previous measurement and safe head advanced
+	if m.prevSafeL2 > 0 && !m.prevSafeL2Time.IsZero() && safeL2 > m.prevSafeL2 {
+		dt := time.Since(m.prevSafeL2Time).Seconds()
+		if dt > 0 {
+			m.SafeHeadVel = float64(safeL2-m.prevSafeL2) / dt
+		}
+	}
+	// Record reference point when safe head changes
+	if safeL2 != m.SafeL2 {
+		m.prevSafeL2 = m.SafeL2
+		m.prevSafeL2Time = time.Now()
+	}
 	m.UnsafeL2 = unsafeL2
 	m.SafeL2 = safeL2
 }
@@ -539,7 +562,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -570,7 +593,7 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		safeHeadLag = last.Value
 	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f\n",
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
@@ -590,6 +613,8 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		m.L1Balance,
 		m.L2Balance,
 		safeHeadLag,
+		m.UnsafeL2,
+		m.SafeL2,
 	)
 }
 
@@ -636,8 +661,9 @@ type Snapshot struct {
 	LatestL2Block uint64
 
 	// Sync status from op-node
-	UnsafeL2 uint64
-	SafeL2   uint64
+	UnsafeL2    uint64
+	SafeL2      uint64
+	SafeHeadVel float64 // blocks/sec safe head is advancing
 
 	// Batcher staleness: seconds since last post (-1 = never seen)
 	BatcherStaleness float64
@@ -697,6 +723,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		LatestL2Block:    m.LatestL2Block,
 		UnsafeL2:         m.UnsafeL2,
 		SafeL2:           m.SafeL2,
+		SafeHeadVel:      m.SafeHeadVel,
 		BatcherStaleness: m.BatcherStaleness,
 		LastBatcherPost:  m.LastBatcherPost,
 		L1PendingTxs:     m.L1PendingTxs,
