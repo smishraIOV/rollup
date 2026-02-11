@@ -31,6 +31,18 @@ type tickMsg time.Time
 // defaultMaxTrafficRate is the fallback cap before theoretical max TPS is known.
 const defaultMaxTrafficRate = 100_000
 
+// numCharts is the number of chart panels in the TUI.
+const numCharts = 7
+
+// defaultTimeWindow is the default visible time window for charts.
+const defaultTimeWindow = 5 * time.Minute
+
+// chartScale holds per-chart zoom state.
+type chartScale struct {
+	yZoom   float64       // 1.0 = auto; >1 = zoomed in (narrower Y range); <1 = zoomed out
+	timeWin time.Duration // visible time window
+}
+
 // Styles
 var (
 	titleStyle = lipgloss.NewStyle().
@@ -42,6 +54,10 @@ var (
 				Border(lipgloss.RoundedBorder()).
 				BorderForeground(lipgloss.Color("62")).
 				Padding(0, 0)
+	selectedChartBorderStyle = lipgloss.NewStyle().
+					Border(lipgloss.RoundedBorder()).
+					BorderForeground(lipgloss.Color("205")).
+					Padding(0, 0)
 	chartLabelStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("99"))
@@ -88,10 +104,23 @@ type Model struct {
 	// Terminal dimensions
 	width, height int
 
+	// Chart zoom state
+	selectedChart int                   // 0-6: which chart is selected for zoom controls
+	chartScales   [numCharts]chartScale // per-chart Y-zoom and time window
+
+	// Refresh rate (mutable at runtime)
+	pollInterval time.Duration
+
 	// Traffic simulator state
 	trafficOn       bool
 	trafficRate     float64
 	trafficAccounts int // target number of sender accounts
+
+	// Help overlay
+	showHelp bool
+
+	// Whether the initial auto-zoom to fit historical data has been applied.
+	initialZoomApplied bool
 
 	// Collector references (set after Init)
 	collector  *Collector
@@ -110,8 +139,12 @@ func NewModel(cfg *Config, metrics *MetricsStore) Model {
 		metrics:         metrics,
 		width:           80,
 		height:          40,
+		pollInterval:    cfg.PollInterval,
 		trafficRate:     cfg.TrafficRate,
 		trafficAccounts: numAccounts,
+	}
+	for i := range m.chartScales {
+		m.chartScales[i] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
 	}
 	m.initCharts(80, 40)
 	return m
@@ -132,6 +165,27 @@ func (m *Model) SetL1Sender(s *L1Sender) {
 	m.l1Sender = s
 }
 
+// adaptiveYFormatter formats Y-axis labels with precision adapted to the value's
+// magnitude. Small values (< 1) get decimal places; large values are integers.
+func adaptiveYFormatter(i int, v float64) string {
+	abs := v
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case v == 0:
+		return "0"
+	case abs < 0.01:
+		return fmt.Sprintf("%.4f", v)
+	case abs < 1:
+		return fmt.Sprintf("%.2f", v)
+	case abs < 10:
+		return fmt.Sprintf("%.1f", v)
+	default:
+		return fmt.Sprintf("%.0f", v)
+	}
+}
+
 func (m *Model) initCharts(w, h int) {
 	cw, ch := m.chartSize(w, h)
 
@@ -139,6 +193,7 @@ func (m *Model) initCharts(w, h int) {
 	opts := func() []timeserieslinechart.Option {
 		return []timeserieslinechart.Option{
 			timeserieslinechart.WithXLabelFormatter(timeserieslinechart.HourTimeLabelFormatter()),
+			timeserieslinechart.WithYLabelFormatter(adaptiveYFormatter),
 			timeserieslinechart.WithTimeRange(now.Add(-5*time.Minute), now),
 			timeserieslinechart.WithXYSteps(3, 2),
 		}
@@ -160,7 +215,9 @@ func (m *Model) chartSize(termW, termH int) (int, int) {
 	cols := 2
 	chartRows := 4 // 3 paired rows + 1 deposits row
 
-	chartW := (termW - 4) / cols
+	// Each chart panel rendered width = Width(cw+2) + 2 (border) = cw+4.
+	// Two side-by-side panels must fit in termW: 2*(cw+4) <= termW.
+	chartW := (termW - 8) / cols
 	if chartW < 20 {
 		chartW = 20
 	}
@@ -183,7 +240,7 @@ func (m *Model) chartSize(termW, termH int) (int, int) {
 
 // Init implements tea.Model.
 func (m Model) Init() tea.Cmd {
-	return tea.Tick(m.cfg.PollInterval, func(t time.Time) tea.Msg {
+	return tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
 		return tickMsg(t)
 	})
 }
@@ -205,9 +262,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// When help overlay is visible, only allow dismissing it or quitting.
+		if m.showHelp {
+			switch msg.String() {
+			case "?", "esc":
+				m.showHelp = false
+				return m, nil
+			case "q", "ctrl+c":
+				return m, tea.Quit
+			default:
+				return m, nil
+			}
+		}
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
+		case "?":
+			m.showHelp = true
+			return m, nil
 		case "t":
 			m.trafficOn = !m.trafficOn
 			if m.trafficSim != nil {
@@ -299,11 +372,72 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.metrics.SetTrafficContext(m.trafficContextStr())
 			}
 			return m, nil
+
+		// Chart selection
+		case "tab":
+			m.selectedChart = (m.selectedChart + 1) % numCharts
+			return m, nil
+		case "shift+tab":
+			m.selectedChart = (m.selectedChart + numCharts - 1) % numCharts
+			return m, nil
+
+		// Y-axis zoom on selected chart
+		case "up":
+			s := &m.chartScales[m.selectedChart]
+			s.yZoom *= 1.5
+			if s.yZoom > 10.0 {
+				s.yZoom = 10.0
+			}
+			return m, nil
+		case "down":
+			s := &m.chartScales[m.selectedChart]
+			s.yZoom /= 1.5
+			if s.yZoom < 0.25 {
+				s.yZoom = 0.25
+			}
+			return m, nil
+
+		// Time window zoom on selected chart
+		case "left":
+			s := &m.chartScales[m.selectedChart]
+			s.timeWin /= 2
+			if s.timeWin < 30*time.Second {
+				s.timeWin = 30 * time.Second
+			}
+			return m, nil
+		case "right":
+			s := &m.chartScales[m.selectedChart]
+			s.timeWin *= 2
+			if s.timeWin > 24*time.Hour {
+				s.timeWin = 24 * time.Hour
+			}
+			return m, nil
+
+		// Reset zoom on selected chart
+		case "r":
+			m.chartScales[m.selectedChart] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
+			return m, nil
+
+		// Refresh speed: . = faster, , = slower
+		case ".":
+			m.pollInterval /= 2
+			if m.pollInterval < 500*time.Millisecond {
+				m.pollInterval = 500 * time.Millisecond
+			}
+			m.metrics.AppendLog("[key] poll interval -> %s", m.pollInterval)
+			return m, nil
+		case ",":
+			m.pollInterval *= 2
+			if m.pollInterval > 30*time.Second {
+				m.pollInterval = 30 * time.Second
+			}
+			m.metrics.AppendLog("[key] poll interval -> %s", m.pollInterval)
+			return m, nil
 		}
 
 	case tickMsg:
 		m.refreshCharts()
-		return m, tea.Tick(m.cfg.PollInterval, func(t time.Time) tea.Msg {
+		return m, tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
 			return tickMsg(t)
 		})
 	}
@@ -311,10 +445,38 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// chartByIndex returns a pointer to the chart model at the given index (0-6).
+func (m *Model) chartByIndex(i int) *timeserieslinechart.Model {
+	switch i {
+	case 0:
+		return &m.chartTPS
+	case 1:
+		return &m.chartL2TxCost
+	case 2:
+		return &m.chartL2TxSpeed
+	case 3:
+		return &m.chartL2TxCount
+	case 4:
+		return &m.chartBatcherPostCost
+	case 5:
+		return &m.chartBatcherData
+	case 6:
+		return &m.chartDeposits
+	default:
+		return &m.chartTPS
+	}
+}
+
 // refreshCharts reads the latest snapshot from the metrics store and replaces
 // all chart data. Each tick we clear and re-push to avoid duplicating data.
 func (m *Model) refreshCharts() {
 	snap := m.metrics.GetSnapshot()
+
+	// On the first tick with data, auto-widen the time window so historical
+	// data (from CSV or chain backfill) is immediately visible.
+	if !m.initialZoomApplied {
+		m.autoFitTimeWindow(snap)
+	}
 
 	m.replaceSeries(&m.chartTPS, snap.TPS)
 	m.replaceSeries(&m.chartL2TxCost, snap.L2TxCost)
@@ -323,11 +485,13 @@ func (m *Model) refreshCharts() {
 	m.replaceSeries(&m.chartBatcherPostCost, snap.BatcherPostCost)
 
 	// For batcher data chart: prefer compression ratio if available, else data size
+	var batcherData []TimeValue
 	if len(snap.CompressionRatio) > 0 {
-		m.replaceSeries(&m.chartBatcherData, snap.CompressionRatio)
+		batcherData = snap.CompressionRatio
 	} else {
-		m.replaceSeries(&m.chartBatcherData, snap.BatcherDataSize)
+		batcherData = snap.BatcherDataSize
 	}
+	m.replaceSeries(&m.chartBatcherData, batcherData)
 
 	m.chartDeposits.ClearAllData()
 	for _, tv := range snap.Deposits {
@@ -342,6 +506,67 @@ func (m *Model) refreshCharts() {
 			Value: tv.Value,
 		})
 	}
+
+	// Apply per-chart zoom (time window + Y-axis scaling).
+	// Pass the raw data series so Y range is computed from actual values,
+	// not the chart's internal state (which would cause a feedback loop).
+	dataSeries := [][]TimeValue{
+		snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
+		snap.BatcherPostCost, batcherData,
+		append(snap.Deposits, snap.Withdrawals...),
+	}
+	for i := 0; i < numCharts; i++ {
+		m.applyChartZoom(m.chartByIndex(i), m.chartScales[i], dataSeries[i])
+	}
+}
+
+// autoFitTimeWindow widens all chart time windows on the first tick that
+// contains data spanning more than the default 5-minute window. This ensures
+// historical data loaded from CSV or chain backfill is visible immediately.
+func (m *Model) autoFitTimeWindow(snap Snapshot) {
+	// Collect all series to find the widest time span.
+	allSeries := [][]TimeValue{
+		snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
+		snap.BatcherPostCost, snap.BatcherDataSize, snap.CompressionRatio,
+		snap.Deposits, snap.Withdrawals,
+	}
+
+	var earliest, latest time.Time
+	found := false
+	for _, series := range allSeries {
+		if len(series) == 0 {
+			continue
+		}
+		first := series[0].Time
+		last := series[len(series)-1].Time
+		if !found || first.Before(earliest) {
+			earliest = first
+		}
+		if !found || last.After(latest) {
+			latest = last
+		}
+		found = true
+	}
+
+	if !found {
+		return // no data yet — try again on the next tick
+	}
+
+	m.initialZoomApplied = true
+
+	span := latest.Sub(earliest)
+	if span <= defaultTimeWindow {
+		return // data fits in the default window; no adjustment needed
+	}
+
+	// Add 10 % margin so the edges of the data aren't right on the border.
+	fitWindow := span + span/10
+	if fitWindow < defaultTimeWindow {
+		fitWindow = defaultTimeWindow
+	}
+	for i := range m.chartScales {
+		m.chartScales[i].timeWin = fitWindow
+	}
 }
 
 // replaceSeries clears the chart's data and re-pushes from the snapshot.
@@ -353,6 +578,61 @@ func (m *Model) replaceSeries(chart *timeserieslinechart.Model, data []TimeValue
 			Value: tv.Value,
 		})
 	}
+}
+
+// dataYRange computes the min and max Y values from a data series.
+func dataYRange(data []TimeValue) (float64, float64) {
+	if len(data) == 0 {
+		return 0, 0
+	}
+	minY, maxY := data[0].Value, data[0].Value
+	for _, tv := range data[1:] {
+		if tv.Value < minY {
+			minY = tv.Value
+		}
+		if tv.Value > maxY {
+			maxY = tv.Value
+		}
+	}
+	return minY, maxY
+}
+
+// applyChartZoom sets the time window and Y-axis range on a chart based on the
+// per-chart zoom state. Uses the raw data series to compute Y range, avoiding
+// feedback loops from the chart's internal range state.
+func (m *Model) applyChartZoom(chart *timeserieslinechart.Model, scale chartScale, data []TimeValue) {
+	now := time.Now()
+
+	// Expected range must cover all data so SetViewTimeRange isn't clamped.
+	// Use the oldest data point or the zoom window, whichever is wider.
+	earliest := now.Add(-scale.timeWin)
+	if len(data) > 0 && data[0].Time.Before(earliest) {
+		earliest = data[0].Time
+	}
+	chart.SetTimeRange(earliest, now)
+	// View range is the zoomed window (subset of the expected range).
+	chart.SetViewTimeRange(now.Add(-scale.timeWin), now)
+
+	// Always compute Y range from actual data so the chart fits the values.
+	// Without this, the ntcharts auto-range (which only expands, never
+	// contracts) leaves the initial [0,1] range in place and tiny values
+	// like TPS ~0.1 or tx costs ~1e-8 are invisible at the bottom.
+	minY, maxY := dataYRange(data)
+	if len(data) == 0 {
+		return
+	}
+	mid := (minY + maxY) / 2
+	halfRange := (maxY - minY) / 2
+	if halfRange < 1e-9 {
+		halfRange = 1.0 // avoid zero range
+	}
+	adjustedHalf := halfRange / scale.yZoom
+	lo := mid - adjustedHalf
+	if lo < 0 {
+		lo = 0 // all monitored metrics are non-negative
+	}
+	chart.SetYRange(lo, mid+adjustedHalf)
+	chart.SetViewYRange(lo, mid+adjustedHalf)
 }
 
 // View implements tea.Model.
@@ -405,28 +685,36 @@ func (m Model) View() string {
 
 	header := headerLine1 + "\n" + headerLine2 + "\n" + headerLine3
 
-	// Render each chart panel with current value, avg, and peak
-	renderPanel := func(chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
+	// Render each chart panel with current value, avg, peak, and zoom indicator
+	renderPanel := func(chartIdx int, chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
 		chart.DrawAll()
 		last := lastValueStr(data, fmt0)
 		avgStr := avgStyle.Render(fmt.Sprintf("avg:%s", fmtSummaryVal(sum.Avg, fmt0)))
 		pkStr := peakStyle.Render(fmt.Sprintf("peak:%s", fmtSummaryVal(sum.Peak, fmt0)))
 		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr
+		// Append zoom indicator if non-default
+		if zi := zoomIndicator(m.chartScales[chartIdx]); zi != "" {
+			title += " " + statusStyle.Render(zi)
+		}
 		content := chart.View()
-		bordered := chartBorderStyle.Width(cw + 2).Render(title + "\n" + content)
+		borderStyle := chartBorderStyle
+		if chartIdx == m.selectedChart {
+			borderStyle = selectedChartBorderStyle
+		}
+		bordered := borderStyle.Width(cw + 2).Render(title + "\n" + content)
 		return bordered
 	}
 
 	// Row 1: TPS | L2 Tx Cost
 	row1 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(&m.chartTPS, labelTPS, snap.TPS, snap.SumTPS, "%.2f"),
-		renderPanel(&m.chartL2TxCost, labelL2TxCost, snap.L2TxCost, snap.SumL2Cost, "%.8f"),
+		renderPanel(0, &m.chartTPS, labelTPS, snap.TPS, snap.SumTPS, "%.2f"),
+		renderPanel(1, &m.chartL2TxCost, labelL2TxCost, snap.L2TxCost, snap.SumL2Cost, "%.8f"),
 	)
 
 	// Row 2: L2 Tx Speed | Txs per L2 Block
 	row2 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(&m.chartL2TxSpeed, labelL2TxSpeed, snap.L2TxSpeed, snap.SumL2Speed, "%.2f"),
-		renderPanel(&m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"),
+		renderPanel(2, &m.chartL2TxSpeed, labelL2TxSpeed, snap.L2TxSpeed, snap.SumL2Speed, "%.2f"),
+		renderPanel(3, &m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"),
 	)
 
 	// Row 3: Batcher Post Cost | Batcher Data Size / Compression Ratio
@@ -441,8 +729,8 @@ func (m Model) View() string {
 		batcherDataFmt = "%.3f"
 	}
 	row3 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(&m.chartBatcherPostCost, labelBatcherPostCost, snap.BatcherPostCost, snap.SumBatcherPostCost, "%.8f"),
-		renderPanel(&m.chartBatcherData, batcherDataLabel, batcherDataSeries, batcherDataSum, batcherDataFmt),
+		renderPanel(4, &m.chartBatcherPostCost, labelBatcherPostCost, snap.BatcherPostCost, snap.SumBatcherPostCost, "%.8f"),
+		renderPanel(5, &m.chartBatcherData, batcherDataLabel, batcherDataSeries, batcherDataSum, batcherDataFmt),
 	)
 
 	// Row 4: Deposits & Withdrawals
@@ -453,11 +741,18 @@ func (m Model) View() string {
 		" %s  D:%s W:%s",
 		labelDeposits, depLast, wdLast,
 	))
+	if zi := zoomIndicator(m.chartScales[6]); zi != "" {
+		depTitle += " " + statusStyle.Render(zi)
+	}
 	depContent := m.chartDeposits.View()
-	depPanel := chartBorderStyle.Width(cw*2 + 4).Render(depTitle + "\n" + depContent)
+	depBorderStyle := chartBorderStyle
+	if m.selectedChart == 6 {
+		depBorderStyle = selectedChartBorderStyle
+	}
+	depPanel := depBorderStyle.Width(cw*2 + 6).Render(depTitle + "\n" + depContent)
 
 	// Action Log panel: show last N log entries
-	logPanel := m.renderLogPanel(snap, cw*2+4)
+	logPanel := m.renderLogPanel(snap, cw*2+6)
 
 	// Footer: status bar
 	trafficStr := "OFF"
@@ -468,11 +763,11 @@ func (m Model) View() string {
 		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 	}
 	footer := statusStyle.Render(fmt.Sprintf(
-		"%s  |  Traffic: %s  |  q: quit  t: traffic  +/-: rate  [/]: accts  d/w/u: bridge",
-		snap.Status, trafficStr,
+		"%s  |  Traffic: %s  |  Poll: %s  |  ?: help  q: quit",
+		snap.Status, trafficStr, m.pollInterval,
 	))
 
-	return lipgloss.JoinVertical(lipgloss.Left,
+	base := lipgloss.JoinVertical(lipgloss.Left,
 		header,
 		row1,
 		row2,
@@ -481,6 +776,68 @@ func (m Model) View() string {
 		logPanel,
 		footer,
 	)
+
+	if m.showHelp {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderHelpOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+
+	return base
+}
+
+// renderHelpOverlay returns a styled help box listing all keybindings.
+func (m Model) renderHelpOverlay() string {
+	helpTitle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	helpKey := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("99")).
+		Width(14)
+
+	helpDesc := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	line := func(key, desc string) string {
+		return helpKey.Render(key) + helpDesc.Render(desc)
+	}
+
+	content := strings.Join([]string{
+		helpTitle.Render("Rollup Monitor Help"),
+		"",
+		line("?", "Toggle this help"),
+		line("q / Ctrl+C", "Quit"),
+		"",
+		line("t", "Toggle traffic on/off"),
+		line("+ / -", "Increase / decrease traffic rate"),
+		line("[ / ]", "Decrease / increase sender accounts"),
+		"",
+		line("d", "Trigger L1 deposit (RBTC)"),
+		line("w", "Trigger L2 withdrawal (RBTC)"),
+		line("u", "Trigger USDRIF deposit"),
+		"",
+		line("Tab/S-Tab", "Select chart panel"),
+		line("Up / Down", "Zoom Y-axis in / out"),
+		line("Left/Right", "Zoom time window in / out"),
+		line("r", "Reset zoom on selected chart"),
+		"",
+		line(", / .", "Slower / faster poll interval"),
+		"",
+		statusStyle.Render("        Press ? or Esc to close"),
+	}, "\n")
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
+
+	return box
 }
 
 // renderCostLine renders the third header line with costs, theoretical max TPS, and compression.
@@ -599,6 +956,39 @@ func fmtDuration(seconds float64) string {
 		return fmt.Sprintf("%dh%dm", s/3600, (s%3600)/60)
 	}
 	return fmt.Sprintf("%dd%dh", s/86400, (s%86400)/3600)
+}
+
+// zoomIndicator returns a short string describing the zoom state, or "" if default.
+func zoomIndicator(s chartScale) string {
+	yDefault := s.yZoom == 1.0
+	tDefault := s.timeWin == defaultTimeWindow
+	if yDefault && tDefault {
+		return ""
+	}
+	var parts []string
+	if !yDefault {
+		parts = append(parts, fmt.Sprintf("y:%.1fx", s.yZoom))
+	}
+	if !tDefault {
+		parts = append(parts, fmt.Sprintf("t:%s", fmtTimeWin(s.timeWin)))
+	}
+	return strings.Join(parts, " ")
+}
+
+// fmtTimeWin formats a duration as a short human-readable string (e.g. "30s", "2m30s", "1h").
+func fmtTimeWin(d time.Duration) string {
+	if d >= time.Hour {
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	if d >= time.Minute {
+		m := int(d.Minutes())
+		s := int(d.Seconds()) - m*60
+		if s > 0 {
+			return fmt.Sprintf("%dm%ds", m, s)
+		}
+		return fmt.Sprintf("%dm", m)
+	}
+	return fmt.Sprintf("%ds", int(d.Seconds()))
 }
 
 // rateStep returns the increment/decrement step size for the traffic rate,
