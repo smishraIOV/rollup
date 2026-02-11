@@ -231,19 +231,30 @@ func (s *L1Sender) Withdraw() {
 		return
 	}
 
-	s.metrics.AppendLog("[withdraw] initiated at L2 #%d. Starting prove+finalize pipeline...",
-		l2Receipt.BlockNumber.Uint64())
+	// Track L2 initiation gas cost
+	l2InitCost := receiptGasCost(l2Receipt)
+	l2InitCostRBTC := weiToFloat(l2InitCost)
+
+	s.metrics.AppendLog("[withdraw] initiated at L2 #%d (L2 gas: %.8f RBTC). Starting prove+finalize pipeline...",
+		l2Receipt.BlockNumber.Uint64(), l2InitCostRBTC)
 
 	// Continue in the same goroutine (Withdraw is already called in a goroutine from TUI)
-	s.proveAndFinalize(from, signed.Hash(), l2Receipt)
+	proveCost, finalizeCost, ok := s.proveAndFinalize(from, signed.Hash(), l2Receipt)
+	if ok {
+		s.metrics.SetWithdrawCost(l2InitCostRBTC, proveCost, finalizeCost)
+		s.metrics.AppendLog("[withdraw] COMPLETE! %s RBTC returned to %s. Total exit cost: %.8f RBTC (L2:%.8f P:%.8f F:%.8f)",
+			weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10],
+			l2InitCostRBTC+proveCost+finalizeCost, l2InitCostRBTC, proveCost, finalizeCost)
+	}
 }
 
 // proveAndFinalize handles steps 2-6 of the withdrawal flow.
-func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l2Receipt *types.Receipt) {
+// Returns (proveCostRBTC, finalizeCostRBTC, success).
+func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l2Receipt *types.Receipt) (float64, float64, bool) {
 	privKey, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] key error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	portalAddr := s.cfg.L1Addrs.OptimismPortal()
@@ -251,11 +262,11 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 
 	if portalAddr == (common.Address{}) {
 		s.metrics.AppendLog("[withdraw] OptimismPortalProxy not configured in l1.json")
-		return
+		return 0, 0, false
 	}
 	if dgfAddr == (common.Address{}) {
 		s.metrics.AppendLog("[withdraw] DisputeGameFactoryProxy not configured in l1.json")
-		return
+		return 0, 0, false
 	}
 
 	// ---- Step 2: Wait for dispute game covering our L2 block ----
@@ -264,12 +275,12 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	dgfCaller, err := bindings.NewDisputeGameFactoryCaller(dgfAddr, s.l1)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] create DGF caller error: %v", err)
-		return
+		return 0, 0, false
 	}
 	portal2Caller, err := bindingspreview.NewOptimismPortal2Caller(portalAddr, s.l1)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] create portal2 caller error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	// Poll until a dispute game covers our L2 block
@@ -278,10 +289,10 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	for {
 		select {
 		case <-s.ctx.Done():
-			return
+			return 0, 0, false
 		case <-deadline:
 			s.metrics.AppendLog("[withdraw] timeout waiting for dispute game (10m). Is op-proposer running?")
-			return
+			return 0, 0, false
 		case <-time.After(5 * time.Second):
 		}
 
@@ -310,7 +321,7 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] build proof error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	s.metrics.AppendLog("[withdraw] proof built: gameIndex=%s proofNodes=%d",
@@ -319,19 +330,19 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	l1ChainID, err := s.l1.ChainID(s.ctx)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] L1 chainID error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	portal, err := bindings.NewOptimismPortal(portalAddr, s.l1)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] create portal error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	opts, err := bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] create transactor error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	// RSK's eth_estimateGas incorrectly reverts for complex calls that succeed on-chain.
@@ -359,17 +370,17 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] prove failed after retries: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	// Wait for prove receipt
 	proveReceipt := s.waitForL1Receipt(proveTx.Hash(), "prove")
 	if proveReceipt == nil {
-		return
+		return 0, 0, false
 	}
 	if proveReceipt.Status != types.ReceiptStatusSuccessful {
 		s.metrics.AppendLog("[withdraw] prove tx REVERTED at L1 #%d", proveReceipt.BlockNumber.Uint64())
-		return
+		return 0, 0, false
 	}
 	proveCost := receiptGasCost(proveReceipt)
 	proveCostRBTC := weiToFloat(proveCost)
@@ -389,13 +400,13 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	})
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] compute withdrawal hash error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	proven, err := portal2Caller.ProvenWithdrawals(&bind.CallOpts{Context: s.ctx}, wdHash, from)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] get proven withdrawal error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	gameProxy := proven.DisputeGameProxy
@@ -404,7 +415,7 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	// Build minimal ABI for resolveClaim and resolve
 	if err := s.resolveDisputeGame(l1ChainID, gameProxy); err != nil {
 		s.metrics.AppendLog("[withdraw] game resolution error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	// ---- Step 5: Wait for challenge period ----
@@ -419,7 +430,7 @@ checkLoop:
 	for {
 		select {
 		case <-s.ctx.Done():
-			return
+			return 0, 0, false
 		case <-checkDeadline:
 			s.metrics.AppendLog("[withdraw] checkWithdrawal did not pass within 2m, proceeding to finalize anyway (RSK eth_call may be unreliable)")
 			break checkLoop
@@ -447,7 +458,7 @@ checkLoop:
 	opts, err = bind.NewKeyedTransactorWithChainID(privKey, l1ChainID)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] create transactor error: %v", err)
-		return
+		return 0, 0, false
 	}
 	// RSK gas estimation workaround
 	opts.GasLimit = 500_000
@@ -466,27 +477,26 @@ checkLoop:
 	)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] finalize tx error: %v", err)
-		return
+		return 0, 0, false
 	}
 
 	finalizeReceipt := s.waitForL1Receipt(finalizeTx.Hash(), "finalize")
 	if finalizeReceipt == nil {
-		return
+		return 0, 0, false
 	}
 	if finalizeReceipt.Status != types.ReceiptStatusSuccessful {
 		s.metrics.AppendLog("[withdraw] finalize REVERTED at L1 #%d", finalizeReceipt.BlockNumber.Uint64())
-		return
+		return 0, 0, false
 	}
 
 	finalizeCost := receiptGasCost(finalizeReceipt)
 	finalizeCostRBTC := weiToFloat(finalizeCost)
 
-	// Record withdraw cost = prove + finalize (exit cost without dispute)
-	s.metrics.SetWithdrawCost(proveCostRBTC, finalizeCostRBTC)
-
-	s.metrics.AppendLog("[withdraw] COMPLETE! %s RBTC returned to %s at L1 #%d. Exit cost (prove+finalize): %.8f RBTC (prove: %.8f, finalize: %.8f)",
-		weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10], finalizeReceipt.BlockNumber.Uint64(),
+	s.metrics.AppendLog("[withdraw] COMPLETE! Withdrawal finalized at L1 #%d. Exit cost (prove+finalize): %.8f RBTC (prove: %.8f, finalize: %.8f)",
+		finalizeReceipt.BlockNumber.Uint64(),
 		proveCostRBTC+finalizeCostRBTC, proveCostRBTC, finalizeCostRBTC)
+
+	return proveCostRBTC, finalizeCostRBTC, true
 }
 
 // resolveDisputeGame calls resolveClaim(0, 0) then resolve() on the dispute game proxy.
@@ -768,6 +778,142 @@ func (s *L1Sender) DepositUSDRIF() {
 		weiToRBTCStr(amount), depositReceipt.BlockNumber.Uint64(),
 		totalCostRBTC, weiToFloat(approveCost), weiToFloat(depositCost))
 }
+
+// WithdrawUSDRIF performs the full L2-to-L1 USDRIF withdrawal flow:
+// 1. On L2: call L2StandardBridge.withdraw(l2Token, amount, minGasLimit, extraData)
+// 2-6. Same as RBTC withdrawal (wait for game, prove, resolve, challenge, finalize).
+func (s *L1Sender) WithdrawUSDRIF() {
+	if s.cfg.USDRIFTokenL2 == "" {
+		s.metrics.AppendLog("[usdrif-withdraw] USDRIF L2 token address not configured")
+		return
+	}
+
+	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] key error: %v", err)
+		return
+	}
+
+	from := crypto.PubkeyToAddress(pk.PublicKey)
+	l2Token := common.HexToAddress(s.cfg.USDRIFTokenL2)
+
+	// Parse bridge amount (USDRIF has 18 decimals like RBTC)
+	amount := parseBridgeAmount(s.cfg.BridgeAmountUSDRIF)
+	if amount.Sign() <= 0 {
+		amount = big.NewInt(1e15) // 0.001 USDRIF default
+	}
+
+	// ---- Step 1: Initiate withdrawal on L2 via L2StandardBridge ----
+	s.metrics.AppendLog("[usdrif-withdraw] step 1/6: withdrawing %s USDRIF from %s via L2StandardBridge...",
+		weiToRBTCStr(amount), from.Hex()[:10])
+
+	l2ChainID, err := s.l2.ChainID(s.ctx)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] L2 chainID error: %v", err)
+		return
+	}
+
+	// Parse L2StandardBridge withdraw ABI
+	bridgeABI, err := abi.JSON(strings.NewReader(l2StandardBridgeWithdrawABI))
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] parse bridge ABI: %v", err)
+		return
+	}
+
+	// Pack the withdraw call: withdraw(address _l2Token, uint256 _amount, uint32 _minGasLimit, bytes _extraData)
+	withdrawData, err := bridgeABI.Pack("withdraw", l2Token, amount, uint32(200_000), []byte{})
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] pack withdraw: %v", err)
+		return
+	}
+
+	nonce, err := s.l2.PendingNonceAt(s.ctx, from)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] nonce error: %v", err)
+		return
+	}
+
+	gasPrice, err := s.l2.SuggestGasPrice(s.ctx)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] gasPrice error: %v", err)
+		return
+	}
+	if gasPrice.Sign() == 0 {
+		gasPrice = big.NewInt(1_000_000)
+	}
+
+	// L2StandardBridge is at predeploy 0x4200000000000000000000000000000000000010
+	l2BridgeAddr := common.HexToAddress("0x4200000000000000000000000000000000000010")
+
+	tx := types.NewTransaction(nonce, l2BridgeAddr, big.NewInt(0), 200_000, gasPrice, withdrawData)
+	signed, err := types.SignTx(tx, types.LatestSignerForChainID(l2ChainID), pk)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] sign error: %v", err)
+		return
+	}
+
+	if err := s.l2.SendTransaction(s.ctx, signed); err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] send error: %v", err)
+		return
+	}
+
+	s.metrics.AppendLog("[usdrif-withdraw] L2 tx sent %s, waiting for receipt...", signed.Hash().Hex()[:10])
+
+	// Wait for L2 receipt
+	var l2Receipt *types.Receipt
+	for i := 0; i < 60; i++ {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		receipt, err := s.l2.TransactionReceipt(s.ctx, signed.Hash())
+		if err == nil && receipt != nil {
+			if receipt.Status != 1 {
+				s.metrics.AppendLog("[usdrif-withdraw] FAILED at L2 block #%d", receipt.BlockNumber.Uint64())
+				return
+			}
+			l2Receipt = receipt
+			break
+		}
+	}
+	if l2Receipt == nil {
+		s.metrics.AppendLog("[usdrif-withdraw] receipt timeout after 120s")
+		return
+	}
+
+	// Track L2 initiation gas cost
+	l2InitCost := receiptGasCost(l2Receipt)
+	l2InitCostRBTC := weiToFloat(l2InitCost)
+
+	s.metrics.AppendLog("[usdrif-withdraw] initiated at L2 #%d (L2 gas: %.8f RBTC). Starting prove+finalize pipeline...",
+		l2Receipt.BlockNumber.Uint64(), l2InitCostRBTC)
+
+	// Steps 2-6: reuse the same prove+finalize pipeline as RBTC withdrawal
+	proveCost, finalizeCost, ok := s.proveAndFinalize(from, signed.Hash(), l2Receipt)
+	if ok {
+		s.metrics.SetUSDRIFWithdrawCost(l2InitCostRBTC, proveCost, finalizeCost)
+		s.metrics.AppendLog("[usdrif-withdraw] COMPLETE! %s USDRIF withdrawn. Total exit cost: %.8f RBTC (L2:%.8f P:%.8f F:%.8f)",
+			weiToRBTCStr(amount), l2InitCostRBTC+proveCost+finalizeCost,
+			l2InitCostRBTC, proveCost, finalizeCost)
+	}
+}
+
+// Minimal ABI for L2StandardBridge withdraw function.
+const l2StandardBridgeWithdrawABI = `[
+	{
+		"inputs": [
+			{"name": "_l2Token", "type": "address"},
+			{"name": "_amount", "type": "uint256"},
+			{"name": "_minGasLimit", "type": "uint32"},
+			{"name": "_extraData", "type": "bytes"}
+		],
+		"name": "withdraw",
+		"outputs": [],
+		"stateMutability": "payable",
+		"type": "function"
+	}
+]`
 
 // Minimal ABI for ERC20 approve function.
 const erc20ApproveABI = `[

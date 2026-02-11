@@ -20,6 +20,10 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
+// underpricedPauseThreshold is the number of consecutive "underpriced" send
+// errors before the traffic simulator auto-pauses and asks the user to bump gas.
+const underpricedPauseThreshold = 20
+
 // trafficAccount represents a single sender account used by the traffic simulator.
 // Each account has its own private key, address, and nonce counter to eliminate
 // cross-account nonce contention.
@@ -40,10 +44,15 @@ type TrafficSimulator struct {
 	metrics *MetricsStore
 	l2      *ethclient.Client
 
-	mu      sync.Mutex
-	running bool
-	rate    float64 // txs per second
-	stopCh  chan struct{}
+	mu            sync.Mutex
+	running       bool
+	rate          float64 // txs per second
+	gasMultiplier float64 // multiplier applied to SuggestGasPrice (default 1.0)
+	stopCh        chan struct{}
+
+	// Underpriced error tracking: auto-pause when txpool is full.
+	consecutiveUnderpriced atomic.Int64
+	pausedForGas           atomic.Bool
 
 	// Multi-account state. accounts slice is append-only (protected by accountsMu).
 	// targetAccounts is the desired count; readyAccounts tracks how many are funded.
@@ -96,12 +105,13 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 	}
 
 	ts := &TrafficSimulator{
-		ctx:      ctx,
-		cfg:      cfg,
-		metrics:  metrics,
-		l2:       l2,
-		rate:     cfg.TrafficRate,
-		accounts: []*trafficAccount{master},
+		ctx:           ctx,
+		cfg:           cfg,
+		metrics:       metrics,
+		l2:            l2,
+		rate:          cfg.TrafficRate,
+		gasMultiplier: 1.0,
+		accounts:      []*trafficAccount{master},
 	}
 	ts.targetAccounts.Store(int32(numAccounts))
 	ts.readyAccounts.Store(1) // master is always ready
@@ -182,6 +192,51 @@ func (ts *TrafficSimulator) NumAccounts() (target, ready int) {
 	return int(ts.targetAccounts.Load()), int(ts.readyAccounts.Load())
 }
 
+// GasMultiplier returns the current gas price multiplier.
+func (ts *TrafficSimulator) GasMultiplier() float64 {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.gasMultiplier
+}
+
+// SetGasMultiplier sets the gas price multiplier. Also resets the
+// consecutive underpriced counter so a fresh burst is needed to re-trigger a pause.
+func (ts *TrafficSimulator) SetGasMultiplier(m float64) {
+	if m < 1.0 {
+		m = 1.0
+	}
+	ts.mu.Lock()
+	ts.gasMultiplier = m
+	ts.mu.Unlock()
+	ts.consecutiveUnderpriced.Store(0)
+}
+
+// IsPausedForGas returns true when the simulator has auto-paused because the
+// txpool is full (too many consecutive underpriced errors).
+func (ts *TrafficSimulator) IsPausedForGas() bool {
+	return ts.pausedForGas.Load()
+}
+
+// ResumeFromGasPause clears the gas-pause flag and resets the underpriced
+// counter so the dispatcher resumes sending with the (presumably bumped) gas price.
+func (ts *TrafficSimulator) ResumeFromGasPause() {
+	ts.consecutiveUnderpriced.Store(0)
+	ts.pausedForGas.Store(false)
+}
+
+// applyGasMultiplier returns gp * gasMultiplier using integer arithmetic.
+func (ts *TrafficSimulator) applyGasMultiplier(gp *big.Int) *big.Int {
+	ts.mu.Lock()
+	mul := ts.gasMultiplier
+	ts.mu.Unlock()
+	if mul <= 1.0 {
+		return gp
+	}
+	// Scale: gp * (mul*100) / 100  to avoid float→big.Int precision issues.
+	scaled := new(big.Int).Mul(gp, big.NewInt(int64(mul*100)))
+	return scaled.Div(scaled, big.NewInt(100))
+}
+
 // loop is the main traffic generation loop. It uses a dispatcher+worker-pool
 // architecture with multiple funded accounts for high throughput:
 //
@@ -256,6 +311,9 @@ func (ts *TrafficSimulator) loop() {
 		gp := new(big.Int).Set(currentGasPrice)
 		gasMu.RUnlock()
 
+		// Apply user-configurable gas multiplier (bumped via TUI 'g' key).
+		gp = ts.applyGasMultiplier(gp)
+
 		tx := types.NewTransaction(n, acc.addr, big.NewInt(0), 21000, gp, nil)
 		signed, signErr := types.SignTx(tx, signer, acc.key)
 		if signErr != nil {
@@ -281,6 +339,21 @@ func (ts *TrafficSimulator) loop() {
 				return
 			}
 
+			// Detect txpool-full / underpriced errors: auto-pause after threshold.
+			errMsg := sendErr.Error()
+			if strings.Contains(errMsg, "underpriced") || strings.Contains(errMsg, "txpool is full") {
+				uc := ts.consecutiveUnderpriced.Add(1)
+				if uc == 1 || uc%50 == 0 {
+					ts.metrics.AppendLog("[traffic] underpriced tx (acct=%s nonce=%d, consecutive=%d): %v",
+						acc.addr.Hex()[:10], n, uc, sendErr)
+				}
+				if uc >= underpricedPauseThreshold && !ts.pausedForGas.Load() {
+					ts.pausedForGas.Store(true)
+					ts.metrics.AppendLog("[traffic] AUTO-PAUSED: %d consecutive underpriced errors — press 'g' to bump gas price or 't' to stop", uc)
+				}
+				return
+			}
+
 			if ec <= 3 || ec%50 == 0 {
 				ts.metrics.AppendLog("[traffic] send error (acct=%s nonce=%d): %v",
 					acc.addr.Hex()[:10], n, sendErr)
@@ -298,6 +371,9 @@ func (ts *TrafficSimulator) loop() {
 			}
 			return
 		}
+
+		// Successful send — reset underpriced counter.
+		ts.consecutiveUnderpriced.Store(0)
 
 		s := sent.Add(1)
 		if s == 1 || s%100 == 0 {
@@ -391,7 +467,7 @@ func (ts *TrafficSimulator) loop() {
 			rate := ts.rate
 			ts.mu.Unlock()
 
-			if rate <= 0 {
+			if rate <= 0 || ts.pausedForGas.Load() {
 				continue
 			}
 
@@ -558,6 +634,9 @@ func (ts *TrafficSimulator) fundOneAccount(
 	gasMu.RLock()
 	gp := new(big.Int).Set(currentGasPrice)
 	gasMu.RUnlock()
+
+	// Apply gas multiplier so funding txs also use the bumped price.
+	gp = ts.applyGasMultiplier(gp)
 
 	// Minimum balance: enough for 10000 self-transfers at current gas price.
 	minBalance := new(big.Int).Mul(gp, big.NewInt(21000*10000))

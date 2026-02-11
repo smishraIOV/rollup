@@ -238,12 +238,23 @@ type MetricsStore struct {
 	L2Balance    float64 // in RBTC
 
 	// Bridge and exit cost tracking (set by l1sender after operations)
-	LastDepositCostRBTC       float64 // gas cost of last RBTC deposit on L1
-	LastWithdrawCostRBTC      float64 // total gas cost of last RBTC withdrawal (prove + finalize)
-	LastProveCostRBTC         float64 // gas cost of prove step
-	LastFinalizeCostRBTC      float64 // gas cost of finalize step
-	LastUSDRIFDepositCostRBTC float64 // gas cost of last USDRIF deposit (approve + bridge)
-	ExitCostRBTC              float64 // exit cost without dispute = prove + finalize
+	LastDepositCostRBTC        float64 // gas cost of last RBTC deposit on L1
+	LastWithdrawCostRBTC       float64 // total gas cost of last RBTC withdrawal (L2 init + prove + finalize)
+	LastWithdrawL2InitCostRBTC float64 // gas cost of L2 initiation step
+	LastProveCostRBTC          float64 // gas cost of prove step
+	LastFinalizeCostRBTC       float64 // gas cost of finalize step
+	LastUSDRIFDepositCostRBTC  float64 // gas cost of last USDRIF deposit (approve + bridge)
+	LastUSDRIFWithdrawCostRBTC float64 // total gas cost of last USDRIF withdrawal (L2 init + prove + finalize)
+	LastUSDRIFWithdrawL2InitCostRBTC float64 // USDRIF withdrawal L2 initiation gas cost
+	LastUSDRIFWithdrawProveCostRBTC  float64 // USDRIF withdrawal prove gas cost
+	LastUSDRIFWithdrawFinalizeCostRBTC float64 // USDRIF withdrawal finalize gas cost
+	ExitCostRBTC               float64 // exit cost without dispute = L2 init + prove + finalize
+
+	// Bridge operation counters (incremented by l1sender on each operation)
+	RBTCDepositsTriggered    int64
+	RBTCWithdrawalsTriggered int64
+	USDRIFDepositsTriggered    int64
+	USDRIFWithdrawalsTriggered int64
 
 	// Theoretical max TPS from block gas limit
 	TheoreticalMaxTPS float64
@@ -554,16 +565,19 @@ func (m *MetricsStore) SetDepositCost(costRBTC float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.LastDepositCostRBTC = costRBTC
+	m.RBTCDepositsTriggered++
 }
 
-// SetWithdrawCost records the gas cost of withdrawal steps.
-func (m *MetricsStore) SetWithdrawCost(proveCost, finalizeCost float64) {
+// SetWithdrawCost records the gas cost of RBTC withdrawal steps (L2 init + prove + finalize).
+func (m *MetricsStore) SetWithdrawCost(l2InitCost, proveCost, finalizeCost float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.LastWithdrawL2InitCostRBTC = l2InitCost
 	m.LastProveCostRBTC = proveCost
 	m.LastFinalizeCostRBTC = finalizeCost
-	m.LastWithdrawCostRBTC = proveCost + finalizeCost
-	m.ExitCostRBTC = proveCost + finalizeCost
+	m.LastWithdrawCostRBTC = l2InitCost + proveCost + finalizeCost
+	m.ExitCostRBTC = l2InitCost + proveCost + finalizeCost
+	m.RBTCWithdrawalsTriggered++
 }
 
 // SetUSDRIFDepositCost records the gas cost of a USDRIF deposit operation.
@@ -571,6 +585,18 @@ func (m *MetricsStore) SetUSDRIFDepositCost(costRBTC float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.LastUSDRIFDepositCostRBTC = costRBTC
+	m.USDRIFDepositsTriggered++
+}
+
+// SetUSDRIFWithdrawCost records the gas cost of USDRIF withdrawal steps (L2 init + prove + finalize).
+func (m *MetricsStore) SetUSDRIFWithdrawCost(l2InitCost, proveCost, finalizeCost float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.LastUSDRIFWithdrawL2InitCostRBTC = l2InitCost
+	m.LastUSDRIFWithdrawProveCostRBTC = proveCost
+	m.LastUSDRIFWithdrawFinalizeCostRBTC = finalizeCost
+	m.LastUSDRIFWithdrawCostRBTC = l2InitCost + proveCost + finalizeCost
+	m.USDRIFWithdrawalsTriggered++
 }
 
 // SetTheoreticalMaxTPS records the theoretical max TPS from block gas limit.
@@ -802,12 +828,23 @@ type Snapshot struct {
 	L2Balance    float64
 
 	// Bridge and exit costs
-	LastDepositCostRBTC       float64
-	LastWithdrawCostRBTC      float64
-	LastProveCostRBTC         float64
-	LastFinalizeCostRBTC      float64
-	LastUSDRIFDepositCostRBTC float64
-	ExitCostRBTC              float64
+	LastDepositCostRBTC        float64
+	LastWithdrawCostRBTC       float64
+	LastWithdrawL2InitCostRBTC float64
+	LastProveCostRBTC          float64
+	LastFinalizeCostRBTC       float64
+	LastUSDRIFDepositCostRBTC  float64
+	LastUSDRIFWithdrawCostRBTC float64
+	LastUSDRIFWithdrawL2InitCostRBTC    float64
+	LastUSDRIFWithdrawProveCostRBTC     float64
+	LastUSDRIFWithdrawFinalizeCostRBTC  float64
+	ExitCostRBTC               float64
+
+	// Bridge operation counters
+	RBTCDepositsTriggered      int64
+	RBTCWithdrawalsTriggered   int64
+	USDRIFDepositsTriggered    int64
+	USDRIFWithdrawalsTriggered int64
 
 	// Theoretical max TPS
 	TheoreticalMaxTPS float64
@@ -874,12 +911,21 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		L2PendingTxs:              m.L2PendingTxs,
 		L1Balance:                 m.L1Balance,
 		L2Balance:                 m.L2Balance,
-		LastDepositCostRBTC:       m.LastDepositCostRBTC,
-		LastWithdrawCostRBTC:      m.LastWithdrawCostRBTC,
-		LastProveCostRBTC:         m.LastProveCostRBTC,
-		LastFinalizeCostRBTC:      m.LastFinalizeCostRBTC,
-		LastUSDRIFDepositCostRBTC: m.LastUSDRIFDepositCostRBTC,
-		ExitCostRBTC:              m.ExitCostRBTC,
+		LastDepositCostRBTC:        m.LastDepositCostRBTC,
+		LastWithdrawCostRBTC:       m.LastWithdrawCostRBTC,
+		LastWithdrawL2InitCostRBTC: m.LastWithdrawL2InitCostRBTC,
+		LastProveCostRBTC:          m.LastProveCostRBTC,
+		LastFinalizeCostRBTC:       m.LastFinalizeCostRBTC,
+		LastUSDRIFDepositCostRBTC:  m.LastUSDRIFDepositCostRBTC,
+		LastUSDRIFWithdrawCostRBTC: m.LastUSDRIFWithdrawCostRBTC,
+		LastUSDRIFWithdrawL2InitCostRBTC:   m.LastUSDRIFWithdrawL2InitCostRBTC,
+		LastUSDRIFWithdrawProveCostRBTC:    m.LastUSDRIFWithdrawProveCostRBTC,
+		LastUSDRIFWithdrawFinalizeCostRBTC: m.LastUSDRIFWithdrawFinalizeCostRBTC,
+		ExitCostRBTC:               m.ExitCostRBTC,
+		RBTCDepositsTriggered:      m.RBTCDepositsTriggered,
+		RBTCWithdrawalsTriggered:   m.RBTCWithdrawalsTriggered,
+		USDRIFDepositsTriggered:    m.USDRIFDepositsTriggered,
+		USDRIFWithdrawalsTriggered: m.USDRIFWithdrawalsTriggered,
 		TheoreticalMaxTPS:         m.TheoreticalMaxTPS,
 		Status:                    m.Status,
 		Log:                       m.Log.Entries(),

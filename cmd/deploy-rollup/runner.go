@@ -232,6 +232,17 @@ func (r *Runner) buildSteps() []DeploymentStep {
 		})
 	}
 
+	// When fault proofs are skipped (e.g. RSK), auto-deploy the lightweight
+	// PermissionedDisputeGameStub so withdrawals work out of the box.
+	if r.cfg.SkipFaultProofs {
+		steps = append(steps, DeploymentStep{
+			Name:    "Deploy Dispute Game Stub",
+			LogFile: "07_deploy_dispute_game.log",
+			Run:     r.deployDisputeGameStub,
+			Skip:    r.skipDisputeGame,
+		})
+	}
+
 	steps = append(steps,
 		DeploymentStep{
 			Name:    "Generate L2 Genesis Allocs",

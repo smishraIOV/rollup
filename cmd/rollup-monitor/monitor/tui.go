@@ -112,9 +112,10 @@ type Model struct {
 	pollInterval time.Duration
 
 	// Traffic simulator state
-	trafficOn       bool
-	trafficRate     float64
-	trafficAccounts int // target number of sender accounts
+	trafficOn        bool
+	trafficRate      float64
+	trafficAccounts  int  // target number of sender accounts
+	trafficGasPaused bool // mirrors TrafficSimulator.IsPausedForGas()
 
 	// Help overlay
 	showHelp bool
@@ -298,6 +299,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.metrics.AppendLog("[key] traffic simulator not available (no private key?)")
 			}
 			return m, nil
+		case "g":
+			if m.trafficSim != nil {
+				cur := m.trafficSim.GasMultiplier()
+				next := cur * 1.5
+				m.trafficSim.SetGasMultiplier(next)
+				if m.trafficGasPaused {
+					m.trafficSim.ResumeFromGasPause()
+					m.trafficGasPaused = false
+					m.metrics.AppendLog("[key] bumped gas multiplier to %.1fx, resuming traffic", next)
+					m.metrics.SetTrafficContext(m.trafficContextStr())
+				} else {
+					m.metrics.AppendLog("[key] gas multiplier -> %.1fx", next)
+				}
+			} else {
+				m.metrics.AppendLog("[key] traffic simulator not available (no private key?)")
+			}
+			return m, nil
 		case "d":
 			if m.l1Sender != nil {
 				m.metrics.AppendLog("[key] triggering L1 deposit...")
@@ -320,6 +338,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				go m.l1Sender.DepositUSDRIF()
 			} else {
 				m.metrics.AppendLog("[key] USDRIF deposit not available (no private key or rollup config?)")
+			}
+			return m, nil
+		case "i":
+			if m.l1Sender != nil {
+				m.metrics.AppendLog("[key] triggering USDRIF withdrawal...")
+				go m.l1Sender.WithdrawUSDRIF()
+			} else {
+				m.metrics.AppendLog("[key] USDRIF withdrawal not available (no private key or rollup config?)")
 			}
 			return m, nil
 		case "+", "=":
@@ -437,6 +463,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		m.refreshCharts()
+		// Poll traffic simulator for gas-pause state.
+		if m.trafficSim != nil {
+			m.trafficGasPaused = m.trafficSim.IsPausedForGas()
+		}
 		return m, tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
 			return tickMsg(t)
 		})
@@ -756,9 +786,14 @@ func (m Model) View() string {
 
 	// Footer: status bar
 	trafficStr := "OFF"
-	if m.trafficOn && m.trafficSim != nil {
+	if m.trafficGasPaused {
+		trafficStr = "PAUSED (pool full) — g: bump gas, t: stop"
+	} else if m.trafficOn && m.trafficSim != nil {
 		target, ready := m.trafficSim.NumAccounts()
 		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d/%d accts)", m.trafficRate, ready, target)
+		if mul := m.trafficSim.GasMultiplier(); mul > 1.0 {
+			trafficStr += fmt.Sprintf(" gas: %.1fx", mul)
+		}
 	} else if m.trafficOn {
 		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 	}
@@ -816,10 +851,12 @@ func (m Model) renderHelpOverlay() string {
 		line("t", "Toggle traffic on/off"),
 		line("+ / -", "Increase / decrease traffic rate"),
 		line("[ / ]", "Decrease / increase sender accounts"),
+		line("g", "Bump gas price multiplier (1.5x)"),
 		"",
 		line("d", "Trigger L1 deposit (RBTC)"),
 		line("w", "Trigger L2 withdrawal (RBTC)"),
 		line("u", "Trigger USDRIF deposit"),
+		line("i", "Trigger USDRIF withdrawal"),
 		"",
 		line("Tab/S-Tab", "Select chart panel"),
 		line("Up / Down", "Zoom Y-axis in / out"),
@@ -840,7 +877,7 @@ func (m Model) renderHelpOverlay() string {
 	return box
 }
 
-// renderCostLine renders the third header line with costs, theoretical max TPS, and compression.
+// renderCostLine renders the third header line with costs, theoretical max TPS, and bridge op counts.
 func renderCostLine(snap Snapshot) string {
 	var parts []string
 
@@ -849,24 +886,40 @@ func renderCostLine(snap Snapshot) string {
 		parts = append(parts, costStyle.Render(fmt.Sprintf("MaxTPS(theory): %.0f", snap.TheoreticalMaxTPS)))
 	}
 
-	// Bridge deposit cost (RBTC)
+	// RBTC deposit cost
 	if snap.LastDepositCostRBTC > 0 {
-		parts = append(parts, costStyle.Render(fmt.Sprintf("DepCost: %.6f RBTC", snap.LastDepositCostRBTC)))
+		parts = append(parts, costStyle.Render(fmt.Sprintf("RBTC Dep: %.6f", snap.LastDepositCostRBTC)))
 	}
 
-	// Exit cost without dispute (prove + finalize)
+	// RBTC exit cost (L2 init + prove + finalize)
 	if snap.ExitCostRBTC > 0 {
-		parts = append(parts, costStyle.Render(fmt.Sprintf("ExitCost: %.6f RBTC (P:%.6f F:%.6f)",
-			snap.ExitCostRBTC, snap.LastProveCostRBTC, snap.LastFinalizeCostRBTC)))
+		parts = append(parts, costStyle.Render(fmt.Sprintf("RBTC Exit: %.6f (L2:%.6f P:%.6f F:%.6f)",
+			snap.ExitCostRBTC, snap.LastWithdrawL2InitCostRBTC, snap.LastProveCostRBTC, snap.LastFinalizeCostRBTC)))
 	}
 
-	// USDRIF bridge cost
+	// USDRIF deposit cost
 	if snap.LastUSDRIFDepositCostRBTC > 0 {
-		parts = append(parts, costStyle.Render(fmt.Sprintf("USDRIF DepCost: %.6f RBTC", snap.LastUSDRIFDepositCostRBTC)))
+		parts = append(parts, costStyle.Render(fmt.Sprintf("USDRIF Dep: %.6f", snap.LastUSDRIFDepositCostRBTC)))
+	}
+
+	// USDRIF exit cost (L2 init + prove + finalize)
+	if snap.LastUSDRIFWithdrawCostRBTC > 0 {
+		parts = append(parts, costStyle.Render(fmt.Sprintf("USDRIF Exit: %.6f (L2:%.6f P:%.6f F:%.6f)",
+			snap.LastUSDRIFWithdrawCostRBTC, snap.LastUSDRIFWithdrawL2InitCostRBTC,
+			snap.LastUSDRIFWithdrawProveCostRBTC, snap.LastUSDRIFWithdrawFinalizeCostRBTC)))
+	}
+
+	// Bridge operation counts
+	totalOps := snap.RBTCDepositsTriggered + snap.RBTCWithdrawalsTriggered +
+		snap.USDRIFDepositsTriggered + snap.USDRIFWithdrawalsTriggered
+	if totalOps > 0 {
+		parts = append(parts, costStyle.Render(fmt.Sprintf("RBTC: %dD/%dW  USDRIF: %dD/%dW",
+			snap.RBTCDepositsTriggered, snap.RBTCWithdrawalsTriggered,
+			snap.USDRIFDepositsTriggered, snap.USDRIFWithdrawalsTriggered)))
 	}
 
 	if len(parts) == 0 {
-		return costStyle.Render("Costs: (run d/w/u to measure bridge/exit costs)")
+		return costStyle.Render("Costs: (run d/w/u/i to measure bridge/exit costs)")
 	}
 	return strings.Join(parts, "  |  ")
 }
@@ -896,7 +949,7 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 	}
 
 	if len(lines) == 0 {
-		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press t/d/w/u to interact)"))
+		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press t/d/w/u/i to interact)"))
 	}
 
 	// Pad to logLines for stable layout
