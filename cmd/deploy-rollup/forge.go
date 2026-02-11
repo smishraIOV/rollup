@@ -76,6 +76,9 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 
 	// Set up environment
 	cmd.Env = os.Environ()
+	if f.cfg.FoundryProfile != "" {
+		cmd.Env = append(cmd.Env, "FOUNDRY_PROFILE="+f.cfg.FoundryProfile)
+	}
 	for k, v := range input.Env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}

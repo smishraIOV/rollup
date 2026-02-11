@@ -31,6 +31,7 @@ var hashExcludeDirs = map[string]bool{
 	"cache":           true,
 	"broadcast":       true,
 	"out":             true,
+	"artifacts":       true, // build-info output from foundry.toml build_info_path
 }
 
 // hashContractsDir returns a deterministic SHA256 hex hash of all relevant files under contractsDir.
@@ -201,8 +202,8 @@ func (r *Runner) deploySuperchain(ctx context.Context, logger *StepLogger) error
 	logger.Printf("ProtocolVersionsOwner: %s\n", r.cfg.ProtocolVersionsOwner)
 	logger.Printf("SuperchainProxyAdminOwner: %s\n", r.cfg.SuperchainProxyAdminOwner)
 
-	// Create input file for the script
-	inputDir := filepath.Join(r.cfg.ContractsDir(), "scripts", "deploy", "inputs")
+	// Create input file for the script (in work dir to avoid polluting contracts dir hash)
+	inputDir := filepath.Join(r.cfg.WorkDir, "deploy-inputs")
 	if err := os.MkdirAll(inputDir, 0755); err != nil {
 		return fmt.Errorf("failed to create input directory: %w", err)
 	}
