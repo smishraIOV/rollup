@@ -592,11 +592,19 @@ func (m *MetricsStore) GetSafeL2() uint64 {
 func (m *MetricsStore) SetSyncStatus(unsafeL2, safeL2 uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	// Compute velocity if we have a previous measurement and safe head advanced
+	// Compute velocity if we have a previous measurement and safe head advanced.
+	// Use an exponential moving average (EMA) to smooth out burst-to-burst
+	// variance in safe head advances, which otherwise causes wild ETA swings.
 	if m.prevSafeL2 > 0 && !m.prevSafeL2Time.IsZero() && safeL2 > m.prevSafeL2 {
 		dt := time.Since(m.prevSafeL2Time).Seconds()
 		if dt > 0 {
-			m.SafeHeadVel = float64(safeL2-m.prevSafeL2) / dt
+			instantVel := float64(safeL2-m.prevSafeL2) / dt
+			if m.SafeHeadVel == 0 {
+				m.SafeHeadVel = instantVel // seed with first observation
+			} else {
+				const alpha = 0.3
+				m.SafeHeadVel = alpha*instantVel + (1-alpha)*m.SafeHeadVel
+			}
 		}
 	}
 	// Record reference point when safe head changes
