@@ -170,7 +170,7 @@ func (f *ForgeExecutor) RunL2GenesisScript(ctx context.Context, input *L2Genesis
 	// The struct has many fields, we need to encode them properly
 	abiEncodeCmd := exec.CommandContext(ctx, "cast", "abi-encode",
 		"f((uint256,uint256,address,address,address,address,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,bool,bool,bool,bool,address,address,bool,string,string,uint256,address))",
-		fmt.Sprintf("(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%t,%s,%s,%t,%s,%s,%d,%s)",
+		fmt.Sprintf(`(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%t,%s,%s,%t,"%s","%s",%d,%s)`,
 			input.L1ChainID,
 			input.L2ChainID,
 			input.L1CrossDomainMessengerProxy,
