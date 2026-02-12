@@ -72,11 +72,35 @@ func NewL1Sender(ctx context.Context, cfg *Config, metrics *MetricsStore) (*L1Se
 	}, nil
 }
 
+// SetBridgeAmountRBTC updates the RBTC bridge amount from a string like "0.05".
+// This is used for one-time command overrides before dispatching a deposit/withdraw.
+func (s *L1Sender) SetBridgeAmountRBTC(amountStr string) {
+	s.bridgeAmountWei = parseBridgeAmount(amountStr)
+}
+
+// SetBridgeAmountUSDRIF updates the USDRIF bridge amount in the config.
+// This is used for one-time command overrides before dispatching a USDRIF deposit/withdraw.
+func (s *L1Sender) SetBridgeAmountUSDRIF(amountStr string) {
+	s.cfg.BridgeAmountUSDRIF = amountStr
+}
+
+// Address returns the EOA address derived from the configured private key.
+func (s *L1Sender) Address() common.Address {
+	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
+	if err != nil {
+		return common.Address{}
+	}
+	return crypto.PubkeyToAddress(pk.PublicKey)
+}
+
 // Deposit sends a native RBTC deposit from L1 to L2 via OptimismPortal.
 func (s *L1Sender) Deposit() {
+	eventID := s.metrics.AddEvent("deposit-rbtc", weiToRBTCStr(s.bridgeAmountWei)+" RBTC")
+
 	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
 		s.metrics.AppendLog("[deposit] key error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "key error")
 		return
 	}
 
@@ -89,18 +113,21 @@ func (s *L1Sender) Deposit() {
 	chainID, err := s.l1.ChainID(s.ctx)
 	if err != nil {
 		s.metrics.AppendLog("[deposit] chainID error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "chainID error")
 		return
 	}
 
 	nonce, err := s.l1.PendingNonceAt(s.ctx, from)
 	if err != nil {
 		s.metrics.AppendLog("[deposit] nonce error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "nonce error")
 		return
 	}
 
 	gasPrice, err := s.l1GasPrice()
 	if err != nil {
 		s.metrics.AppendLog("[deposit] gasPrice error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "gasPrice error")
 		return
 	}
 
@@ -109,23 +136,29 @@ func (s *L1Sender) Deposit() {
 	signed, err := types.SignTx(tx, types.NewEIP155Signer(chainID), pk)
 	if err != nil {
 		s.metrics.AppendLog("[deposit] sign error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "sign error")
 		return
 	}
 
 	if err := s.l1.SendTransaction(s.ctx, signed); err != nil {
 		s.metrics.AppendLog("[deposit] send error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "send error")
 		return
 	}
 
+	s.metrics.UpdateEventTxHash(eventID, signed.Hash().Hex())
+	s.metrics.UpdateEvent(eventID, EventPending, "confirming on L1")
 	s.metrics.AppendLog("[deposit] tx sent %s, waiting for L1 receipt...", signed.Hash().Hex()[:10])
 
 	receipt := s.waitForL1Receipt(signed.Hash(), "deposit")
 	if receipt == nil {
+		s.metrics.UpdateEvent(eventID, EventFailed, "receipt timeout")
 		return
 	}
 
 	if receipt.Status != types.ReceiptStatusSuccessful {
 		s.metrics.AppendLog("[deposit] REVERTED at L1 block #%d", receipt.BlockNumber.Uint64())
+		s.metrics.UpdateEvent(eventID, EventFailed, fmt.Sprintf("reverted at L1 #%d", receipt.BlockNumber.Uint64()))
 		return
 	}
 
@@ -133,6 +166,7 @@ func (s *L1Sender) Deposit() {
 	s.metrics.AppendLog("[deposit] COMPLETE! %s RBTC deposited at L1 #%d. Gas cost: %s RBTC",
 		weiToRBTCStr(s.bridgeAmountWei), receipt.BlockNumber.Uint64(), weiToRBTCStr(gasCost))
 	s.metrics.SetDepositCost(weiToFloat(gasCost))
+	s.metrics.UpdateEvent(eventID, EventComplete, fmt.Sprintf("L1 #%d", receipt.BlockNumber.Uint64()))
 }
 
 // DepositUSDRIF performs an ERC20 deposit of USDRIF from L1 to L2 via L1StandardBridge.
@@ -144,9 +178,16 @@ func (s *L1Sender) DepositUSDRIF() {
 		return
 	}
 
+	amountStr := s.cfg.BridgeAmountUSDRIF
+	if amountStr == "" {
+		amountStr = "0.001"
+	}
+	eventID := s.metrics.AddEvent("deposit-usdrif", amountStr+" USDRIF")
+
 	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
 		s.metrics.AppendLog("[usdrif] key error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "key error")
 		return
 	}
 	from := crypto.PubkeyToAddress(pk.PublicKey)
@@ -195,6 +236,7 @@ func (s *L1Sender) DepositUSDRIF() {
 	var totalGasCost big.Int
 
 	// Step 1: Approve L1StandardBridge to spend USDRIF
+	s.metrics.UpdateEvent(eventID, EventPending, "approving")
 	s.metrics.AppendLog("[usdrif] step 1/2: approving bridge to spend USDRIF...")
 	approveData, err := erc20ABI.Pack("approve", bridgeAddr, amount)
 	if err != nil {
@@ -231,6 +273,7 @@ func (s *L1Sender) DepositUSDRIF() {
 	}
 	if approveReceipt.Status != types.ReceiptStatusSuccessful {
 		s.metrics.AppendLog("[usdrif] approve REVERTED at L1 #%d", approveReceipt.BlockNumber.Uint64())
+		s.metrics.UpdateEvent(eventID, EventFailed, "approve reverted")
 		return
 	}
 	approveCost := receiptGasCost(approveReceipt)
@@ -238,6 +281,7 @@ func (s *L1Sender) DepositUSDRIF() {
 	s.metrics.AppendLog("[usdrif] approved at L1 #%d (gas: %.8f RBTC)", approveReceipt.BlockNumber.Uint64(), weiToFloat(approveCost))
 
 	// Step 2: Call depositERC20 on L1StandardBridge
+	s.metrics.UpdateEvent(eventID, EventPending, "depositing via bridge")
 	s.metrics.AppendLog("[usdrif] step 2/2: depositing via L1StandardBridge...")
 	depositData, err := bridgeABI.Pack("depositERC20", l1Token, l2Token, amount, uint32(200_000), []byte{})
 	if err != nil {
@@ -274,11 +318,16 @@ func (s *L1Sender) DepositUSDRIF() {
 	}
 	if err := s.l1.SendTransaction(s.ctx, signedDeposit); err != nil {
 		s.metrics.AppendLog("[usdrif] send deposit: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "send error")
 		return
 	}
 
+	s.metrics.UpdateEventTxHash(eventID, signedDeposit.Hash().Hex())
+	s.metrics.UpdateEvent(eventID, EventPending, "confirming deposit on L1")
+
 	depositReceipt := s.waitForL1Receipt(signedDeposit.Hash(), "usdrif-deposit")
 	if depositReceipt == nil {
+		s.metrics.UpdateEvent(eventID, EventFailed, "receipt timeout")
 		return
 	}
 	if depositReceipt.Status != types.ReceiptStatusSuccessful {
@@ -297,6 +346,7 @@ func (s *L1Sender) DepositUSDRIF() {
 		if callErr != nil {
 			s.metrics.AppendLog("[usdrif] revert reason: %v", callErr)
 		}
+		s.metrics.UpdateEvent(eventID, EventFailed, fmt.Sprintf("reverted at L1 #%d", depositReceipt.BlockNumber.Uint64()))
 		return
 	}
 
@@ -307,6 +357,7 @@ func (s *L1Sender) DepositUSDRIF() {
 		weiToRBTCStr(amount), depositReceipt.BlockNumber.Uint64(),
 		weiToFloat(&totalGasCost), weiToFloat(approveCost), weiToFloat(depositCost))
 	s.metrics.SetUSDRIFDepositCost(weiToFloat(&totalGasCost))
+	s.metrics.UpdateEvent(eventID, EventComplete, fmt.Sprintf("L1 #%d", depositReceipt.BlockNumber.Uint64()))
 }
 
 // l1GasPrice returns a gas price suitable for L1 (RSK) transactions.

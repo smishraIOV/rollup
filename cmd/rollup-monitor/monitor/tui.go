@@ -25,6 +25,48 @@ const (
 	labelDeposits        = "Deposits & Withdrawals"
 )
 
+// cmdRegistryEntry describes a single command for completion and help.
+type cmdRegistryEntry struct {
+	Cmd  string // e.g. "deposit rbtc"
+	Desc string // e.g. "Trigger L1 RBTC deposit"
+}
+
+// cmdRegistry lists all available commands for tab-completion and help overlay.
+var cmdRegistry = []cmdRegistryEntry{
+	{"deposit rbtc", "Deposit RBTC (default: config amount)"},
+	{"deposit usdrif", "Deposit USDRIF (default: config amount)"},
+	{"withdraw rbtc", "Withdraw RBTC (default: config amount)"},
+	{"withdraw usdrif", "Withdraw USDRIF (default: config amount)"},
+	{"traffic on", "Start traffic simulator"},
+	{"traffic off", "Stop traffic simulator"},
+	{"traffic toggle", "Toggle traffic on/off"},
+	{"traffic rate", "Set traffic rate (tx/s)"},
+	{"traffic accounts", "Set sender account count"},
+	{"gas bump", "Bump gas multiplier (1.5x)"},
+	{"poll", "Set poll interval (e.g. 2s)"},
+	{"zoom reset", "Reset zoom on selected chart"},
+	{"set", "Set config value"},
+	{"info", "Show connection details & balances"},
+	{"events clear", "Clear completed/failed events"},
+	{"help", "Show help"},
+	{"quit", "Quit"},
+}
+
+// filterCmdSuggestions returns registry entries whose Cmd starts with the given prefix.
+func filterCmdSuggestions(prefix string) []cmdRegistryEntry {
+	prefix = strings.ToLower(strings.TrimSpace(prefix))
+	if prefix == "" {
+		return cmdRegistry
+	}
+	var results []cmdRegistryEntry
+	for _, entry := range cmdRegistry {
+		if strings.HasPrefix(entry.Cmd, prefix) {
+			results = append(results, entry)
+		}
+	}
+	return results
+}
+
 // logLines is the number of visible log entries in the Action Log panel.
 const logLines = 3
 
@@ -144,8 +186,13 @@ type Model struct {
 	promptRetryKey string          // original key to re-process after prompt completes
 
 	// Vim-like command mode (activated by pressing ':')
-	cmdMode  bool
-	cmdInput textinput.Model
+	cmdMode        bool
+	cmdInput       textinput.Model
+	cmdSuggestions []cmdRegistryEntry // filtered suggestions matching current input
+	cmdSuggIdx     int               // selected suggestion index (-1 = none)
+
+	// Info overlay
+	showInfo bool
 
 	// Whether the initial auto-zoom to fit historical data has been applied.
 	initialZoomApplied bool
@@ -236,26 +283,42 @@ func adaptiveYFormatter(i int, v float64) string {
 	}
 }
 
+// unitYFormatter returns a Y-axis formatter that appends a unit suffix.
+func unitYFormatter(unit string) func(int, float64) string {
+	return func(i int, v float64) string {
+		return adaptiveYFormatter(i, v) + " " + unit
+	}
+}
+
 func (m *Model) initCharts(w, h int) {
 	cw, ch := m.chartSize(w, h)
 
 	now := time.Now()
-	opts := func() []timeserieslinechart.Option {
+	baseOpts := func() []timeserieslinechart.Option {
 		return []timeserieslinechart.Option{
 			timeserieslinechart.WithXLabelFormatter(timeserieslinechart.HourTimeLabelFormatter()),
-			timeserieslinechart.WithYLabelFormatter(adaptiveYFormatter),
 			timeserieslinechart.WithTimeRange(now.Add(-5*time.Minute), now),
 			timeserieslinechart.WithXYSteps(3, 2),
 		}
 	}
 
-	m.chartTPS = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartL2TxCost = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartL2TxSpeed = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartL2TxCount = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartBatcherPostCost = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartBatcherData = timeserieslinechart.New(cw, ch, opts()...)
-	m.chartDeposits = timeserieslinechart.New(cw, ch, opts()...)
+	chartOpts := func(unit string) []timeserieslinechart.Option {
+		o := baseOpts()
+		if unit != "" {
+			o = append(o, timeserieslinechart.WithYLabelFormatter(unitYFormatter(unit)))
+		} else {
+			o = append(o, timeserieslinechart.WithYLabelFormatter(adaptiveYFormatter))
+		}
+		return o
+	}
+
+	m.chartTPS = timeserieslinechart.New(cw, ch, chartOpts("tx/s")...)
+	m.chartL2TxCost = timeserieslinechart.New(cw, ch, chartOpts("RBTC")...)
+	m.chartL2TxSpeed = timeserieslinechart.New(cw, ch, chartOpts("s")...)
+	m.chartL2TxCount = timeserieslinechart.New(cw, ch, chartOpts("tx")...)
+	m.chartBatcherPostCost = timeserieslinechart.New(cw, ch, chartOpts("RBTC")...)
+	m.chartBatcherData = timeserieslinechart.New(cw, ch, chartOpts("B")...)
+	m.chartDeposits = timeserieslinechart.New(cw, ch, chartOpts("")...)
 	m.chartDeposits.SetDataSetStyle("deposits", depositColor)
 	m.chartDeposits.SetDataSetStyle("withdrawals", withdrawColor)
 }
@@ -371,9 +434,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case tea.KeyEnter:
 				input := m.cmdInput.Value()
 				m.cmdMode = false
+				m.cmdSuggestions = nil
+				m.cmdSuggIdx = -1
 				return m.executeCommand(input)
 			case tea.KeyEsc:
 				m.cmdMode = false
+				m.cmdSuggestions = nil
+				m.cmdSuggIdx = -1
+				return m, nil
+			case tea.KeyTab:
+				if len(m.cmdSuggestions) > 0 {
+					m.cmdSuggIdx = (m.cmdSuggIdx + 1) % len(m.cmdSuggestions)
+					m.cmdInput.SetValue(m.cmdSuggestions[m.cmdSuggIdx].Cmd)
+					m.cmdInput.CursorEnd()
+				}
+				return m, nil
+			case tea.KeyShiftTab:
+				if len(m.cmdSuggestions) > 0 {
+					m.cmdSuggIdx = (m.cmdSuggIdx - 1 + len(m.cmdSuggestions)) % len(m.cmdSuggestions)
+					m.cmdInput.SetValue(m.cmdSuggestions[m.cmdSuggIdx].Cmd)
+					m.cmdInput.CursorEnd()
+				}
 				return m, nil
 			default:
 				if msg.String() == "ctrl+c" {
@@ -381,6 +462,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 				var cmd tea.Cmd
 				m.cmdInput, cmd = m.cmdInput.Update(msg)
+				// Recompute suggestions after each keystroke
+				m.cmdSuggestions = filterCmdSuggestions(m.cmdInput.Value())
+				m.cmdSuggIdx = -1
 				return m, cmd
 			}
 		}
@@ -398,6 +482,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// When info overlay is visible, dismiss on Esc or any key.
+		if m.showInfo {
+			switch msg.String() {
+			case "q", "ctrl+c":
+				return m, tea.Quit
+			default:
+				m.showInfo = false
+				return m, nil
+			}
+		}
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
@@ -411,6 +506,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ti.Width = m.width - 4
 			m.cmdMode = true
 			m.cmdInput = ti
+			m.cmdSuggestions = filterCmdSuggestions("")
+			m.cmdSuggIdx = -1
 			return m, nil
 
 		// Chart selection
@@ -496,6 +593,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.trafficSim != nil {
 			m.trafficGasPaused = m.trafficSim.IsPausedForGas()
 		}
+		// Auto-expire completed/failed events older than 60s.
+		m.metrics.ExpireOldEvents(60 * time.Second)
 		return m, tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
 			return tickMsg(t)
 		})
@@ -521,14 +620,18 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 
 	case "deposit":
 		if len(args) == 0 {
-			m.metrics.AppendLog("[cmd] usage: deposit rbtc|usdrif")
+			m.metrics.AppendLog("[cmd] usage: deposit rbtc|usdrif [amount]")
 			return m, nil
+		}
+		amountStr := ""
+		if len(args) >= 2 {
+			amountStr = args[1]
 		}
 		switch strings.ToLower(args[0]) {
 		case "rbtc":
-			return m.cmdDepositRBTC(input)
+			return m.cmdDepositRBTC(input, amountStr)
 		case "usdrif":
-			return m.cmdDepositUSDRIF(input)
+			return m.cmdDepositUSDRIF(input, amountStr)
 		default:
 			m.metrics.AppendLog("[cmd] unknown asset %q — use rbtc or usdrif", args[0])
 			return m, nil
@@ -536,14 +639,18 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 
 	case "withdraw":
 		if len(args) == 0 {
-			m.metrics.AppendLog("[cmd] usage: withdraw rbtc|usdrif")
+			m.metrics.AppendLog("[cmd] usage: withdraw rbtc|usdrif [amount]")
 			return m, nil
+		}
+		amountStr := ""
+		if len(args) >= 2 {
+			amountStr = args[1]
 		}
 		switch strings.ToLower(args[0]) {
 		case "rbtc":
-			return m.cmdWithdrawRBTC(input)
+			return m.cmdWithdrawRBTC(input, amountStr)
 		case "usdrif":
-			return m.cmdWithdrawUSDRIF(input)
+			return m.cmdWithdrawUSDRIF(input, amountStr)
 		default:
 			m.metrics.AppendLog("[cmd] unknown asset %q — use rbtc or usdrif", args[0])
 			return m, nil
@@ -719,6 +826,23 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	// --- Info ---
+
+	case "info":
+		m.showInfo = true
+		return m, nil
+
+	// --- Events ---
+
+	case "events":
+		if len(args) > 0 && strings.ToLower(args[0]) == "clear" {
+			m.metrics.ClearCompletedEvents()
+			m.metrics.AppendLog("[cmd] cleared completed/failed events")
+			return m, nil
+		}
+		m.metrics.AppendLog("[cmd] usage: events clear")
+		return m, nil
+
 	// --- Help / Quit ---
 
 	case "help":
@@ -735,7 +859,7 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 }
 
 // cmdDepositRBTC triggers an L1 RBTC deposit, prompting for config if needed.
-func (m Model) cmdDepositRBTC(retryCmd string) (tea.Model, tea.Cmd) {
+func (m Model) cmdDepositRBTC(retryCmd, amount string) (tea.Model, tea.Cmd) {
 	if m.l1Sender == nil {
 		if m.cfg.PrivateKey == "" {
 			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
@@ -744,13 +868,18 @@ func (m Model) cmdDepositRBTC(retryCmd string) (tea.Model, tea.Cmd) {
 		m.metrics.AppendLog("[cmd] deposit not available (rollup config missing?)")
 		return m, nil
 	}
-	m.metrics.AppendLog("[cmd] triggering L1 deposit...")
+	if amount != "" {
+		m.l1Sender.SetBridgeAmountRBTC(amount)
+		m.metrics.AppendLog("[cmd] triggering L1 deposit (%s RBTC)...", amount)
+	} else {
+		m.metrics.AppendLog("[cmd] triggering L1 deposit...")
+	}
 	go m.l1Sender.Deposit()
 	return m, nil
 }
 
 // cmdWithdrawRBTC triggers an L2 RBTC withdrawal, prompting for config if needed.
-func (m Model) cmdWithdrawRBTC(retryCmd string) (tea.Model, tea.Cmd) {
+func (m Model) cmdWithdrawRBTC(retryCmd, amount string) (tea.Model, tea.Cmd) {
 	if m.l1Sender == nil {
 		if m.cfg.PrivateKey == "" {
 			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
@@ -759,13 +888,18 @@ func (m Model) cmdWithdrawRBTC(retryCmd string) (tea.Model, tea.Cmd) {
 		m.metrics.AppendLog("[cmd] withdrawal not available (rollup config missing?)")
 		return m, nil
 	}
-	m.metrics.AppendLog("[cmd] triggering L2 withdrawal...")
+	if amount != "" {
+		m.l1Sender.SetBridgeAmountRBTC(amount)
+		m.metrics.AppendLog("[cmd] triggering L2 withdrawal (%s RBTC)...", amount)
+	} else {
+		m.metrics.AppendLog("[cmd] triggering L2 withdrawal...")
+	}
 	go m.l1Sender.Withdraw()
 	return m, nil
 }
 
 // cmdDepositUSDRIF triggers a USDRIF deposit, prompting for config if needed.
-func (m Model) cmdDepositUSDRIF(retryCmd string) (tea.Model, tea.Cmd) {
+func (m Model) cmdDepositUSDRIF(retryCmd, amount string) (tea.Model, tea.Cmd) {
 	if m.l1Sender == nil {
 		if m.cfg.PrivateKey == "" {
 			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
@@ -778,13 +912,18 @@ func (m Model) cmdDepositUSDRIF(retryCmd string) (tea.Model, tea.Cmd) {
 		m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", retryCmd)
 		return m, nil
 	}
-	m.metrics.AppendLog("[cmd] triggering USDRIF deposit...")
+	if amount != "" {
+		m.l1Sender.SetBridgeAmountUSDRIF(amount)
+		m.metrics.AppendLog("[cmd] triggering USDRIF deposit (%s)...", amount)
+	} else {
+		m.metrics.AppendLog("[cmd] triggering USDRIF deposit...")
+	}
 	go m.l1Sender.DepositUSDRIF()
 	return m, nil
 }
 
 // cmdWithdrawUSDRIF triggers a USDRIF withdrawal, prompting for config if needed.
-func (m Model) cmdWithdrawUSDRIF(retryCmd string) (tea.Model, tea.Cmd) {
+func (m Model) cmdWithdrawUSDRIF(retryCmd, amount string) (tea.Model, tea.Cmd) {
 	if m.l1Sender == nil {
 		if m.cfg.PrivateKey == "" {
 			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
@@ -797,7 +936,12 @@ func (m Model) cmdWithdrawUSDRIF(retryCmd string) (tea.Model, tea.Cmd) {
 		m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", retryCmd)
 		return m, nil
 	}
-	m.metrics.AppendLog("[cmd] triggering USDRIF withdrawal...")
+	if amount != "" {
+		m.l1Sender.SetBridgeAmountUSDRIF(amount)
+		m.metrics.AppendLog("[cmd] triggering USDRIF withdrawal (%s)...", amount)
+	} else {
+		m.metrics.AppendLog("[cmd] triggering USDRIF withdrawal...")
+	}
 	go m.l1Sender.WithdrawUSDRIF()
 	return m, nil
 }
@@ -1111,11 +1255,19 @@ func (m Model) View() string {
 	// Action Log panel: show last N log entries
 	logPanel := m.renderLogPanel(snap, cw*2+6)
 
+	// Pending events panel (between log panel and footer)
+	eventsPanel := m.renderPendingEventsPanel(snap, cw*2+6)
+
 	// Footer: status bar or command input
 	var footer string
 	if m.cmdMode {
 		cmdStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
-		footer = cmdStyle.Render(":") + m.cmdInput.View()
+		suggLine := m.renderCmdSuggestions()
+		if suggLine != "" {
+			footer = suggLine + "\n" + cmdStyle.Render(":") + m.cmdInput.View()
+		} else {
+			footer = cmdStyle.Render(":") + m.cmdInput.View()
+		}
 	} else {
 		trafficStr := "OFF"
 		if m.trafficGasPaused {
@@ -1135,15 +1287,13 @@ func (m Model) View() string {
 		))
 	}
 
-	base := lipgloss.JoinVertical(lipgloss.Left,
-		header,
-		row1,
-		row2,
-		row3,
-		depPanel,
-		logPanel,
-		footer,
-	)
+	var baseParts []string
+	baseParts = append(baseParts, header, row1, row2, row3, depPanel, logPanel)
+	if eventsPanel != "" {
+		baseParts = append(baseParts, eventsPanel)
+	}
+	baseParts = append(baseParts, footer)
+	base := lipgloss.JoinVertical(lipgloss.Left, baseParts...)
 
 	if m.promptActive {
 		return lipgloss.Place(m.width, m.height,
@@ -1157,6 +1307,14 @@ func (m Model) View() string {
 		return lipgloss.Place(m.width, m.height,
 			lipgloss.Center, lipgloss.Center,
 			m.renderHelpOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+
+	if m.showInfo {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderInfoOverlay(snap),
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	}
@@ -1199,12 +1357,12 @@ func (m Model) renderHelpOverlay() string {
 	content := strings.Join([]string{
 		helpTitle.Render("Rollup Monitor Help"),
 		"",
-		sectionTitle.Render("Commands (press : then type)"),
+		sectionTitle.Render("Commands (press : then type, Tab to complete)"),
 		"",
-		cmd(":deposit rbtc", "Trigger L1 RBTC deposit"),
-		cmd(":deposit usdrif", "Trigger USDRIF deposit"),
-		cmd(":withdraw rbtc", "Trigger L2 RBTC withdrawal"),
-		cmd(":withdraw usdrif", "Trigger USDRIF withdrawal"),
+		cmd(":deposit rbtc [amount]", "Deposit RBTC (default: config)"),
+		cmd(":deposit usdrif [amount]", "Deposit USDRIF (default: config)"),
+		cmd(":withdraw rbtc [amount]", "Withdraw RBTC (default: config)"),
+		cmd(":withdraw usdrif [amount]", "Withdraw USDRIF (default: config)"),
 		"",
 		cmd(":traffic on|off|toggle", "Control traffic simulator"),
 		cmd(":traffic rate <N>", "Set traffic rate (tx/s)"),
@@ -1214,6 +1372,8 @@ func (m Model) renderHelpOverlay() string {
 		cmd(":poll <duration>", "Set poll interval (e.g. 2s)"),
 		cmd(":zoom reset", "Reset zoom on selected chart"),
 		cmd(":set <key> <value>", "Set a config value"),
+		cmd(":info", "Show connection details & balances"),
+		cmd(":events clear", "Clear completed/failed events"),
 		cmd(":help", "Show this help"),
 		cmd(":quit", "Quit"),
 		"",
@@ -1222,7 +1382,7 @@ func (m Model) renderHelpOverlay() string {
 		key(":", "Enter command mode"),
 		key("?", "Toggle this help"),
 		key("q / Ctrl+C", "Quit"),
-		key("Tab/S-Tab", "Select chart panel"),
+		key("Tab/S-Tab", "Select chart / cycle suggestions"),
 		key("Up / Down", "Zoom Y-axis in / out"),
 		key("Left/Right", "Zoom time window in / out"),
 		key("PgUp/PgDn", "Scroll action log up / down"),
@@ -1270,6 +1430,199 @@ func (m Model) renderPromptOverlay() string {
 		Render(content)
 
 	return box
+}
+
+// renderCmdSuggestions returns a single line showing filtered command suggestions.
+// The currently selected suggestion (if any) is highlighted.
+func (m Model) renderCmdSuggestions() string {
+	if len(m.cmdSuggestions) == 0 {
+		return ""
+	}
+	normalStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	activeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
+
+	var parts []string
+	for i, entry := range m.cmdSuggestions {
+		s := entry.Cmd
+		if i == m.cmdSuggIdx {
+			parts = append(parts, activeStyle.Render(s))
+		} else {
+			parts = append(parts, normalStyle.Render(s))
+		}
+	}
+	line := strings.Join(parts, normalStyle.Render(" | "))
+	// If exact match, append description
+	input := strings.TrimSpace(m.cmdInput.Value())
+	for _, entry := range m.cmdSuggestions {
+		if entry.Cmd == input {
+			line += "  " + lipgloss.NewStyle().Foreground(lipgloss.Color("244")).Render(entry.Desc)
+			break
+		}
+	}
+	return line
+}
+
+// renderInfoOverlay returns a styled popup showing connection details and balances.
+func (m Model) renderInfoOverlay(snap Snapshot) string {
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).Align(lipgloss.Center)
+	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("99")).Width(22)
+	valStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	sectionStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	hintStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+	row := func(label, value string) string {
+		return labelStyle.Render(label) + valStyle.Render(value)
+	}
+
+	var lines []string
+	lines = append(lines, titleStyle.Render("Connection & Account Info"))
+	lines = append(lines, "")
+
+	// Balances
+	lines = append(lines, sectionStyle.Render("Balances"))
+	lines = append(lines, row("L1 RBTC:", fmt.Sprintf("%.6f", snap.L1Balance)))
+	lines = append(lines, row("L2 RBTC:", fmt.Sprintf("%.6f", snap.L2Balance)))
+	lines = append(lines, row("L1 USDRIF:", fmt.Sprintf("%.6f", snap.L1USDRIFBalance)))
+	lines = append(lines, row("L2 USDRIF:", fmt.Sprintf("%.6f", snap.L2USDRIFBalance)))
+	lines = append(lines, "")
+
+	// RPCs
+	lines = append(lines, sectionStyle.Render("RPCs"))
+	lines = append(lines, row("L1 RPC:", redactURL(m.cfg.L1RPC)))
+	lines = append(lines, row("L2 RPC:", redactURL(m.cfg.L2RPC)))
+	lines = append(lines, row("op-node RPC:", redactURL(m.cfg.NodeRPC)))
+	lines = append(lines, "")
+
+	// Chain IDs
+	lines = append(lines, sectionStyle.Render("Chain IDs"))
+	if m.cfg.Rollup != nil {
+		lines = append(lines, row("L1 Chain ID:", fmt.Sprintf("%d", m.cfg.Rollup.L1ChainID)))
+		lines = append(lines, row("L2 Chain ID:", fmt.Sprintf("%d", m.cfg.Rollup.L2ChainID)))
+	} else {
+		lines = append(lines, row("L1 Chain ID:", "(unknown)"))
+		lines = append(lines, row("L2 Chain ID:", "(unknown)"))
+	}
+	lines = append(lines, "")
+
+	// Contracts
+	lines = append(lines, sectionStyle.Render("Key Contracts"))
+	if m.cfg.L1Addrs != nil {
+		lines = append(lines, row("OptimismPortal:", m.cfg.L1Addrs.OptimismPortal().Hex()))
+		lines = append(lines, row("L1StandardBridge:", m.cfg.L1Addrs.L1StandardBridge().Hex()))
+		lines = append(lines, row("DisputeGameFactory:", m.cfg.L1Addrs.DisputeGameFactory().Hex()))
+	}
+	if m.cfg.Rollup != nil {
+		lines = append(lines, row("BatchInbox:", m.cfg.Rollup.BatchInbox().Hex()))
+		lines = append(lines, row("DepositContract:", m.cfg.Rollup.DepositContract().Hex()))
+	}
+	lines = append(lines, "")
+
+	// Account
+	lines = append(lines, sectionStyle.Render("Account"))
+	if m.l1Sender != nil {
+		lines = append(lines, row("EOA:", m.l1Sender.Address().Hex()))
+	} else if m.cfg.PrivateKey != "" {
+		lines = append(lines, row("EOA:", "(sender not initialized)"))
+	} else {
+		lines = append(lines, row("EOA:", "(no private key set)"))
+	}
+	lines = append(lines, "")
+
+	// Config
+	lines = append(lines, sectionStyle.Render("Config"))
+	lines = append(lines, row("Workdir:", m.cfg.WorkDir))
+	lines = append(lines, row("Bridge RBTC:", m.cfg.BridgeAmountRBTC))
+	lines = append(lines, row("Bridge USDRIF:", m.cfg.BridgeAmountUSDRIF))
+	if m.cfg.USDRIFTokenL1 != "" {
+		lines = append(lines, row("USDRIF Token L1:", m.cfg.USDRIFTokenL1))
+	}
+	if m.cfg.USDRIFTokenL2 != "" {
+		lines = append(lines, row("USDRIF Token L2:", m.cfg.USDRIFTokenL2))
+	}
+	lines = append(lines, row("Poll Interval:", m.pollInterval.String()))
+
+	// Batcher
+	if m.cfg.Rollup != nil {
+		lines = append(lines, "")
+		lines = append(lines, sectionStyle.Render("Batcher"))
+		lines = append(lines, row("Batcher Address:", m.cfg.Rollup.BatcherAddress().Hex()))
+	}
+
+	lines = append(lines, "")
+	lines = append(lines, hintStyle.Render("      Press any key to close"))
+
+	content := strings.Join(lines, "\n")
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
+	return box
+}
+
+// redactURL masks credentials in a URL for display.
+func redactURL(u string) string {
+	// Simple redaction: if URL contains @ (credentials), mask the user:pass part
+	if idx := strings.Index(u, "@"); idx > 0 {
+		// Find the scheme separator
+		schemeEnd := strings.Index(u, "://")
+		if schemeEnd > 0 && schemeEnd < idx {
+			return u[:schemeEnd+3] + "***:***" + u[idx:]
+		}
+	}
+	return u
+}
+
+// renderPendingEventsPanel renders the pending events section if there are any events.
+func (m Model) renderPendingEventsPanel(snap Snapshot, width int) string {
+	events := snap.PendingEvents
+	if len(events) == 0 {
+		return ""
+	}
+
+	evtLabelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	evtTypeStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("99")).Width(18)
+	evtAmtStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("114")).Width(14)
+	evtDoneStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+	var lines []string
+	for _, e := range events {
+		statusStr := string(e.Status)
+		style := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+		switch e.Status {
+		case EventComplete:
+			style = evtDoneStyle
+			statusStr = "complete"
+		case EventFailed:
+			style = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+			statusStr = "FAILED"
+		case EventPending:
+			style = lipgloss.NewStyle().Foreground(lipgloss.Color("215"))
+		}
+		txStr := ""
+		if e.TxHash != "" {
+			hash := e.TxHash
+			if len(hash) > 10 {
+				hash = hash[:10]
+			}
+			txStr = fmt.Sprintf(" tx:%s", hash)
+		}
+		detail := ""
+		if e.Detail != "" {
+			detail = " " + e.Detail
+		}
+		elapsed := time.Since(e.StartTime).Truncate(time.Second)
+		line := evtTypeStyle.Render("["+e.Type+"]") +
+			evtAmtStyle.Render(e.Amount) +
+			style.Render(statusStr) +
+			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(txStr+detail) +
+			lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(fmt.Sprintf(" (%s)", elapsed))
+		lines = append(lines, line)
+	}
+
+	content := strings.Join(lines, "\n")
+	title := evtLabelStyle.Render(fmt.Sprintf(" Pending Events (%d)", len(events)))
+	return logBorderStyle.Width(width).Render(title + "\n" + content)
 }
 
 // renderCostLine renders the third header line with costs, theoretical max TPS, and bridge op counts.

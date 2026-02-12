@@ -153,6 +153,30 @@ func (s *MetricSummary) NonZeroAverage() float64 {
 	return s.NonZeroSum / float64(s.NonZeroCount)
 }
 
+// EventStatus represents the lifecycle state of a pending event.
+type EventStatus string
+
+const (
+	EventPending    EventStatus = "pending"
+	EventConfirmed  EventStatus = "confirmed"
+	EventProving    EventStatus = "proving"
+	EventWaiting    EventStatus = "waiting"
+	EventFinalizing EventStatus = "finalizing"
+	EventComplete   EventStatus = "complete"
+	EventFailed     EventStatus = "failed"
+)
+
+// PendingEvent tracks the status of an in-flight bridge operation.
+type PendingEvent struct {
+	ID        string
+	Type      string // "deposit-rbtc", "withdraw-rbtc", "deposit-usdrif", "withdraw-usdrif"
+	Amount    string // human-readable, e.g. "0.001 RBTC"
+	Status    EventStatus
+	TxHash    string // first tx hash (truncated for display)
+	StartTime time.Time
+	Detail    string // context-dependent, e.g. "L1 #12345"
+}
+
 // record updates the summary with a new value. Returns true if a new peak was set.
 func (s *MetricSummary) record(value float64, t time.Time, ctx string) bool {
 	s.Sum += value
@@ -236,6 +260,8 @@ type MetricsStore struct {
 	L2PendingTxs uint64
 	L1Balance    float64 // in RBTC
 	L2Balance    float64 // in RBTC
+	L1USDRIFBalance float64 // USDRIF balance on L1 (in token units)
+	L2USDRIFBalance float64 // USDRIF balance on L2
 
 	// Bridge and exit cost tracking (set by l1sender after operations)
 	LastDepositCostRBTC        float64 // gas cost of last RBTC deposit on L1
@@ -270,6 +296,10 @@ type MetricsStore struct {
 
 	// Optional CSV writer for stats export
 	statsFile io.Writer
+
+	// Pending bridge events
+	pendingEvents []PendingEvent
+	eventCounter  int64 // monotonic counter for generating unique IDs
 }
 
 // NewMetricsStore creates a MetricsStore with the given history size for all ring buffers.
@@ -682,6 +712,83 @@ func (m *MetricsStore) SetPendingAndBalances(l1Pending, l2Pending uint64, l1Bal,
 	m.L2Balance = l2Bal
 }
 
+// SetUSDRIFBalances updates the USDRIF balance fields.
+func (m *MetricsStore) SetUSDRIFBalances(l1Bal, l2Bal float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.L1USDRIFBalance = l1Bal
+	m.L2USDRIFBalance = l2Bal
+}
+
+// AddEvent registers a new pending event and returns its ID.
+func (m *MetricsStore) AddEvent(typ, amount string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.eventCounter++
+	id := fmt.Sprintf("%s-%d", typ, m.eventCounter)
+	m.pendingEvents = append(m.pendingEvents, PendingEvent{
+		ID:        id,
+		Type:      typ,
+		Amount:    amount,
+		Status:    EventPending,
+		StartTime: time.Now(),
+	})
+	return id
+}
+
+// UpdateEvent updates the status and detail of an existing event.
+func (m *MetricsStore) UpdateEvent(id string, status EventStatus, detail string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.pendingEvents {
+		if m.pendingEvents[i].ID == id {
+			m.pendingEvents[i].Status = status
+			m.pendingEvents[i].Detail = detail
+			return
+		}
+	}
+}
+
+// UpdateEventTxHash sets the tx hash on an existing event.
+func (m *MetricsStore) UpdateEventTxHash(id string, txHash string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for i := range m.pendingEvents {
+		if m.pendingEvents[i].ID == id {
+			m.pendingEvents[i].TxHash = txHash
+			return
+		}
+	}
+}
+
+// ClearCompletedEvents removes events with status complete or failed.
+func (m *MetricsStore) ClearCompletedEvents() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	filtered := m.pendingEvents[:0]
+	for _, e := range m.pendingEvents {
+		if e.Status != EventComplete && e.Status != EventFailed {
+			filtered = append(filtered, e)
+		}
+	}
+	m.pendingEvents = filtered
+}
+
+// ExpireOldEvents removes completed/failed events older than the given duration.
+func (m *MetricsStore) ExpireOldEvents(maxAge time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	filtered := m.pendingEvents[:0]
+	for _, e := range m.pendingEvents {
+		if (e.Status == EventComplete || e.Status == EventFailed) && now.Sub(e.StartTime) > maxAge {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	m.pendingEvents = filtered
+}
+
 // SetLogFile sets the file writer for persisting log entries to disk.
 // Must be called before any AppendLog calls (typically right after NewMetricsStore).
 func (m *MetricsStore) SetLogFile(w io.Writer) {
@@ -826,6 +933,8 @@ type Snapshot struct {
 	L2PendingTxs uint64
 	L1Balance    float64
 	L2Balance    float64
+	L1USDRIFBalance float64
+	L2USDRIFBalance float64
 
 	// Bridge and exit costs
 	LastDepositCostRBTC        float64
@@ -851,6 +960,8 @@ type Snapshot struct {
 
 	Status string
 	Log    []LogEntry
+
+	PendingEvents []PendingEvent
 }
 
 // summarySnap creates a SummarySnapshot from a MetricSummary.
@@ -911,6 +1022,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		L2PendingTxs:              m.L2PendingTxs,
 		L1Balance:                 m.L1Balance,
 		L2Balance:                 m.L2Balance,
+		L1USDRIFBalance:           m.L1USDRIFBalance,
+		L2USDRIFBalance:           m.L2USDRIFBalance,
 		LastDepositCostRBTC:        m.LastDepositCostRBTC,
 		LastWithdrawCostRBTC:       m.LastWithdrawCostRBTC,
 		LastWithdrawL2InitCostRBTC: m.LastWithdrawL2InitCostRBTC,
@@ -929,5 +1042,6 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		TheoreticalMaxTPS:         m.TheoreticalMaxTPS,
 		Status:                    m.Status,
 		Log:                       m.Log.Entries(),
+		PendingEvents:             append([]PendingEvent(nil), m.pendingEvents...),
 	}
 }

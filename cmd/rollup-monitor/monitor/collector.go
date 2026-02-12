@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -682,6 +683,35 @@ func (c *Collector) fetchPendingAndBalances() {
 	}
 
 	c.metrics.SetPendingAndBalances(l1Pending, l2Pending, l1Bal, l2Bal)
+
+	// Query USDRIF ERC20 balances if token addresses are configured.
+	// balanceOf(address) = 0x70a08231 + padded address
+	if c.cfg.USDRIFTokenL1 != "" || c.cfg.USDRIFTokenL2 != "" {
+		var l1USDRIFBal, l2USDRIFBal float64
+		balOfSelector := crypto.Keccak256([]byte("balanceOf(address)"))[:4]
+		paddedAddr := common.LeftPadBytes(c.account.Bytes(), 32)
+		callData := append(balOfSelector, paddedAddr...)
+
+		if c.cfg.USDRIFTokenL1 != "" && c.l1 != nil {
+			l1Token := common.HexToAddress(c.cfg.USDRIFTokenL1)
+			result, err := c.l1.CallContract(c.ctx, ethereum.CallMsg{To: &l1Token, Data: callData}, nil)
+			if err == nil && len(result) >= 32 {
+				bal := new(big.Int).SetBytes(result[:32])
+				l1USDRIFBal = weiToFloat(bal)
+			}
+		}
+
+		if c.cfg.USDRIFTokenL2 != "" {
+			l2Token := common.HexToAddress(c.cfg.USDRIFTokenL2)
+			result, err := c.l2.CallContract(c.ctx, ethereum.CallMsg{To: &l2Token, Data: callData}, nil)
+			if err == nil && len(result) >= 32 {
+				bal := new(big.Int).SetBytes(result[:32])
+				l2USDRIFBal = weiToFloat(bal)
+			}
+		}
+
+		c.metrics.SetUSDRIFBalances(l1USDRIFBal, l2USDRIFBal)
+	}
 }
 
 // pollBatcherMetrics scrapes the op-batcher Prometheus endpoint for compression ratio.

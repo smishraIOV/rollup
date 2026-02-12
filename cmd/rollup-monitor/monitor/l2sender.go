@@ -73,9 +73,12 @@ func (s *L1Sender) buildL2Tx(to common.Address, value *big.Int, gasLimit uint64,
 // 5. Wait for challenge period
 // 6. Finalize withdrawal on L1
 func (s *L1Sender) Withdraw() {
+	eventID := s.metrics.AddEvent("withdraw-rbtc", weiToRBTCStr(s.bridgeAmountWei)+" RBTC")
+
 	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] key error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "key error")
 		return
 	}
 
@@ -88,14 +91,18 @@ func (s *L1Sender) Withdraw() {
 	signed, err := s.buildL2Tx(l2ToL1MessagePasserAddr, s.bridgeAmountWei, 100_000, nil)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] build L2 tx error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "build tx error")
 		return
 	}
 
 	if err := s.l2.SendTransaction(s.ctx, signed); err != nil {
 		s.metrics.AppendLog("[withdraw] send error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "send error")
 		return
 	}
 
+	s.metrics.UpdateEventTxHash(eventID, signed.Hash().Hex())
+	s.metrics.UpdateEvent(eventID, EventPending, "confirming on L2")
 	s.metrics.AppendLog("[withdraw] L2 tx sent %s, waiting for receipt...", signed.Hash().Hex()[:10])
 
 	// Wait for L2 receipt
@@ -103,6 +110,7 @@ func (s *L1Sender) Withdraw() {
 	for i := 0; i < 60; i++ {
 		select {
 		case <-s.ctx.Done():
+			s.metrics.UpdateEvent(eventID, EventFailed, "context cancelled")
 			return
 		case <-time.After(2 * time.Second):
 		}
@@ -110,6 +118,7 @@ func (s *L1Sender) Withdraw() {
 		if err == nil && receipt != nil {
 			if receipt.Status != 1 {
 				s.metrics.AppendLog("[withdraw] FAILED at L2 block #%d", receipt.BlockNumber.Uint64())
+				s.metrics.UpdateEvent(eventID, EventFailed, fmt.Sprintf("reverted at L2 #%d", receipt.BlockNumber.Uint64()))
 				return
 			}
 			l2Receipt = receipt
@@ -118,8 +127,11 @@ func (s *L1Sender) Withdraw() {
 	}
 	if l2Receipt == nil {
 		s.metrics.AppendLog("[withdraw] receipt timeout after 120s")
+		s.metrics.UpdateEvent(eventID, EventFailed, "receipt timeout")
 		return
 	}
+
+	s.metrics.UpdateEvent(eventID, EventConfirmed, fmt.Sprintf("L2 #%d", l2Receipt.BlockNumber.Uint64()))
 
 	// Track L2 initiation gas cost
 	l2InitCost := receiptGasCost(l2Receipt)
@@ -129,18 +141,27 @@ func (s *L1Sender) Withdraw() {
 		l2Receipt.BlockNumber.Uint64(), l2InitCostRBTC)
 
 	// Continue in the same goroutine (Withdraw is already called in a goroutine from TUI)
-	proveCost, finalizeCost, ok := s.proveAndFinalize(from, signed.Hash(), l2Receipt)
+	s.metrics.UpdateEvent(eventID, EventProving, "waiting for dispute game")
+	proveCost, finalizeCost, ok := s.proveAndFinalize(from, signed.Hash(), l2Receipt, eventID)
 	if ok {
 		s.metrics.SetWithdrawCost(l2InitCostRBTC, proveCost, finalizeCost)
 		s.metrics.AppendLog("[withdraw] COMPLETE! %s RBTC returned to %s. Total exit cost: %.8f RBTC (L2:%.8f P:%.8f F:%.8f)",
 			weiToRBTCStr(s.bridgeAmountWei), from.Hex()[:10],
 			l2InitCostRBTC+proveCost+finalizeCost, l2InitCostRBTC, proveCost, finalizeCost)
+		s.metrics.UpdateEvent(eventID, EventComplete, fmt.Sprintf("exit cost: %.8f RBTC", l2InitCostRBTC+proveCost+finalizeCost))
+	} else {
+		s.metrics.UpdateEvent(eventID, EventFailed, "prove/finalize failed")
 	}
 }
 
 // proveAndFinalize handles steps 2-6 of the withdrawal flow.
 // Returns (proveCostRBTC, finalizeCostRBTC, success).
-func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l2Receipt *types.Receipt) (float64, float64, bool) {
+// eventID is used to update the pending event tracker through the lifecycle.
+func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l2Receipt *types.Receipt, eventID ...string) (float64, float64, bool) {
+	evtID := ""
+	if len(eventID) > 0 {
+		evtID = eventID[0]
+	}
 	privKey, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
 		s.metrics.AppendLog("[withdraw] key error: %v", err)
@@ -195,6 +216,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 		if gameL2BlockNumber.Cmp(l2Receipt.BlockNumber) >= 0 {
 			s.metrics.AppendLog("[withdraw] dispute game found covering L2 #%d (game covers up to #%d)",
 				l2Receipt.BlockNumber.Uint64(), gameL2BlockNumber.Uint64())
+			if evtID != "" {
+				s.metrics.UpdateEvent(evtID, EventProving, "building proof")
+			}
 			break
 		}
 	}
@@ -277,6 +301,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	s.metrics.AppendLog("[withdraw] proved at L1 #%d (gas cost: %.8f RBTC)", proveReceipt.BlockNumber.Uint64(), proveCostRBTC)
 
 	// ---- Step 4: Resolve dispute game ----
+	if evtID != "" {
+		s.metrics.UpdateEvent(evtID, EventProving, "resolving dispute game")
+	}
 	s.metrics.AppendLog("[withdraw] step 4/6: resolving dispute game...")
 
 	// Get the dispute game proxy address from the proven withdrawal
@@ -309,6 +336,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	}
 
 	// ---- Step 5: Wait for challenge period ----
+	if evtID != "" {
+		s.metrics.UpdateEvent(evtID, EventWaiting, "challenge period")
+	}
 	s.metrics.AppendLog("[withdraw] step 5/6: waiting for challenge period...")
 
 	// Poll CheckWithdrawal until it succeeds.
@@ -342,6 +372,9 @@ checkLoop:
 	}
 
 	// ---- Step 6: Finalize withdrawal on L1 ----
+	if evtID != "" {
+		s.metrics.UpdateEvent(evtID, EventFinalizing, "finalizing on L1")
+	}
 	s.metrics.AppendLog("[withdraw] step 6/6: finalizing withdrawal on L1...")
 
 	// Need fresh opts with a new nonce
@@ -496,9 +529,16 @@ func (s *L1Sender) WithdrawUSDRIF() {
 		return
 	}
 
+	amountStr := s.cfg.BridgeAmountUSDRIF
+	if amountStr == "" {
+		amountStr = "0.001"
+	}
+	eventID := s.metrics.AddEvent("withdraw-usdrif", amountStr+" USDRIF")
+
 	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
 	if err != nil {
 		s.metrics.AppendLog("[usdrif-withdraw] key error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "key error")
 		return
 	}
 
@@ -581,9 +621,12 @@ func (s *L1Sender) WithdrawUSDRIF() {
 
 	if err := s.l2.SendTransaction(s.ctx, signed); err != nil {
 		s.metrics.AppendLog("[usdrif-withdraw] send error: %v", err)
+		s.metrics.UpdateEvent(eventID, EventFailed, "send error")
 		return
 	}
 
+	s.metrics.UpdateEventTxHash(eventID, signed.Hash().Hex())
+	s.metrics.UpdateEvent(eventID, EventPending, "confirming on L2")
 	s.metrics.AppendLog("[usdrif-withdraw] L2 tx sent %s, waiting for receipt...", signed.Hash().Hex()[:10])
 
 	// Wait for L2 receipt
@@ -591,6 +634,7 @@ func (s *L1Sender) WithdrawUSDRIF() {
 	for i := 0; i < 60; i++ {
 		select {
 		case <-s.ctx.Done():
+			s.metrics.UpdateEvent(eventID, EventFailed, "context cancelled")
 			return
 		case <-time.After(2 * time.Second):
 		}
@@ -599,7 +643,6 @@ func (s *L1Sender) WithdrawUSDRIF() {
 			if receipt.Status != 1 {
 				s.metrics.AppendLog("[usdrif-withdraw] FAILED at L2 block #%d gasUsed=%d/%d tx=%s",
 					receipt.BlockNumber.Uint64(), receipt.GasUsed, signed.Gas(), signed.Hash().Hex())
-				// Try to get revert reason via eth_call replay
 				callMsg := ethereum.CallMsg{
 					From: from,
 					To:   &l2BridgeAddr,
@@ -612,6 +655,7 @@ func (s *L1Sender) WithdrawUSDRIF() {
 				} else {
 					s.metrics.AppendLog("[usdrif-withdraw] eth_call replay succeeded (no revert reason available)")
 				}
+				s.metrics.UpdateEvent(eventID, EventFailed, fmt.Sprintf("reverted at L2 #%d", receipt.BlockNumber.Uint64()))
 				return
 			}
 			l2Receipt = receipt
@@ -620,6 +664,7 @@ func (s *L1Sender) WithdrawUSDRIF() {
 	}
 	if l2Receipt == nil {
 		s.metrics.AppendLog("[usdrif-withdraw] receipt timeout after 120s")
+		s.metrics.UpdateEvent(eventID, EventFailed, "receipt timeout")
 		return
 	}
 
@@ -627,16 +672,21 @@ func (s *L1Sender) WithdrawUSDRIF() {
 	l2InitCost := receiptGasCost(l2Receipt)
 	l2InitCostRBTC := weiToFloat(l2InitCost)
 
+	s.metrics.UpdateEvent(eventID, EventConfirmed, fmt.Sprintf("L2 #%d", l2Receipt.BlockNumber.Uint64()))
 	s.metrics.AppendLog("[usdrif-withdraw] initiated at L2 #%d (L2 gas: %.8f RBTC). Starting prove+finalize pipeline...",
 		l2Receipt.BlockNumber.Uint64(), l2InitCostRBTC)
 
 	// Steps 2-6: reuse the same prove+finalize pipeline as RBTC withdrawal
-	proveCost, finalizeCost, ok := s.proveAndFinalize(from, signed.Hash(), l2Receipt)
+	s.metrics.UpdateEvent(eventID, EventProving, "waiting for dispute game")
+	proveCost, finalizeCost, ok := s.proveAndFinalize(from, signed.Hash(), l2Receipt, eventID)
 	if ok {
 		s.metrics.SetUSDRIFWithdrawCost(l2InitCostRBTC, proveCost, finalizeCost)
 		s.metrics.AppendLog("[usdrif-withdraw] COMPLETE! %s USDRIF returned to %s. Total exit cost: %.8f RBTC (L2:%.8f P:%.8f F:%.8f)",
 			weiToRBTCStr(amount), from.Hex()[:10],
 			l2InitCostRBTC+proveCost+finalizeCost, l2InitCostRBTC, proveCost, finalizeCost)
+		s.metrics.UpdateEvent(eventID, EventComplete, fmt.Sprintf("exit cost: %.8f RBTC", l2InitCostRBTC+proveCost+finalizeCost))
+	} else {
+		s.metrics.UpdateEvent(eventID, EventFailed, "prove/finalize failed")
 	}
 }
 
