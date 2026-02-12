@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/jurajpiar/rollup/internal/redact"
 )
 
 const (
@@ -87,7 +89,7 @@ func fundEOAIfNeeded(ctx context.Context, cfg *Config) error {
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("failed to fund EOA: %w\nOutput: %s", err, string(output))
+		return fmt.Errorf("failed to fund EOA: %w\nOutput: %s", err, redact.Output(string(output)))
 	}
 
 	printStatus("Transaction sent, waiting for confirmation...")
@@ -391,10 +393,14 @@ func sendRawTransaction(ctx context.Context, rpcURL, signedTx string, logFile *o
 		return err
 	}
 
-	fmt.Fprintf(logFile, "RPC response: %v\n", resp)
-
+	// Log only the result hash or error — avoid dumping the full RPC response
+	// which could contain sensitive data.
 	if errVal, ok := resp["error"]; ok {
+		fmt.Fprintf(logFile, "RPC response error: %v\n", errVal)
 		return fmt.Errorf("RPC error: %v", errVal)
+	}
+	if result, ok := resp["result"]; ok {
+		fmt.Fprintf(logFile, "RPC result: %v\n", result)
 	}
 
 	return nil

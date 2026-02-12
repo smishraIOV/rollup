@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jurajpiar/rollup/internal/redact"
 	"github.com/urfave/cli/v2"
 )
 
@@ -214,7 +215,7 @@ func (c *Config) InitMasterLog() error {
 	c.LogToMaster("L1_CHAIN_ID: %d", c.L1ChainID)
 	c.LogToMaster("L2_CHAIN_ID: %d", c.L2ChainID)
 	c.LogToMaster("L1_BLOCK_TIME: %d", c.L1BlockTime)
-	c.LogToMaster("RPC_URL: %s", c.RPCURL)
+	c.LogToMaster("RPC_URL: %s", redact.URL(c.RPCURL))
 	c.LogToMaster("EOA_ADDRESS: %s", c.EOAAddress)
 	c.LogToMaster("")
 
@@ -234,6 +235,16 @@ func (c *Config) Close() {
 	if c.masterLogFile != nil {
 		c.masterLogFile.Close()
 	}
+}
+
+// String returns a human-readable representation of the config with secrets
+// redacted. This prevents accidental leaking via fmt.Printf("%v", cfg) etc.
+func (c *Config) String() string {
+	return fmt.Sprintf(
+		"Config{L1ChainID:%d L2ChainID:%d RPCURL:%s EOAAddress:%s PrivateKey:%s FunderPrivateKey:%s WorkDir:%s}",
+		c.L1ChainID, c.L2ChainID, redact.URL(c.RPCURL), c.EOAAddress,
+		redact.Key(c.PrivateKey), redact.Key(c.FunderPrivateKey), c.WorkDir,
+	)
 }
 
 // getOrDefault returns the value if non-empty, otherwise the default

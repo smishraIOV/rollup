@@ -17,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/jurajpiar/rollup/internal/redact"
 )
 
 const weiPerRBTC = 1e18
@@ -91,10 +92,10 @@ func NewCollector(ctx context.Context, cfg *Config, metrics *MetricsStore) (*Col
 	if cfg.NodeRPC != "" {
 		nodeClient, err := rpc.DialContext(ctx, cfg.NodeRPC)
 		if err != nil {
-			metrics.AppendLog("[collector] op-node dial failed (%s): %v — safe head tracking disabled", cfg.NodeRPC, err)
+			metrics.AppendLog("[collector] op-node dial failed (%s): %v — safe head tracking disabled", redact.URL(cfg.NodeRPC), err)
 		} else {
 			c.nodeRPC = nodeClient
-			metrics.AppendLog("[collector] op-node connected (%s) — safe head tracking enabled", cfg.NodeRPC)
+			metrics.AppendLog("[collector] op-node connected (%s) — safe head tracking enabled", redact.URL(cfg.NodeRPC))
 		}
 	}
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/jurajpiar/rollup/internal/redact"
 )
 
 // --- TOML config structs ---
@@ -67,6 +68,21 @@ type Config struct {
 
 	Rollup  *RollupConfig
 	L1Addrs L1Contracts
+}
+
+// String returns a human-readable representation of GeneralConfig with the
+// private key and RPC credentials redacted.
+func (g GeneralConfig) String() string {
+	return fmt.Sprintf("GeneralConfig{L1RPC:%s L2RPC:%s NodeRPC:%s WorkDir:%s PrivateKey:%s}",
+		redact.URL(g.L1RPC), redact.URL(g.L2RPC), redact.URL(g.NodeRPC), g.WorkDir, redact.Key(g.PrivateKey))
+}
+
+// String returns a human-readable representation of Config with the
+// private key and RPC credentials redacted. This prevents accidental leaking
+// of secrets via fmt.Printf("%v", cfg) or similar patterns.
+func (c Config) String() string {
+	return fmt.Sprintf("Config{L1RPC:%s L2RPC:%s NodeRPC:%s WorkDir:%s PrivateKey:%s}",
+		redact.URL(c.L1RPC), redact.URL(c.L2RPC), redact.URL(c.NodeRPC), c.WorkDir, redact.Key(c.PrivateKey))
 }
 
 // DefaultConfigFile returns a ConfigFile with sensible defaults.

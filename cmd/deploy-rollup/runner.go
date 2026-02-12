@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/jurajpiar/rollup/internal/redact"
 )
 
 // Runner orchestrates the deployment process
@@ -43,7 +45,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	printStatus("═══════════════════════════════════════════════════════════")
 	printStatus("L1 Chain ID: %d", r.cfg.L1ChainID)
 	printStatus("L2 Chain ID: %d", r.cfg.L2ChainID)
-	printStatus("RPC URL: %s", r.cfg.RPCURL)
+	printStatus("RPC URL: %s", redact.URL(r.cfg.RPCURL))
 	printStatus("EOA Address: %s", r.cfg.EOAAddress)
 	printStatus("Deploy CREATE2: %v", r.cfg.DeployCREATE2)
 	printStatus("Force Redeploy: %v", r.cfg.ForceRedeploy)

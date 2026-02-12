@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/jurajpiar/rollup/internal/redact"
 )
 
 // ForgeExecutor handles execution of forge scripts
@@ -83,8 +85,8 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
 	}
 
-	// Log command being executed
-	cmdStr := fmt.Sprintf("forge %s", strings.Join(args, " "))
+	// Log command being executed (with secrets redacted)
+	cmdStr := redact.Command(append([]string{"forge"}, args...))
 	logger.Printf("=== Executing: %s ===\n", cmdStr)
 	logger.Printf("=== Working directory: %s ===\n", f.contractsDir)
 	logger.Printf("=== Started at: %s ===\n\n", time.Now().Format(time.RFC3339))

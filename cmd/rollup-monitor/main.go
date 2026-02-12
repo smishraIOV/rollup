@@ -11,6 +11,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
+	"github.com/jurajpiar/rollup/internal/redact"
 	"github.com/urfave/cli/v2"
 )
 
@@ -121,7 +122,7 @@ func run(c *cli.Context) error {
 	} else {
 		defer logFile.Close()
 		metrics.SetLogFile(logFile)
-		metrics.AppendLog("--- rollup-monitor started (L1=%s L2=%s workdir=%s) ---", cfg.L1RPC, cfg.L2RPC, cfg.WorkDir)
+		metrics.AppendLog("--- rollup-monitor started (L1=%s L2=%s workdir=%s) ---", redact.URL(cfg.L1RPC), redact.URL(cfg.L2RPC), cfg.WorkDir)
 	}
 
 	// Determine stats CSV path
