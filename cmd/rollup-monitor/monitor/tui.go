@@ -1,11 +1,13 @@
 package monitor
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/NimbleMarkets/ntcharts/linechart/timeserieslinechart"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/lipgloss"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -27,6 +29,18 @@ const logLines = 3
 
 // Keyboard message types
 type tickMsg time.Time
+
+// l1SenderCreatedMsg is sent when async L1Sender creation completes.
+type l1SenderCreatedMsg struct {
+	sender   *L1Sender
+	err      error
+	retryKey string
+}
+
+// retryActionMsg re-dispatches an action key after a prompt or async operation completes.
+type retryActionMsg struct {
+	key string
+}
 
 // defaultMaxTrafficRate is the fallback cap before theoretical max TPS is known.
 const defaultMaxTrafficRate = 100_000
@@ -89,6 +103,7 @@ var (
 
 // Model is the Bubble Tea model for the monitor TUI.
 type Model struct {
+	ctx     context.Context
 	cfg     *Config
 	metrics *MetricsStore
 
@@ -120,8 +135,18 @@ type Model struct {
 	// Help overlay
 	showHelp bool
 
+	// Prompt overlay for missing config values
+	promptActive   bool
+	promptLabel    string          // display label, e.g. "USDRIF L1 Token Address"
+	promptField    string          // TOML key, e.g. "usdrif_token_l1"
+	promptInput    textinput.Model // text input component
+	promptRetryKey string          // original key to re-process after prompt completes
+
 	// Whether the initial auto-zoom to fit historical data has been applied.
 	initialZoomApplied bool
+
+	// Log scroll state (0 = pinned to bottom / most recent)
+	logScrollOffset int
 
 	// Collector references (set after Init)
 	collector  *Collector
@@ -130,12 +155,13 @@ type Model struct {
 }
 
 // NewModel creates a new TUI Model.
-func NewModel(cfg *Config, metrics *MetricsStore) Model {
+func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore) Model {
 	numAccounts := cfg.TrafficAccounts
 	if numAccounts <= 0 {
 		numAccounts = 1
 	}
 	m := Model{
+		ctx:             ctx,
 		cfg:             cfg,
 		metrics:         metrics,
 		width:           80,
@@ -164,6 +190,24 @@ func (m *Model) SetTrafficSimulator(ts *TrafficSimulator) {
 // SetL1Sender sets the L1 sender for the TUI.
 func (m *Model) SetL1Sender(s *L1Sender) {
 	m.l1Sender = s
+}
+
+// showPrompt activates the prompt overlay for a missing config value.
+// label is the display text (e.g. "USDRIF L1 Token Address"), field is the
+// TOML key (e.g. "usdrif_token_l1"), and retryKey is the original key press
+// (e.g. "u") to re-process after the value has been saved.
+func (m *Model) showPrompt(label, field, retryKey string) {
+	ti := textinput.New()
+	ti.Placeholder = "Paste or type value..."
+	ti.Focus()
+	ti.CharLimit = 256
+	ti.Width = 50
+
+	m.promptActive = true
+	m.promptLabel = label
+	m.promptField = field
+	m.promptInput = ti
+	m.promptRetryKey = retryKey
 }
 
 // adaptiveYFormatter formats Y-axis labels with precision adapted to the value's
@@ -263,6 +307,59 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// When prompt overlay is visible, route keys to the text input.
+		if m.promptActive {
+			switch msg.Type {
+			case tea.KeyEnter:
+				value := strings.TrimSpace(m.promptInput.Value())
+				if value != "" {
+					// Save to runtime config
+					m.cfg.SetConfigValue(m.promptField, value)
+					// Persist to TOML file
+					if err := SaveConfigField(m.cfg.ConfigPath, m.promptField, value); err != nil {
+						m.metrics.AppendLog("[config] save error: %v", err)
+					} else {
+						m.metrics.AppendLog("[config] saved %s to config", m.promptField)
+					}
+					retryKey := m.promptRetryKey
+					field := m.promptField
+					m.promptActive = false
+					m.promptRetryKey = ""
+
+					// If we just got a private key and have no L1Sender, create one async.
+					if field == "private_key" && m.l1Sender == nil {
+						ctx := m.ctx
+						cfg := m.cfg
+						metrics := m.metrics
+						m.metrics.AppendLog("[config] creating L1 sender...")
+						return m, func() tea.Msg {
+							sender, err := NewL1Sender(ctx, cfg, metrics)
+							return l1SenderCreatedMsg{sender: sender, err: err, retryKey: retryKey}
+						}
+					}
+					// Otherwise, retry the original action immediately.
+					if retryKey != "" {
+						return m, func() tea.Msg {
+							return retryActionMsg{key: retryKey}
+						}
+					}
+				}
+				return m, nil
+			case tea.KeyEsc:
+				m.promptActive = false
+				m.promptRetryKey = ""
+				m.metrics.AppendLog("[config] prompt cancelled")
+				return m, nil
+			default:
+				if msg.String() == "ctrl+c" {
+					return m, tea.Quit
+				}
+				var cmd tea.Cmd
+				m.promptInput, cmd = m.promptInput.Update(msg)
+				return m, cmd
+			}
+		}
+
 		// When help overlay is visible, only allow dismissing it or quitting.
 		if m.showHelp {
 			switch msg.String() {
@@ -316,38 +413,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.metrics.AppendLog("[key] traffic simulator not available (no private key?)")
 			}
 			return m, nil
-		case "d":
-			if m.l1Sender != nil {
-				m.metrics.AppendLog("[key] triggering L1 deposit...")
-				go m.l1Sender.Deposit()
-			} else {
-				m.metrics.AppendLog("[key] deposit not available (no private key or rollup config?)")
-			}
-			return m, nil
-		case "w":
-			if m.l1Sender != nil {
-				m.metrics.AppendLog("[key] triggering L2 withdrawal...")
-				go m.l1Sender.Withdraw()
-			} else {
-				m.metrics.AppendLog("[key] withdrawal not available (no private key or rollup config?)")
-			}
-			return m, nil
-		case "u":
-			if m.l1Sender != nil {
-				m.metrics.AppendLog("[key] triggering USDRIF deposit...")
-				go m.l1Sender.DepositUSDRIF()
-			} else {
-				m.metrics.AppendLog("[key] USDRIF deposit not available (no private key or rollup config?)")
-			}
-			return m, nil
-		case "i":
-			if m.l1Sender != nil {
-				m.metrics.AppendLog("[key] triggering USDRIF withdrawal...")
-				go m.l1Sender.WithdrawUSDRIF()
-			} else {
-				m.metrics.AppendLog("[key] USDRIF withdrawal not available (no private key or rollup config?)")
-			}
-			return m, nil
+		case "d", "w", "u", "i":
+			return m.handleActionKey(msg.String())
 		case "+", "=":
 			step := rateStep(m.trafficRate)
 			m.trafficRate += step
@@ -459,7 +526,43 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.metrics.AppendLog("[key] poll interval -> %s", m.pollInterval)
 			return m, nil
+
+		// Action log scrolling
+		case "pgup":
+			snap := m.metrics.GetSnapshot()
+			maxOffset := len(snap.Log) - logLines
+			if maxOffset < 0 {
+				maxOffset = 0
+			}
+			m.logScrollOffset += logLines
+			if m.logScrollOffset > maxOffset {
+				m.logScrollOffset = maxOffset
+			}
+			return m, nil
+		case "pgdown":
+			m.logScrollOffset -= logLines
+			if m.logScrollOffset < 0 {
+				m.logScrollOffset = 0
+			}
+			return m, nil
 		}
+
+	case l1SenderCreatedMsg:
+		if msg.err != nil {
+			m.metrics.AppendLog("[config] L1 sender creation failed: %v", msg.err)
+		} else {
+			m.l1Sender = msg.sender
+			m.metrics.AppendLog("[config] L1 sender ready")
+		}
+		if msg.retryKey != "" && msg.err == nil {
+			return m, func() tea.Msg {
+				return retryActionMsg{key: msg.retryKey}
+			}
+		}
+		return m, nil
+
+	case retryActionMsg:
+		return m.handleActionKey(msg.key)
 
 	case tickMsg:
 		m.refreshCharts()
@@ -472,6 +575,70 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		})
 	}
 
+	return m, nil
+}
+
+// handleActionKey handles the d/w/u/i action keys. It is called both from the
+// normal key handler and from retryActionMsg after a prompt or async operation.
+func (m Model) handleActionKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "d":
+		if m.l1Sender == nil {
+			if m.cfg.PrivateKey == "" {
+				m.showPrompt("Private Key (hex)", "private_key", "d")
+				return m, nil
+			}
+			m.metrics.AppendLog("[key] deposit not available (rollup config missing?)")
+			return m, nil
+		}
+		m.metrics.AppendLog("[key] triggering L1 deposit...")
+		go m.l1Sender.Deposit()
+		return m, nil
+	case "w":
+		if m.l1Sender == nil {
+			if m.cfg.PrivateKey == "" {
+				m.showPrompt("Private Key (hex)", "private_key", "w")
+				return m, nil
+			}
+			m.metrics.AppendLog("[key] withdrawal not available (rollup config missing?)")
+			return m, nil
+		}
+		m.metrics.AppendLog("[key] triggering L2 withdrawal...")
+		go m.l1Sender.Withdraw()
+		return m, nil
+	case "u":
+		if m.l1Sender == nil {
+			if m.cfg.PrivateKey == "" {
+				m.showPrompt("Private Key (hex)", "private_key", "u")
+				return m, nil
+			}
+			m.metrics.AppendLog("[key] USDRIF deposit not available (rollup config missing?)")
+			return m, nil
+		}
+		if m.cfg.USDRIFTokenL1 == "" {
+			m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", "u")
+			return m, nil
+		}
+		m.metrics.AppendLog("[key] triggering USDRIF deposit...")
+		go m.l1Sender.DepositUSDRIF()
+		return m, nil
+	case "i":
+		if m.l1Sender == nil {
+			if m.cfg.PrivateKey == "" {
+				m.showPrompt("Private Key (hex)", "private_key", "i")
+				return m, nil
+			}
+			m.metrics.AppendLog("[key] USDRIF withdrawal not available (rollup config missing?)")
+			return m, nil
+		}
+		if m.cfg.USDRIFTokenL1 == "" {
+			m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", "i")
+			return m, nil
+		}
+		m.metrics.AppendLog("[key] triggering USDRIF withdrawal...")
+		go m.l1Sender.WithdrawUSDRIF()
+		return m, nil
+	}
 	return m, nil
 }
 
@@ -812,6 +979,14 @@ func (m Model) View() string {
 		footer,
 	)
 
+	if m.promptActive {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderPromptOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+
 	if m.showHelp {
 		return lipgloss.Place(m.width, m.height,
 			lipgloss.Center, lipgloss.Center,
@@ -865,7 +1040,42 @@ func (m Model) renderHelpOverlay() string {
 		"",
 		line(", / .", "Slower / faster poll interval"),
 		"",
+		line("PgUp/PgDn", "Scroll action log up / down"),
+		"",
 		statusStyle.Render("        Press ? or Esc to close"),
+	}, "\n")
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
+
+	return box
+}
+
+// renderPromptOverlay returns a styled prompt box with a text input for missing config values.
+func (m Model) renderPromptOverlay() string {
+	promptTitle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	promptDesc := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	content := strings.Join([]string{
+		promptTitle.Render("Missing Configuration"),
+		"",
+		promptDesc.Render(fmt.Sprintf("Please enter: %s", m.promptLabel)),
+		promptDesc.Render(fmt.Sprintf("(config key: %s)", m.promptField)),
+		"",
+		m.promptInput.View(),
+		"",
+		hintStyle.Render("Enter: save  |  Esc: cancel"),
 	}, "\n")
 
 	box := lipgloss.NewStyle().
@@ -927,15 +1137,21 @@ func renderCostLine(snap Snapshot) string {
 // renderLogPanel renders the action log as a bordered panel.
 func (m Model) renderLogPanel(snap Snapshot, width int) string {
 	entries := snap.Log
+	total := len(entries)
 
-	// Show the most recent entries
-	start := 0
-	if len(entries) > logLines {
-		start = len(entries) - logLines
+	// Compute visible window using scroll offset.
+	// logScrollOffset 0 = pinned to bottom (most recent entries).
+	end := total - m.logScrollOffset
+	if end < 0 {
+		end = 0
+	}
+	start := end - logLines
+	if start < 0 {
+		start = 0
 	}
 
 	var lines []string
-	for _, entry := range entries[start:] {
+	for _, entry := range entries[start:end] {
 		ts := logTimeStyle.Render(entry.Time.Format("15:04:05"))
 		msg := entry.Message
 		// Color errors/warnings
@@ -959,6 +1175,10 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 
 	content := strings.Join(lines, "\n")
 	title := logLabelStyle.Render(" Action Log")
+	// Show scroll indicator when not pinned to the bottom.
+	if m.logScrollOffset > 0 {
+		title += " " + statusStyle.Render(fmt.Sprintf("(+%d)", m.logScrollOffset))
+	}
 	return logBorderStyle.Width(width).Render(title + "\n" + content)
 }
 

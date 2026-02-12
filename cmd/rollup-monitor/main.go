@@ -115,6 +115,9 @@ func run(c *cli.Context) error {
 		return fmt.Errorf("resolve config: %w", err)
 	}
 
+	// Store config path so the TUI can save prompted values back to the TOML file.
+	cfg.ConfigPath = configPath
+
 	// Create metrics store
 	metrics := monitor.NewMetricsStore(cfg.HistorySize)
 
@@ -179,12 +182,12 @@ func run(c *cli.Context) error {
 		}
 	}
 
-	// Create TUI model
-	m := monitor.NewModel(cfg, metrics)
-
-	// Create and attach collector
+	// Create context for background operations
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	// Create TUI model
+	m := monitor.NewModel(ctx, cfg, metrics)
 
 	collector, err := monitor.NewCollector(ctx, cfg, metrics)
 	if err != nil {

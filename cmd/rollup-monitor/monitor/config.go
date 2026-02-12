@@ -47,6 +47,8 @@ type ConfigFile struct {
 
 // Config is the resolved runtime config after merging TOML + CLI flags.
 type Config struct {
+	ConfigPath string // Path to the TOML config file (for saving prompted values back)
+
 	L1RPC      string
 	L2RPC      string
 	NodeRPC    string // op-node RPC for sync status (optimism_syncStatus)
@@ -304,6 +306,92 @@ func LoadL1Contracts(workDir string) (L1Contracts, error) {
 		return nil, fmt.Errorf("parse l1.json: %w", err)
 	}
 	return addrs, nil
+}
+
+// SaveConfigField reads the TOML config file, updates a single field identified by
+// its TOML key (e.g. "usdrif_token_l1"), and writes it back. This allows the TUI
+// to persist values entered via the prompt overlay.
+func SaveConfigField(configPath, key, value string) error {
+	if configPath == "" {
+		return fmt.Errorf("config path not set")
+	}
+
+	file, err := LoadConfigFile(configPath)
+	if err != nil {
+		return fmt.Errorf("load config for save: %w", err)
+	}
+
+	// Map TOML key to the correct struct field.
+	switch key {
+	// [general] section
+	case "l1_rpc":
+		file.General.L1RPC = value
+	case "l2_rpc":
+		file.General.L2RPC = value
+	case "node_rpc":
+		file.General.NodeRPC = value
+	case "workdir":
+		file.General.WorkDir = value
+	case "private_key":
+		file.General.PrivateKey = value
+
+	// [monitor] section
+	case "usdrif_token_l1":
+		file.Monitor.USDRIFTokenL1 = value
+	case "usdrif_token_l2":
+		file.Monitor.USDRIFTokenL2 = value
+	case "bridge_amount_usdrif":
+		file.Monitor.BridgeAmountUSDRIF = value
+	case "bridge_amount_rbtc":
+		file.Monitor.BridgeAmountRBTC = value
+	case "batcher_metrics_url":
+		file.Monitor.BatcherMetricsURL = value
+
+	default:
+		return fmt.Errorf("unknown config key: %s", key)
+	}
+
+	f, err := os.Create(configPath)
+	if err != nil {
+		return fmt.Errorf("create config file: %w", err)
+	}
+	defer f.Close()
+
+	enc := toml.NewEncoder(f)
+	if err := enc.Encode(file); err != nil {
+		return fmt.Errorf("encode config: %w", err)
+	}
+	return nil
+}
+
+// SetConfigValue updates the runtime Config for a given TOML key. Returns true if the
+// key was recognized and updated.
+func (c *Config) SetConfigValue(key, value string) bool {
+	switch key {
+	case "l1_rpc":
+		c.L1RPC = value
+	case "l2_rpc":
+		c.L2RPC = value
+	case "node_rpc":
+		c.NodeRPC = value
+	case "workdir":
+		c.WorkDir = value
+	case "private_key":
+		c.PrivateKey = NormalizePrivateKey(value)
+	case "usdrif_token_l1":
+		c.USDRIFTokenL1 = value
+	case "usdrif_token_l2":
+		c.USDRIFTokenL2 = value
+	case "bridge_amount_usdrif":
+		c.BridgeAmountUSDRIF = value
+	case "bridge_amount_rbtc":
+		c.BridgeAmountRBTC = value
+	case "batcher_metrics_url":
+		c.BatcherMetricsURL = value
+	default:
+		return false
+	}
+	return true
 }
 
 // DefaultConfigFileContent returns TOML content for a new rollup-monitor.toml config file.
