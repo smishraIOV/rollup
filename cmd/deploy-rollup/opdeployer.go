@@ -364,68 +364,6 @@ func WriteOpDeployerFiles(ctx context.Context, cfg *Config, state *DeploymentSta
 	return nil
 }
 
-// RunOpDeployerInspect runs op-deployer inspect commands to generate proper config files
-func RunOpDeployerInspect(ctx context.Context, cfg *Config, logger *StepLogger) error {
-	opDeployerPath := filepath.Join(cfg.OptimismDir(), "op-deployer", "bin", "op-deployer")
-
-	// Check if op-deployer exists
-	if _, err := os.Stat(opDeployerPath); os.IsNotExist(err) {
-		return fmt.Errorf("op-deployer not found at %s - please build it first", opDeployerPath)
-	}
-
-	l2ChainID := fmt.Sprintf("%d", cfg.L2ChainID)
-
-	// Run op-deployer inspect genesis
-	logger.Printf("Running op-deployer inspect genesis...\n")
-	genesisPath := filepath.Join(cfg.WorkDir, "genesis.json")
-	genesisCmd := exec.CommandContext(ctx, opDeployerPath,
-		"inspect", "genesis",
-		"--workdir", cfg.WorkDir,
-		"--outfile", genesisPath,
-		l2ChainID,
-	)
-	genesisCmd.Env = append(os.Environ(), fmt.Sprintf("L1_RPC_URL=%s", cfg.RPCURL))
-	genesisOutput, err := genesisCmd.CombinedOutput()
-	logger.Printf("%s\n", string(genesisOutput))
-	if err != nil {
-		return fmt.Errorf("op-deployer inspect genesis failed: %w\nOutput: %s", err, string(genesisOutput))
-	}
-
-	// Run op-deployer inspect rollup
-	logger.Printf("Running op-deployer inspect rollup...\n")
-	rollupPath := filepath.Join(cfg.WorkDir, "rollup.json")
-	rollupCmd := exec.CommandContext(ctx, opDeployerPath,
-		"inspect", "rollup",
-		"--workdir", cfg.WorkDir,
-		"--outfile", rollupPath,
-		l2ChainID,
-	)
-	rollupCmd.Env = append(os.Environ(), fmt.Sprintf("L1_RPC_URL=%s", cfg.RPCURL))
-	rollupOutput, err := rollupCmd.CombinedOutput()
-	logger.Printf("%s\n", string(rollupOutput))
-	if err != nil {
-		return fmt.Errorf("op-deployer inspect rollup failed: %w\nOutput: %s", err, string(rollupOutput))
-	}
-
-	// Run op-deployer inspect l1 to get the l1.json
-	logger.Printf("Running op-deployer inspect l1...\n")
-	l1Path := filepath.Join(cfg.WorkDir, "l1.json")
-	l1Cmd := exec.CommandContext(ctx, opDeployerPath,
-		"inspect", "l1",
-		"--workdir", cfg.WorkDir,
-		"--outfile", l1Path,
-		l2ChainID,
-	)
-	l1Cmd.Env = append(os.Environ(), fmt.Sprintf("L1_RPC_URL=%s", cfg.RPCURL))
-	l1Output, err := l1Cmd.CombinedOutput()
-	logger.Printf("%s\n", string(l1Output))
-	if err != nil {
-		return fmt.Errorf("op-deployer inspect l1 failed: %w\nOutput: %s", err, string(l1Output))
-	}
-
-	return nil
-}
-
 // getLatestL1Block gets the latest L1 block info for startBlock
 func getLatestL1Block(ctx context.Context, rpcURL string) (*StartBlock, error) {
 	// Use cast to get the latest block

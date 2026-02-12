@@ -748,31 +748,21 @@ func (r *Runner) runL2GenesisScript(ctx context.Context, outputPath string, logg
 	return nil
 }
 
-// generateGenesis generates the genesis.json and rollup.json files using op-deployer inspect
+// generateGenesis generates the genesis.json and rollup.json files
 func (r *Runner) generateGenesis(ctx context.Context, logger *StepLogger) error {
 	logger.Printf("Generating genesis and rollup configuration...\n")
 
-	// First, generate op-deployer compatible state files
+	// Generate op-deployer compatible state files (intent.toml, state.json) as
+	// useful deployment artifacts, but don't fail if this doesn't work.
 	logger.Printf("Generating op-deployer state files...\n")
 	if err := WriteOpDeployerFiles(ctx, r.cfg, r.state); err != nil {
 		logger.Printf("Warning: Failed to generate op-deployer state files: %v\n", err)
-		logger.Printf("Falling back to minimal genesis/rollup generation...\n")
-		return r.generateMinimalGenesis(ctx, logger)
+	} else {
+		logger.Printf("intent.toml and state.json written to: %s\n", r.cfg.WorkDir)
 	}
 
-	logger.Printf("intent.toml and state.json written to: %s\n", r.cfg.WorkDir)
-
-	// Try to run op-deployer inspect commands
-	if err := RunOpDeployerInspect(ctx, r.cfg, logger); err != nil {
-		logger.Printf("Warning: op-deployer inspect failed: %v\n", err)
-		logger.Printf("Falling back to minimal genesis/rollup generation...\n")
-		return r.generateMinimalGenesis(ctx, logger)
-	}
-
-	logger.Printf("Genesis and rollup config generated via op-deployer inspect\n")
-	r.state.GenesisGenerated = true
-
-	return nil
+	// Build genesis.json and rollup.json from the L2 allocs + deployment state
+	return r.generateMinimalGenesis(ctx, logger)
 }
 
 // generateMinimalGenesis creates minimal genesis.json and rollup.json as fallback
