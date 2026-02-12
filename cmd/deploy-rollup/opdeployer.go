@@ -258,7 +258,7 @@ func GenerateOpDeployerState(ctx context.Context, cfg *Config, state *Deployment
 				FaultDisputeGameCannonKonaImpl:     zeroAddress(),
 				PermissionedDisputeGameImpl:        orZero(state.OpChain.PermissionedDisputeGame),
 				DelayedWethPermissionedGameProxy:   orZero(state.OpChain.DelayedWETHPermissionedProxy),
-				DelayedWethPermissionlessGameProxy: zeroAddress(),
+				DelayedWethPermissionlessGameProxy: orZero(state.OpChain.DelayedWETHProxy),
 				AltDAChallengeProxy:                zeroAddress(),
 				AltDAChallengeImpl:                 zeroAddress(),
 				L2OutputOracleProxy:                zeroAddress(),

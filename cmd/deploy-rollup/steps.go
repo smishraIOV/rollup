@@ -559,6 +559,7 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 		FaultDisputeGame:             addresses["FaultDisputeGame"],
 		PermissionedDisputeGame:      addresses["PermissionedDisputeGame"],
 		DelayedWETHPermissionedProxy: addresses["DelayedWETHPermissionedGameProxy"],
+		DelayedWETHProxy:             addresses["DelayedWETHPermissionlessGameProxy"],
 	})
 
 	logger.Printf("\nOP Chain deployment complete!\n")
@@ -654,6 +655,7 @@ func (r *Runner) deployOPChainSplit(ctx context.Context, logger *StepLogger) err
 		FaultDisputeGame:             addresses["FaultDisputeGame"],
 		PermissionedDisputeGame:      addresses["PermissionedDisputeGame"],
 		DelayedWETHPermissionedProxy: addresses["DelayedWETHPermissionedGameProxy"],
+		DelayedWETHProxy:             addresses["DelayedWETHPermissionlessGameProxy"],
 	})
 
 	logger.Printf("\nOP Chain deployment (split mode) complete!\n")
@@ -669,12 +671,12 @@ func (r *Runner) generateL2Allocs(ctx context.Context, logger *StepLogger) error
 
 	allocsPath := filepath.Join(r.cfg.WorkDir, "l2-allocs.json")
 
-	// Try to run L2Genesis script to generate proper allocs
+	// Run the L2Genesis script — this MUST succeed for a functional rollup.
+	// The script sets up L2 predeploys with the correct L1 contract addresses
+	// (CrossDomainMessenger, StandardBridge, etc.) baked into the genesis state.
 	err := r.runL2GenesisScript(ctx, allocsPath, logger)
 	if err != nil {
-		logger.Printf("Warning: L2Genesis script failed: %v\n", err)
-		logger.Printf("Using embedded L2 predeploy allocs (standard OP Stack state)...\n")
-		return r.useEmbeddedL2Allocs(allocsPath, logger)
+		return fmt.Errorf("L2 genesis allocs generation failed (deployment cannot continue): %w", err)
 	}
 
 	r.state.L2AllocsGenerated = true
@@ -742,21 +744,6 @@ func (r *Runner) runL2GenesisScript(ctx context.Context, outputPath string, logg
 	if _, err := os.Stat(outputPath); os.IsNotExist(err) {
 		return fmt.Errorf("state dump file was not created at %s", outputPath)
 	}
-
-	return nil
-}
-
-// useEmbeddedL2Allocs writes the embedded L2 predeploy allocations to a file
-// These are the standard OP Stack L2 predeploys that work with any chain ID
-func (r *Runner) useEmbeddedL2Allocs(allocsPath string, logger *StepLogger) error {
-	logger.Printf("Writing embedded L2 predeploy allocs...\n")
-
-	if err := WriteL2PredeployAllocs(allocsPath); err != nil {
-		return fmt.Errorf("failed to write embedded L2 allocs: %w", err)
-	}
-
-	r.state.L2AllocsGenerated = true
-	logger.Printf("Embedded L2 allocs (2341 accounts) written to: %s\n", allocsPath)
 
 	return nil
 }
