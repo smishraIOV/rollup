@@ -80,6 +80,13 @@ func main() {
 
 func run(c *cli.Context) error {
 	configPath := c.String("config")
+	workdir := c.String("workdir")
+
+	// If --workdir is given but --config was not explicitly set,
+	// look for the config inside the workdir.
+	if workdir != "" && !c.IsSet("config") {
+		configPath = filepath.Join(workdir, "rollup-monitor.toml")
+	}
 
 	// Create default config file if it doesn't exist
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
@@ -103,7 +110,7 @@ func run(c *cli.Context) error {
 
 	// Resolve config with CLI overrides
 	pk := strings.TrimSpace(strings.TrimPrefix(c.String("private-key"), "0x"))
-	cfg, err := monitor.ResolveConfig(file, c.String("l1-rpc"), c.String("l2-rpc"), c.String("node-rpc"), c.String("workdir"), pk, c.String("load-stats"), c.Int("history-blocks"))
+	cfg, err := monitor.ResolveConfig(file, c.String("l1-rpc"), c.String("l2-rpc"), c.String("node-rpc"), workdir, pk, c.String("load-stats"), c.Int("history-blocks"))
 	if err != nil {
 		return fmt.Errorf("resolve config: %w", err)
 	}
@@ -111,11 +118,15 @@ func run(c *cli.Context) error {
 	// Create metrics store
 	metrics := monitor.NewMetricsStore(cfg.HistorySize)
 
-	// Open log file for persistent logging
-	logPath := "rollup-monitor.log"
+	// Open log file for persistent logging under <workdir>/logs/
+	logDir := "."
 	if cfg.WorkDir != "" {
-		logPath = filepath.Join(cfg.WorkDir, "rollup-monitor.log")
+		logDir = filepath.Join(cfg.WorkDir, "logs")
+		if err := os.MkdirAll(logDir, 0755); err != nil {
+			return fmt.Errorf("create logs dir: %w", err)
+		}
 	}
+	logPath := filepath.Join(logDir, "rollup-monitor.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: could not open log file %s: %v\n", logPath, err)
@@ -125,11 +136,8 @@ func run(c *cli.Context) error {
 		metrics.AppendLog("--- rollup-monitor started (L1=%s L2=%s workdir=%s) ---", redact.URL(cfg.L1RPC), redact.URL(cfg.L2RPC), cfg.WorkDir)
 	}
 
-	// Determine stats CSV path
-	statsPath := "rollup-monitor-stats.csv"
-	if cfg.WorkDir != "" {
-		statsPath = filepath.Join(cfg.WorkDir, "rollup-monitor-stats.csv")
-	}
+	// Determine stats CSV path (also under <workdir>/logs/)
+	statsPath := filepath.Join(logDir, "rollup-monitor-stats.csv")
 
 	// Load historical data from CSV if available
 	var csvLastL2, csvLastL1 uint64

@@ -307,8 +307,11 @@ func LoadL1Contracts(workDir string) (L1Contracts, error) {
 }
 
 // DefaultConfigFileContent returns TOML content for a new rollup-monitor.toml config file.
+// The config is expected to live inside the deployment workdir (e.g. 31_12_02_2026_93115/).
 func DefaultConfigFileContent() string {
 	return `# rollup-monitor configuration
+# This file lives inside the deployment workdir alongside rollup.json and l1.json.
+# Run with: rollup-monitor --workdir <this_directory>
 
 [general]
 # L1 RPC URL (e.g. RSK testnet)
@@ -317,8 +320,6 @@ l1_rpc = "https://public-node.testnet.rsk.co"
 l2_rpc = "http://127.0.0.1:8545"
 # op-node RPC URL for sync status (safe/unsafe head tracking)
 node_rpc = "http://127.0.0.1:9545"
-# Working directory containing rollup.json and l1.json
-workdir = ""
 # Private key (hex) for sending txs; or set env ROLLUP_STATS_PRIVATE_KEY
 private_key = ""
 
