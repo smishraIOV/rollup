@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -141,6 +142,10 @@ type Model struct {
 	promptField    string          // TOML key, e.g. "usdrif_token_l1"
 	promptInput    textinput.Model // text input component
 	promptRetryKey string          // original key to re-process after prompt completes
+
+	// Vim-like command mode (activated by pressing ':')
+	cmdMode  bool
+	cmdInput textinput.Model
 
 	// Whether the initial auto-zoom to fit historical data has been applied.
 	initialZoomApplied bool
@@ -360,6 +365,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// When command mode is active, route keys to the command input.
+		if m.cmdMode {
+			switch msg.Type {
+			case tea.KeyEnter:
+				input := m.cmdInput.Value()
+				m.cmdMode = false
+				return m.executeCommand(input)
+			case tea.KeyEsc:
+				m.cmdMode = false
+				return m, nil
+			default:
+				if msg.String() == "ctrl+c" {
+					return m, tea.Quit
+				}
+				var cmd tea.Cmd
+				m.cmdInput, cmd = m.cmdInput.Update(msg)
+				return m, cmd
+			}
+		}
+
 		// When help overlay is visible, only allow dismissing it or quitting.
 		if m.showHelp {
 			switch msg.String() {
@@ -379,91 +404,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "?":
 			m.showHelp = true
 			return m, nil
-		case "t":
-			m.trafficOn = !m.trafficOn
-			if m.trafficSim != nil {
-				if m.trafficOn {
-					m.trafficSim.SetNumAccounts(m.trafficAccounts)
-					m.metrics.AppendLog("[key] starting traffic at %.0f tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
-					m.metrics.SetTrafficContext(m.trafficContextStr())
-					m.trafficSim.Start(m.trafficRate)
-				} else {
-					m.metrics.AppendLog("[key] stopping traffic")
-					m.metrics.SetTrafficContext("traffic OFF")
-					m.trafficSim.Stop()
-				}
-			} else {
-				m.metrics.AppendLog("[key] traffic simulator not available (no private key?)")
-			}
-			return m, nil
-		case "g":
-			if m.trafficSim != nil {
-				cur := m.trafficSim.GasMultiplier()
-				next := cur * 1.5
-				m.trafficSim.SetGasMultiplier(next)
-				if m.trafficGasPaused {
-					m.trafficSim.ResumeFromGasPause()
-					m.trafficGasPaused = false
-					m.metrics.AppendLog("[key] bumped gas multiplier to %.1fx, resuming traffic", next)
-					m.metrics.SetTrafficContext(m.trafficContextStr())
-				} else {
-					m.metrics.AppendLog("[key] gas multiplier -> %.1fx", next)
-				}
-			} else {
-				m.metrics.AppendLog("[key] traffic simulator not available (no private key?)")
-			}
-			return m, nil
-		case "d", "w", "u", "i":
-			return m.handleActionKey(msg.String())
-		case "+", "=":
-			step := rateStep(m.trafficRate)
-			m.trafficRate += step
-			maxRate := m.maxTrafficRate()
-			if m.trafficRate > maxRate {
-				m.trafficRate = maxRate
-			}
-			if m.trafficOn && m.trafficSim != nil {
-				m.trafficSim.SetRate(m.trafficRate)
-				m.metrics.SetTrafficContext(m.trafficContextStr())
-			}
-			m.metrics.AppendLog("[key] traffic rate -> %.0f tx/s", m.trafficRate)
-			return m, nil
-		case "-":
-			step := rateStep(m.trafficRate)
-			m.trafficRate -= step
-			if m.trafficRate < 0 {
-				m.trafficRate = 0
-			}
-			if m.trafficOn && m.trafficSim != nil {
-				m.trafficSim.SetRate(m.trafficRate)
-				m.metrics.SetTrafficContext(m.trafficContextStr())
-			}
-			m.metrics.AppendLog("[key] traffic rate -> %.0f tx/s", m.trafficRate)
-			return m, nil
-		case "]":
-			step := int(rateStep(float64(m.trafficAccounts)))
-			m.trafficAccounts += step
-			if m.trafficSim != nil {
-				m.trafficSim.SetNumAccounts(m.trafficAccounts)
-			}
-			m.metrics.AppendLog("[key] traffic accounts -> %d", m.trafficAccounts)
-			if m.trafficOn {
-				m.metrics.SetTrafficContext(m.trafficContextStr())
-			}
-			return m, nil
-		case "[":
-			step := int(rateStep(float64(m.trafficAccounts)))
-			m.trafficAccounts -= step
-			if m.trafficAccounts < 1 {
-				m.trafficAccounts = 1
-			}
-			if m.trafficSim != nil {
-				m.trafficSim.SetNumAccounts(m.trafficAccounts)
-			}
-			m.metrics.AppendLog("[key] traffic accounts -> %d", m.trafficAccounts)
-			if m.trafficOn {
-				m.metrics.SetTrafficContext(m.trafficContextStr())
-			}
+		case ":":
+			ti := textinput.New()
+			ti.Focus()
+			ti.CharLimit = 256
+			ti.Width = m.width - 4
+			m.cmdMode = true
+			m.cmdInput = ti
 			return m, nil
 
 		// Chart selection
@@ -506,27 +453,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 
-		// Reset zoom on selected chart
-		case "r":
-			m.chartScales[m.selectedChart] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
-			return m, nil
-
-		// Refresh speed: . = faster, , = slower
-		case ".":
-			m.pollInterval /= 2
-			if m.pollInterval < 500*time.Millisecond {
-				m.pollInterval = 500 * time.Millisecond
-			}
-			m.metrics.AppendLog("[key] poll interval -> %s", m.pollInterval)
-			return m, nil
-		case ",":
-			m.pollInterval *= 2
-			if m.pollInterval > 30*time.Second {
-				m.pollInterval = 30 * time.Second
-			}
-			m.metrics.AppendLog("[key] poll interval -> %s", m.pollInterval)
-			return m, nil
-
 		// Action log scrolling
 		case "pgup":
 			snap := m.metrics.GetSnapshot()
@@ -562,7 +488,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case retryActionMsg:
-		return m.handleActionKey(msg.key)
+		return m.executeCommand(msg.key)
 
 	case tickMsg:
 		m.refreshCharts()
@@ -578,67 +504,301 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handleActionKey handles the d/w/u/i action keys. It is called both from the
-// normal key handler and from retryActionMsg after a prompt or async operation.
-func (m Model) handleActionKey(key string) (tea.Model, tea.Cmd) {
-	switch key {
-	case "d":
-		if m.l1Sender == nil {
-			if m.cfg.PrivateKey == "" {
-				m.showPrompt("Private Key (hex)", "private_key", "d")
-				return m, nil
-			}
-			m.metrics.AppendLog("[key] deposit not available (rollup config missing?)")
-			return m, nil
-		}
-		m.metrics.AppendLog("[key] triggering L1 deposit...")
-		go m.l1Sender.Deposit()
-		return m, nil
-	case "w":
-		if m.l1Sender == nil {
-			if m.cfg.PrivateKey == "" {
-				m.showPrompt("Private Key (hex)", "private_key", "w")
-				return m, nil
-			}
-			m.metrics.AppendLog("[key] withdrawal not available (rollup config missing?)")
-			return m, nil
-		}
-		m.metrics.AppendLog("[key] triggering L2 withdrawal...")
-		go m.l1Sender.Withdraw()
-		return m, nil
-	case "u":
-		if m.l1Sender == nil {
-			if m.cfg.PrivateKey == "" {
-				m.showPrompt("Private Key (hex)", "private_key", "u")
-				return m, nil
-			}
-			m.metrics.AppendLog("[key] USDRIF deposit not available (rollup config missing?)")
-			return m, nil
-		}
-		if m.cfg.USDRIFTokenL1 == "" {
-			m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", "u")
-			return m, nil
-		}
-		m.metrics.AppendLog("[key] triggering USDRIF deposit...")
-		go m.l1Sender.DepositUSDRIF()
-		return m, nil
-	case "i":
-		if m.l1Sender == nil {
-			if m.cfg.PrivateKey == "" {
-				m.showPrompt("Private Key (hex)", "private_key", "i")
-				return m, nil
-			}
-			m.metrics.AppendLog("[key] USDRIF withdrawal not available (rollup config missing?)")
-			return m, nil
-		}
-		if m.cfg.USDRIFTokenL1 == "" {
-			m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", "i")
-			return m, nil
-		}
-		m.metrics.AppendLog("[key] triggering USDRIF withdrawal...")
-		go m.l1Sender.WithdrawUSDRIF()
+// executeCommand parses and dispatches a vim-style command string.
+// It is called from the command bar (Enter) and from retryActionMsg after a
+// prompt or async operation completes.
+func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
+	parts := strings.Fields(strings.TrimSpace(input))
+	if len(parts) == 0 {
 		return m, nil
 	}
+	verb := strings.ToLower(parts[0])
+	args := parts[1:]
+
+	switch verb {
+
+	// --- Bridge commands ---
+
+	case "deposit":
+		if len(args) == 0 {
+			m.metrics.AppendLog("[cmd] usage: deposit rbtc|usdrif")
+			return m, nil
+		}
+		switch strings.ToLower(args[0]) {
+		case "rbtc":
+			return m.cmdDepositRBTC(input)
+		case "usdrif":
+			return m.cmdDepositUSDRIF(input)
+		default:
+			m.metrics.AppendLog("[cmd] unknown asset %q — use rbtc or usdrif", args[0])
+			return m, nil
+		}
+
+	case "withdraw":
+		if len(args) == 0 {
+			m.metrics.AppendLog("[cmd] usage: withdraw rbtc|usdrif")
+			return m, nil
+		}
+		switch strings.ToLower(args[0]) {
+		case "rbtc":
+			return m.cmdWithdrawRBTC(input)
+		case "usdrif":
+			return m.cmdWithdrawUSDRIF(input)
+		default:
+			m.metrics.AppendLog("[cmd] unknown asset %q — use rbtc or usdrif", args[0])
+			return m, nil
+		}
+
+	// --- Traffic commands ---
+
+	case "traffic":
+		if len(args) == 0 {
+			m.metrics.AppendLog("[cmd] usage: traffic on|off|toggle|rate <N>|accounts <N>")
+			return m, nil
+		}
+		sub := strings.ToLower(args[0])
+		switch sub {
+		case "on":
+			m.trafficOn = true
+			if m.trafficSim != nil {
+				m.trafficSim.SetNumAccounts(m.trafficAccounts)
+				m.metrics.AppendLog("[cmd] starting traffic at %.0f tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
+				m.metrics.SetTrafficContext(m.trafficContextStr())
+				m.trafficSim.Start(m.trafficRate)
+			} else {
+				m.metrics.AppendLog("[cmd] traffic simulator not available (no private key?)")
+			}
+			return m, nil
+		case "off":
+			m.trafficOn = false
+			if m.trafficSim != nil {
+				m.metrics.AppendLog("[cmd] stopping traffic")
+				m.metrics.SetTrafficContext("traffic OFF")
+				m.trafficSim.Stop()
+			}
+			return m, nil
+		case "toggle":
+			m.trafficOn = !m.trafficOn
+			if m.trafficSim != nil {
+				if m.trafficOn {
+					m.trafficSim.SetNumAccounts(m.trafficAccounts)
+					m.metrics.AppendLog("[cmd] starting traffic at %.0f tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
+					m.metrics.SetTrafficContext(m.trafficContextStr())
+					m.trafficSim.Start(m.trafficRate)
+				} else {
+					m.metrics.AppendLog("[cmd] stopping traffic")
+					m.metrics.SetTrafficContext("traffic OFF")
+					m.trafficSim.Stop()
+				}
+			} else {
+				m.metrics.AppendLog("[cmd] traffic simulator not available (no private key?)")
+			}
+			return m, nil
+		case "rate":
+			if len(args) < 2 {
+				m.metrics.AppendLog("[cmd] usage: traffic rate <N>")
+				return m, nil
+			}
+			rate, err := strconv.ParseFloat(args[1], 64)
+			if err != nil {
+				m.metrics.AppendLog("[cmd] invalid rate %q: %v", args[1], err)
+				return m, nil
+			}
+			if rate < 0 {
+				rate = 0
+			}
+			maxRate := m.maxTrafficRate()
+			if rate > maxRate {
+				rate = maxRate
+			}
+			m.trafficRate = rate
+			if m.trafficOn && m.trafficSim != nil {
+				m.trafficSim.SetRate(m.trafficRate)
+				m.metrics.SetTrafficContext(m.trafficContextStr())
+			}
+			m.metrics.AppendLog("[cmd] traffic rate -> %.0f tx/s", m.trafficRate)
+			return m, nil
+		case "accounts":
+			if len(args) < 2 {
+				m.metrics.AppendLog("[cmd] usage: traffic accounts <N>")
+				return m, nil
+			}
+			n, err := strconv.Atoi(args[1])
+			if err != nil {
+				m.metrics.AppendLog("[cmd] invalid count %q: %v", args[1], err)
+				return m, nil
+			}
+			if n < 1 {
+				n = 1
+			}
+			m.trafficAccounts = n
+			if m.trafficSim != nil {
+				m.trafficSim.SetNumAccounts(m.trafficAccounts)
+			}
+			m.metrics.AppendLog("[cmd] traffic accounts -> %d", m.trafficAccounts)
+			if m.trafficOn {
+				m.metrics.SetTrafficContext(m.trafficContextStr())
+			}
+			return m, nil
+		default:
+			m.metrics.AppendLog("[cmd] unknown traffic subcommand %q", sub)
+			return m, nil
+		}
+
+	// --- Gas commands ---
+
+	case "gas":
+		if len(args) == 0 || strings.ToLower(args[0]) != "bump" {
+			m.metrics.AppendLog("[cmd] usage: gas bump")
+			return m, nil
+		}
+		if m.trafficSim != nil {
+			cur := m.trafficSim.GasMultiplier()
+			next := cur * 1.5
+			m.trafficSim.SetGasMultiplier(next)
+			if m.trafficGasPaused {
+				m.trafficSim.ResumeFromGasPause()
+				m.trafficGasPaused = false
+				m.metrics.AppendLog("[cmd] bumped gas multiplier to %.1fx, resuming traffic", next)
+				m.metrics.SetTrafficContext(m.trafficContextStr())
+			} else {
+				m.metrics.AppendLog("[cmd] gas multiplier -> %.1fx", next)
+			}
+		} else {
+			m.metrics.AppendLog("[cmd] traffic simulator not available (no private key?)")
+		}
+		return m, nil
+
+	// --- Poll interval ---
+
+	case "poll":
+		if len(args) == 0 {
+			m.metrics.AppendLog("[cmd] usage: poll <duration>  (e.g. 2s, 500ms)")
+			return m, nil
+		}
+		d, err := time.ParseDuration(args[0])
+		if err != nil {
+			m.metrics.AppendLog("[cmd] invalid duration %q: %v", args[0], err)
+			return m, nil
+		}
+		if d < 500*time.Millisecond {
+			d = 500 * time.Millisecond
+		}
+		if d > 30*time.Second {
+			d = 30 * time.Second
+		}
+		m.pollInterval = d
+		m.metrics.AppendLog("[cmd] poll interval -> %s", m.pollInterval)
+		return m, nil
+
+	// --- Zoom ---
+
+	case "zoom":
+		if len(args) == 0 || strings.ToLower(args[0]) != "reset" {
+			m.metrics.AppendLog("[cmd] usage: zoom reset")
+			return m, nil
+		}
+		m.chartScales[m.selectedChart] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
+		m.metrics.AppendLog("[cmd] reset zoom on chart %d", m.selectedChart)
+		return m, nil
+
+	// --- Config ---
+
+	case "set":
+		if len(args) < 2 {
+			m.metrics.AppendLog("[cmd] usage: set <key> <value>")
+			return m, nil
+		}
+		field := args[0]
+		value := strings.Join(args[1:], " ")
+		m.cfg.SetConfigValue(field, value)
+		if err := SaveConfigField(m.cfg.ConfigPath, field, value); err != nil {
+			m.metrics.AppendLog("[cmd] save error: %v", err)
+		} else {
+			m.metrics.AppendLog("[cmd] saved %s to config", field)
+		}
+		return m, nil
+
+	// --- Help / Quit ---
+
+	case "help":
+		m.showHelp = true
+		return m, nil
+
+	case "quit", "q":
+		return m, tea.Quit
+
+	default:
+		m.metrics.AppendLog("[cmd] unknown command: %s", verb)
+		return m, nil
+	}
+}
+
+// cmdDepositRBTC triggers an L1 RBTC deposit, prompting for config if needed.
+func (m Model) cmdDepositRBTC(retryCmd string) (tea.Model, tea.Cmd) {
+	if m.l1Sender == nil {
+		if m.cfg.PrivateKey == "" {
+			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
+			return m, nil
+		}
+		m.metrics.AppendLog("[cmd] deposit not available (rollup config missing?)")
+		return m, nil
+	}
+	m.metrics.AppendLog("[cmd] triggering L1 deposit...")
+	go m.l1Sender.Deposit()
+	return m, nil
+}
+
+// cmdWithdrawRBTC triggers an L2 RBTC withdrawal, prompting for config if needed.
+func (m Model) cmdWithdrawRBTC(retryCmd string) (tea.Model, tea.Cmd) {
+	if m.l1Sender == nil {
+		if m.cfg.PrivateKey == "" {
+			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
+			return m, nil
+		}
+		m.metrics.AppendLog("[cmd] withdrawal not available (rollup config missing?)")
+		return m, nil
+	}
+	m.metrics.AppendLog("[cmd] triggering L2 withdrawal...")
+	go m.l1Sender.Withdraw()
+	return m, nil
+}
+
+// cmdDepositUSDRIF triggers a USDRIF deposit, prompting for config if needed.
+func (m Model) cmdDepositUSDRIF(retryCmd string) (tea.Model, tea.Cmd) {
+	if m.l1Sender == nil {
+		if m.cfg.PrivateKey == "" {
+			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
+			return m, nil
+		}
+		m.metrics.AppendLog("[cmd] USDRIF deposit not available (rollup config missing?)")
+		return m, nil
+	}
+	if m.cfg.USDRIFTokenL1 == "" {
+		m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", retryCmd)
+		return m, nil
+	}
+	m.metrics.AppendLog("[cmd] triggering USDRIF deposit...")
+	go m.l1Sender.DepositUSDRIF()
+	return m, nil
+}
+
+// cmdWithdrawUSDRIF triggers a USDRIF withdrawal, prompting for config if needed.
+func (m Model) cmdWithdrawUSDRIF(retryCmd string) (tea.Model, tea.Cmd) {
+	if m.l1Sender == nil {
+		if m.cfg.PrivateKey == "" {
+			m.showPrompt("Private Key (hex)", "private_key", retryCmd)
+			return m, nil
+		}
+		m.metrics.AppendLog("[cmd] USDRIF withdrawal not available (rollup config missing?)")
+		return m, nil
+	}
+	if m.cfg.USDRIFTokenL1 == "" {
+		m.showPrompt("USDRIF L1 Token Address", "usdrif_token_l1", retryCmd)
+		return m, nil
+	}
+	m.metrics.AppendLog("[cmd] triggering USDRIF withdrawal...")
+	go m.l1Sender.WithdrawUSDRIF()
 	return m, nil
 }
 
@@ -951,23 +1111,29 @@ func (m Model) View() string {
 	// Action Log panel: show last N log entries
 	logPanel := m.renderLogPanel(snap, cw*2+6)
 
-	// Footer: status bar
-	trafficStr := "OFF"
-	if m.trafficGasPaused {
-		trafficStr = "PAUSED (pool full) — g: bump gas, t: stop"
-	} else if m.trafficOn && m.trafficSim != nil {
-		target, ready := m.trafficSim.NumAccounts()
-		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d/%d accts)", m.trafficRate, ready, target)
-		if mul := m.trafficSim.GasMultiplier(); mul > 1.0 {
-			trafficStr += fmt.Sprintf(" gas: %.1fx", mul)
+	// Footer: status bar or command input
+	var footer string
+	if m.cmdMode {
+		cmdStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("205"))
+		footer = cmdStyle.Render(":") + m.cmdInput.View()
+	} else {
+		trafficStr := "OFF"
+		if m.trafficGasPaused {
+			trafficStr = "PAUSED (pool full) — :gas bump / :traffic off"
+		} else if m.trafficOn && m.trafficSim != nil {
+			target, ready := m.trafficSim.NumAccounts()
+			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d/%d accts)", m.trafficRate, ready, target)
+			if mul := m.trafficSim.GasMultiplier(); mul > 1.0 {
+				trafficStr += fmt.Sprintf(" gas: %.1fx", mul)
+			}
+		} else if m.trafficOn {
+			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 		}
-	} else if m.trafficOn {
-		trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
+		footer = statusStyle.Render(fmt.Sprintf(
+			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  ?: help  q: quit",
+			snap.Status, trafficStr, m.pollInterval,
+		))
 	}
-	footer := statusStyle.Render(fmt.Sprintf(
-		"%s  |  Traffic: %s  |  Poll: %s  |  ?: help  q: quit",
-		snap.Status, trafficStr, m.pollInterval,
-	))
 
 	base := lipgloss.JoinVertical(lipgloss.Left,
 		header,
@@ -998,12 +1164,17 @@ func (m Model) View() string {
 	return base
 }
 
-// renderHelpOverlay returns a styled help box listing all keybindings.
+// renderHelpOverlay returns a styled help box listing all commands and keybindings.
 func (m Model) renderHelpOverlay() string {
 	helpTitle := lipgloss.NewStyle().
 		Bold(true).
 		Foreground(lipgloss.Color("205")).
 		Align(lipgloss.Center)
+
+	helpCmd := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("99")).
+		Width(26)
 
 	helpKey := lipgloss.NewStyle().
 		Bold(true).
@@ -1013,34 +1184,48 @@ func (m Model) renderHelpOverlay() string {
 	helpDesc := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("252"))
 
-	line := func(key, desc string) string {
-		return helpKey.Render(key) + helpDesc.Render(desc)
+	sectionTitle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("214"))
+
+	cmd := func(command, desc string) string {
+		return helpCmd.Render(command) + helpDesc.Render(desc)
+	}
+
+	key := func(k, desc string) string {
+		return helpKey.Render(k) + helpDesc.Render(desc)
 	}
 
 	content := strings.Join([]string{
 		helpTitle.Render("Rollup Monitor Help"),
 		"",
-		line("?", "Toggle this help"),
-		line("q / Ctrl+C", "Quit"),
+		sectionTitle.Render("Commands (press : then type)"),
 		"",
-		line("t", "Toggle traffic on/off"),
-		line("+ / -", "Increase / decrease traffic rate"),
-		line("[ / ]", "Decrease / increase sender accounts"),
-		line("g", "Bump gas price multiplier (1.5x)"),
+		cmd(":deposit rbtc", "Trigger L1 RBTC deposit"),
+		cmd(":deposit usdrif", "Trigger USDRIF deposit"),
+		cmd(":withdraw rbtc", "Trigger L2 RBTC withdrawal"),
+		cmd(":withdraw usdrif", "Trigger USDRIF withdrawal"),
 		"",
-		line("d", "Trigger L1 deposit (RBTC)"),
-		line("w", "Trigger L2 withdrawal (RBTC)"),
-		line("u", "Trigger USDRIF deposit"),
-		line("i", "Trigger USDRIF withdrawal"),
+		cmd(":traffic on|off|toggle", "Control traffic simulator"),
+		cmd(":traffic rate <N>", "Set traffic rate (tx/s)"),
+		cmd(":traffic accounts <N>", "Set sender account count"),
+		cmd(":gas bump", "Bump gas multiplier (1.5x)"),
 		"",
-		line("Tab/S-Tab", "Select chart panel"),
-		line("Up / Down", "Zoom Y-axis in / out"),
-		line("Left/Right", "Zoom time window in / out"),
-		line("r", "Reset zoom on selected chart"),
+		cmd(":poll <duration>", "Set poll interval (e.g. 2s)"),
+		cmd(":zoom reset", "Reset zoom on selected chart"),
+		cmd(":set <key> <value>", "Set a config value"),
+		cmd(":help", "Show this help"),
+		cmd(":quit", "Quit"),
 		"",
-		line(", / .", "Slower / faster poll interval"),
+		sectionTitle.Render("Keybindings"),
 		"",
-		line("PgUp/PgDn", "Scroll action log up / down"),
+		key(":", "Enter command mode"),
+		key("?", "Toggle this help"),
+		key("q / Ctrl+C", "Quit"),
+		key("Tab/S-Tab", "Select chart panel"),
+		key("Up / Down", "Zoom Y-axis in / out"),
+		key("Left/Right", "Zoom time window in / out"),
+		key("PgUp/PgDn", "Scroll action log up / down"),
 		"",
 		statusStyle.Render("        Press ? or Esc to close"),
 	}, "\n")
@@ -1129,7 +1314,7 @@ func renderCostLine(snap Snapshot) string {
 	}
 
 	if len(parts) == 0 {
-		return costStyle.Render("Costs: (run d/w/u/i to measure bridge/exit costs)")
+		return costStyle.Render("Costs: (run :deposit/:withdraw to measure bridge/exit costs)")
 	}
 	return strings.Join(parts, "  |  ")
 }
@@ -1165,7 +1350,7 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 	}
 
 	if len(lines) == 0 {
-		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press t/d/w/u/i to interact)"))
+		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press : to enter a command)"))
 	}
 
 	// Pad to logLines for stable layout
