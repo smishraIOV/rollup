@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -640,10 +641,11 @@ const faultDisputeGameABI = `[
 ]`
 
 // DepositUSDRIF performs an ERC20 deposit of USDRIF from L1 to L2 via L1StandardBridge.
-// Flow: approve L1StandardBridge to spend USDRIF, then call depositERC20.
+// Flow: ensure L2 token exists (auto-deploy via factory if needed), approve L1StandardBridge
+// to spend USDRIF, then call depositERC20.
 func (s *L1Sender) DepositUSDRIF() {
-	if s.cfg.USDRIFTokenL1 == "" || s.cfg.USDRIFTokenL2 == "" {
-		s.metrics.AppendLog("[usdrif] USDRIF token addresses not configured")
+	if s.cfg.USDRIFTokenL1 == "" {
+		s.metrics.AppendLog("[usdrif] USDRIF L1 token address not configured (usdrif_token_l1)")
 		return
 	}
 
@@ -660,7 +662,13 @@ func (s *L1Sender) DepositUSDRIF() {
 	}
 	from := crypto.PubkeyToAddress(pk.PublicKey)
 	l1Token := common.HexToAddress(s.cfg.USDRIFTokenL1)
-	l2Token := common.HexToAddress(s.cfg.USDRIFTokenL2)
+
+	// Auto-deploy L2 USDRIF token via OptimismMintableERC20Factory if needed
+	l2Token, err := s.ensureUSDRIFL2Token(from, l1Token)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] L2 token deploy failed: %v", err)
+		return
+	}
 
 	// Parse bridge amount (USDRIF has 18 decimals like RBTC)
 	amount := parseBridgeAmount(s.cfg.BridgeAmountUSDRIF)
@@ -750,7 +758,22 @@ func (s *L1Sender) DepositUSDRIF() {
 		return
 	}
 
-	depositTx := types.NewTransaction(nonce, bridgeAddr, big.NewInt(0), 300_000, gasPrice, depositData)
+	// Estimate gas for depositERC20 since the call traverses multiple proxy layers
+	estimatedGas, estErr := s.l1.EstimateGas(s.ctx, ethereum.CallMsg{
+		From:     from,
+		To:       &bridgeAddr,
+		GasPrice: gasPrice,
+		Data:     depositData,
+	})
+	gasLimit := uint64(2_000_000) // fallback
+	if estErr != nil {
+		s.metrics.AppendLog("[usdrif] gas estimate failed (%v), using fallback %d", estErr, gasLimit)
+	} else {
+		gasLimit = estimatedGas * 130 / 100 // 30% buffer
+		s.metrics.AppendLog("[usdrif] estimated gas: %d, using limit: %d", estimatedGas, gasLimit)
+	}
+
+	depositTx := types.NewTransaction(nonce, bridgeAddr, big.NewInt(0), gasLimit, gasPrice, depositData)
 	signedDeposit, err := types.SignTx(depositTx, types.NewEIP155Signer(l1ChainID), pk)
 	if err != nil {
 		s.metrics.AppendLog("[usdrif] sign deposit: %v", err)
@@ -766,7 +789,23 @@ func (s *L1Sender) DepositUSDRIF() {
 		return
 	}
 	if depositReceipt.Status != types.ReceiptStatusSuccessful {
-		s.metrics.AppendLog("[usdrif] deposit REVERTED at L1 #%d", depositReceipt.BlockNumber.Uint64())
+		// Log full TX hash and gas info for debugging
+		s.metrics.AppendLog("[usdrif] deposit REVERTED at L1 #%d gasUsed=%d/%d tx=%s",
+			depositReceipt.BlockNumber.Uint64(), depositReceipt.GasUsed, depositTx.Gas(), signedDeposit.Hash().Hex())
+		// Try to replay the call to get the revert reason
+		callMsg := ethereum.CallMsg{
+			From:     from,
+			To:       &bridgeAddr,
+			Gas:      depositTx.Gas(),
+			GasPrice: gasPrice,
+			Data:     depositData,
+		}
+		_, callErr := s.l1.CallContract(s.ctx, callMsg, depositReceipt.BlockNumber)
+		if callErr != nil {
+			s.metrics.AppendLog("[usdrif] revert reason: %v", callErr)
+		} else {
+			s.metrics.AppendLog("[usdrif] replay via eth_call succeeded (no revert reason available)")
+		}
 		return
 	}
 	depositCost := receiptGasCost(depositReceipt)
@@ -783,8 +822,8 @@ func (s *L1Sender) DepositUSDRIF() {
 // 1. On L2: call L2StandardBridge.withdraw(l2Token, amount, minGasLimit, extraData)
 // 2-6. Same as RBTC withdrawal (wait for game, prove, resolve, challenge, finalize).
 func (s *L1Sender) WithdrawUSDRIF() {
-	if s.cfg.USDRIFTokenL2 == "" {
-		s.metrics.AppendLog("[usdrif-withdraw] USDRIF L2 token address not configured")
+	if s.cfg.USDRIFTokenL1 == "" {
+		s.metrics.AppendLog("[usdrif-withdraw] USDRIF L1 token address not configured")
 		return
 	}
 
@@ -795,7 +834,14 @@ func (s *L1Sender) WithdrawUSDRIF() {
 	}
 
 	from := crypto.PubkeyToAddress(pk.PublicKey)
-	l2Token := common.HexToAddress(s.cfg.USDRIFTokenL2)
+	l1Token := common.HexToAddress(s.cfg.USDRIFTokenL1)
+
+	// Ensure L2 token exists (auto-deploy if needed)
+	l2Token, err := s.ensureUSDRIFL2Token(from, l1Token)
+	if err != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] L2 token deploy failed: %v", err)
+		return
+	}
 
 	// Parse bridge amount (USDRIF has 18 decimals like RBTC)
 	amount := parseBridgeAmount(s.cfg.BridgeAmountUSDRIF)
@@ -804,14 +850,34 @@ func (s *L1Sender) WithdrawUSDRIF() {
 	}
 
 	// ---- Step 1: Initiate withdrawal on L2 via L2StandardBridge ----
-	s.metrics.AppendLog("[usdrif-withdraw] step 1/6: withdrawing %s USDRIF from %s via L2StandardBridge...",
-		weiToRBTCStr(amount), from.Hex()[:10])
-
 	l2ChainID, err := s.l2.ChainID(s.ctx)
 	if err != nil {
 		s.metrics.AppendLog("[usdrif-withdraw] L2 chainID error: %v", err)
 		return
 	}
+
+	// Check L2 USDRIF balance before attempting withdrawal
+	balABI, _ := abi.JSON(strings.NewReader(`[{"inputs":[{"name":"account","type":"address"}],"name":"balanceOf","outputs":[{"name":"","type":"uint256"}],"stateMutability":"view","type":"function"}]`))
+	balData, _ := balABI.Pack("balanceOf", from)
+	balResult, balErr := s.l2.CallContract(s.ctx, ethereum.CallMsg{
+		To:   &l2Token,
+		Data: balData,
+	}, nil)
+	if balErr != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] cannot query L2 USDRIF balance: %v", balErr)
+	} else if len(balResult) >= 32 {
+		l2Balance := new(big.Int).SetBytes(balResult[:32])
+		s.metrics.AppendLog("[usdrif-withdraw] L2 USDRIF balance of %s: %s (%s USDRIF)",
+			from.Hex()[:10], l2Balance.String(), weiToRBTCStr(l2Balance))
+		if l2Balance.Cmp(amount) < 0 {
+			s.metrics.AppendLog("[usdrif-withdraw] INSUFFICIENT L2 USDRIF balance (%s < %s). Did the L1 deposit finalize on L2?",
+				weiToRBTCStr(l2Balance), weiToRBTCStr(amount))
+			return
+		}
+	}
+
+	s.metrics.AppendLog("[usdrif-withdraw] step 1/6: withdrawing %s USDRIF from %s via L2StandardBridge...",
+		weiToRBTCStr(amount), from.Hex()[:10])
 
 	// Parse L2StandardBridge withdraw ABI
 	bridgeABI, err := abi.JSON(strings.NewReader(l2StandardBridgeWithdrawABI))
@@ -845,7 +911,22 @@ func (s *L1Sender) WithdrawUSDRIF() {
 	// L2StandardBridge is at predeploy 0x4200000000000000000000000000000000000010
 	l2BridgeAddr := common.HexToAddress("0x4200000000000000000000000000000000000010")
 
-	tx := types.NewTransaction(nonce, l2BridgeAddr, big.NewInt(0), 200_000, gasPrice, withdrawData)
+	// Estimate gas for the L2 withdrawal
+	estimatedGas, estErr := s.l2.EstimateGas(s.ctx, ethereum.CallMsg{
+		From:     from,
+		To:       &l2BridgeAddr,
+		GasPrice: gasPrice,
+		Data:     withdrawData,
+	})
+	gasLimit := uint64(500_000) // fallback
+	if estErr != nil {
+		s.metrics.AppendLog("[usdrif-withdraw] gas estimate failed (%v), using fallback %d", estErr, gasLimit)
+	} else {
+		gasLimit = estimatedGas * 130 / 100 // 30% buffer
+		s.metrics.AppendLog("[usdrif-withdraw] estimated gas: %d, using limit: %d", estimatedGas, gasLimit)
+	}
+
+	tx := types.NewTransaction(nonce, l2BridgeAddr, big.NewInt(0), gasLimit, gasPrice, withdrawData)
 	signed, err := types.SignTx(tx, types.LatestSignerForChainID(l2ChainID), pk)
 	if err != nil {
 		s.metrics.AppendLog("[usdrif-withdraw] sign error: %v", err)
@@ -870,7 +951,22 @@ func (s *L1Sender) WithdrawUSDRIF() {
 		receipt, err := s.l2.TransactionReceipt(s.ctx, signed.Hash())
 		if err == nil && receipt != nil {
 			if receipt.Status != 1 {
-				s.metrics.AppendLog("[usdrif-withdraw] FAILED at L2 block #%d", receipt.BlockNumber.Uint64())
+				s.metrics.AppendLog("[usdrif-withdraw] FAILED at L2 block #%d gasUsed=%d/%d tx=%s",
+					receipt.BlockNumber.Uint64(), receipt.GasUsed, tx.Gas(), signed.Hash().Hex())
+				// Try to get revert reason via eth_call replay
+				callMsg := ethereum.CallMsg{
+					From:     from,
+					To:       &l2BridgeAddr,
+					Gas:      tx.Gas(),
+					GasPrice: gasPrice,
+					Data:     withdrawData,
+				}
+				_, callErr := s.l2.CallContract(s.ctx, callMsg, receipt.BlockNumber)
+				if callErr != nil {
+					s.metrics.AppendLog("[usdrif-withdraw] revert reason: %v", callErr)
+				} else {
+					s.metrics.AppendLog("[usdrif-withdraw] eth_call replay succeeded (no revert reason available)")
+				}
 				return
 			}
 			l2Receipt = receipt
@@ -898,6 +994,131 @@ func (s *L1Sender) WithdrawUSDRIF() {
 			l2InitCostRBTC, proveCost, finalizeCost)
 	}
 }
+
+// ensureUSDRIFL2Token checks whether the L2 USDRIF token exists (has code).
+// If cfg.USDRIFTokenL2 is set and has code, it returns that address.
+// Otherwise it deploys a new OptimismMintableERC20 via the L2 factory predeploy
+// and caches the address in cfg.USDRIFTokenL2.
+func (s *L1Sender) ensureUSDRIFL2Token(from common.Address, l1Token common.Address) (common.Address, error) {
+	// If already configured, check if it has code
+	if s.cfg.USDRIFTokenL2 != "" {
+		addr := common.HexToAddress(s.cfg.USDRIFTokenL2)
+		code, err := s.l2.CodeAt(s.ctx, addr, nil)
+		if err == nil && len(code) > 0 {
+			return addr, nil
+		}
+		s.metrics.AppendLog("[usdrif] configured L2 token %s has no code, will deploy via factory", addr.Hex()[:10])
+	}
+
+	s.metrics.AppendLog("[usdrif] deploying L2 USDRIF token via OptimismMintableERC20Factory...")
+
+	pk, err := crypto.HexToECDSA(s.cfg.PrivateKey)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("key error: %w", err)
+	}
+
+	factoryAddr := common.HexToAddress("0x4200000000000000000000000000000000000012")
+
+	factoryABI, err := abi.JSON(strings.NewReader(optimismMintableERC20FactoryABI))
+	if err != nil {
+		return common.Address{}, fmt.Errorf("parse factory ABI: %w", err)
+	}
+
+	data, err := factoryABI.Pack("createOptimismMintableERC20", l1Token, "USDRIF", "USDRIF")
+	if err != nil {
+		return common.Address{}, fmt.Errorf("pack createOptimismMintableERC20: %w", err)
+	}
+
+	l2ChainID, err := s.l2.ChainID(s.ctx)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("L2 chainID: %w", err)
+	}
+
+	nonce, err := s.l2.PendingNonceAt(s.ctx, from)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("nonce: %w", err)
+	}
+
+	gasPrice, err := s.l2.SuggestGasPrice(s.ctx)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("gasPrice: %w", err)
+	}
+	if gasPrice.Sign() == 0 {
+		gasPrice = big.NewInt(1_000_000)
+	}
+
+	// Estimate gas
+	estimatedGas, estErr := s.l2.EstimateGas(s.ctx, ethereum.CallMsg{
+		From:     from,
+		To:       &factoryAddr,
+		GasPrice: gasPrice,
+		Data:     data,
+	})
+	gasLimit := uint64(3_000_000) // fallback
+	if estErr != nil {
+		s.metrics.AppendLog("[usdrif] factory gas estimate failed (%v), using fallback %d", estErr, gasLimit)
+	} else {
+		gasLimit = estimatedGas * 130 / 100
+		s.metrics.AppendLog("[usdrif] factory gas estimate: %d, using limit: %d", estimatedGas, gasLimit)
+	}
+
+	tx := types.NewTransaction(nonce, factoryAddr, big.NewInt(0), gasLimit, gasPrice, data)
+	signed, err := types.SignTx(tx, types.LatestSignerForChainID(l2ChainID), pk)
+	if err != nil {
+		return common.Address{}, fmt.Errorf("sign: %w", err)
+	}
+
+	if err := s.l2.SendTransaction(s.ctx, signed); err != nil {
+		return common.Address{}, fmt.Errorf("send: %w", err)
+	}
+
+	s.metrics.AppendLog("[usdrif] factory tx sent %s, waiting for receipt...", signed.Hash().Hex()[:10])
+
+	// Wait for receipt
+	for i := 0; i < 30; i++ {
+		select {
+		case <-s.ctx.Done():
+			return common.Address{}, fmt.Errorf("context cancelled")
+		case <-time.After(2 * time.Second):
+		}
+		receipt, err := s.l2.TransactionReceipt(s.ctx, signed.Hash())
+		if err == nil && receipt != nil {
+			if receipt.Status != 1 {
+				return common.Address{}, fmt.Errorf("factory tx reverted at L2 block #%d", receipt.BlockNumber.Uint64())
+			}
+			// Extract the L2 token address from the OptimismMintableERC20Created event.
+			// Event signature: OptimismMintableERC20Created(address indexed localToken, address indexed remoteToken, address deployer)
+			// The localToken (topic[1]) is the new L2 token address.
+			eventSig := crypto.Keccak256Hash([]byte("OptimismMintableERC20Created(address,address,address)"))
+			for _, log := range receipt.Logs {
+				if log.Address == factoryAddr && len(log.Topics) >= 2 && log.Topics[0] == eventSig {
+					l2TokenAddr := common.BytesToAddress(log.Topics[1].Bytes())
+					s.metrics.AppendLog("[usdrif] L2 token deployed at %s", l2TokenAddr.Hex())
+					// Cache in runtime config so subsequent calls don't redeploy
+					s.cfg.USDRIFTokenL2 = l2TokenAddr.Hex()
+					return l2TokenAddr, nil
+				}
+			}
+			return common.Address{}, fmt.Errorf("factory tx succeeded but no OptimismMintableERC20Created event found in %d logs", len(receipt.Logs))
+		}
+	}
+	return common.Address{}, fmt.Errorf("factory receipt timeout after 60s")
+}
+
+// Minimal ABI for OptimismMintableERC20Factory.createOptimismMintableERC20.
+const optimismMintableERC20FactoryABI = `[
+	{
+		"inputs": [
+			{"name": "_remoteToken", "type": "address"},
+			{"name": "_name", "type": "string"},
+			{"name": "_symbol", "type": "string"}
+		],
+		"name": "createOptimismMintableERC20",
+		"outputs": [{"name": "", "type": "address"}],
+		"stateMutability": "nonpayable",
+		"type": "function"
+	}
+]`
 
 // Minimal ABI for L2StandardBridge withdraw function.
 const l2StandardBridgeWithdrawABI = `[
@@ -952,16 +1173,23 @@ func receiptGasCost(receipt *types.Receipt) *big.Int {
 	return new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(receipt.GasUsed))
 }
 
-// parseBridgeAmount converts an RBTC string like "0.01" to wei.
+// parseBridgeAmount converts a decimal string like "0.01" to wei (18 decimals).
+// Uses high-precision big.Float arithmetic to avoid truncation errors
+// (e.g. 0.001 * 1e18 producing 999999999999999 instead of 1000000000000000).
 func parseBridgeAmount(rbtcStr string) *big.Int {
 	if rbtcStr == "" {
 		return big.NewInt(1e16) // 0.01 RBTC
 	}
-	f := new(big.Float)
+	f := new(big.Float).SetPrec(256)
 	if _, ok := f.SetString(rbtcStr); !ok {
 		return big.NewInt(1e16)
 	}
-	f.Mul(f, big.NewFloat(weiPerRBTC))
+	// Construct 1e18 from big.Int for exact representation, then convert to big.Float.
+	exp := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+	weiMul := new(big.Float).SetPrec(256).SetInt(exp)
+	f.Mul(f, weiMul)
+	// Round to nearest integer (add 0.5 then truncate) to avoid off-by-one.
+	f.Add(f, new(big.Float).SetPrec(256).SetFloat64(0.5))
 	wei, _ := f.Int(nil)
 	if wei.Sign() <= 0 {
 		return big.NewInt(1e16)

@@ -338,9 +338,8 @@ traffic_workers = 64
 traffic_accounts = 1
 # Amount of RBTC for deposit/withdraw operations
 bridge_amount_rbtc = "0.01"
-# USDRIF token addresses for ERC20 bridge operations (leave empty to disable)
+# USDRIF L1 token address for ERC20 bridge operations (leave empty to disable)
 usdrif_token_l1 = ""
-usdrif_token_l2 = ""
 # Amount of USDRIF for bridge operations
 bridge_amount_usdrif = "0.001"
 # Batcher Prometheus metrics URL for compression ratio (leave empty to disable)
