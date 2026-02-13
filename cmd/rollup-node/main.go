@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -41,7 +42,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/interop"
-	"github.com/ethereum-optimism/optimism/op-node/rollup/sync"
+	opsync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	opeth "github.com/ethereum-optimism/optimism/op-service/eth"
 	oplog "github.com/ethereum-optimism/optimism/op-service/log"
@@ -207,6 +208,37 @@ func main() {
 				Value:   1,
 				EnvVars: []string{"PROPOSER_GAME_TYPE"},
 			},
+			// Consensus health watchdog flags
+			&cli.DurationFlag{
+				Name:    "consensus-monitor-window",
+				Usage:   "Time window for counting consensus engine errors before triggering a restart",
+				Value:   2 * time.Minute,
+				EnvVars: []string{"CONSENSUS_MONITOR_WINDOW"},
+			},
+			&cli.IntFlag{
+				Name:    "consensus-monitor-threshold",
+				Usage:   "Number of 'Engine failed temporarily' errors within the window to trigger a restart",
+				Value:   10,
+				EnvVars: []string{"CONSENSUS_MONITOR_THRESHOLD"},
+			},
+			&cli.IntFlag{
+				Name:    "consensus-max-restarts",
+				Usage:   "Maximum number of consensus layer restarts within the restart window before shutting down",
+				Value:   3,
+				EnvVars: []string{"CONSENSUS_MAX_RESTARTS"},
+			},
+			&cli.DurationFlag{
+				Name:    "consensus-restart-window",
+				Usage:   "Time window for counting consensus layer restarts (circuit breaker window)",
+				Value:   30 * time.Minute,
+				EnvVars: []string{"CONSENSUS_RESTART_WINDOW"},
+			},
+			&cli.DurationFlag{
+				Name:    "consensus-restart-cooldown",
+				Usage:   "Delay between stopping and restarting the consensus layer",
+				Value:   5 * time.Second,
+				EnvVars: []string{"CONSENSUS_RESTART_COOLDOWN"},
+			},
 		},
 		Action: runRollupNode,
 	}
@@ -217,7 +249,7 @@ func main() {
 	}
 }
 
-func runRollupNode(ctx *cli.Context) error {
+func runRollupNode(cliCtx *cli.Context) error {
 	// Setup logging
 	log.SetDefault(log.NewLogger(log.NewTerminalHandler(os.Stdout, true)))
 
@@ -235,35 +267,49 @@ func runRollupNode(ctx *cli.Context) error {
 	}()
 
 	// Ensure JWT secret exists
-	jwtPath := ctx.String("jwt-secret")
+	jwtPath := cliCtx.String("jwt-secret")
 	if err := ensureJWTSecret(jwtPath); err != nil {
 		return fmt.Errorf("failed to ensure JWT secret: %w", err)
 	}
 
 	// Load genesis
-	genesisPath := ctx.String("genesis")
+	genesisPath := cliCtx.String("genesis")
 	genesis, err := loadGenesis(genesisPath)
 	if err != nil {
 		return fmt.Errorf("failed to load genesis: %w", err)
 	}
 
-	// Initialize op-geth if needed
+	// Validate batcher/proposer flags early (before entering the restart loop)
+	if cliCtx.Bool("with-batcher") && cliCtx.String("batcher-private-key") == "" {
+		return fmt.Errorf("--batcher-private-key is required when --with-batcher is enabled")
+	}
+	if cliCtx.Bool("with-proposer") {
+		if cliCtx.String("proposer-private-key") == "" {
+			return fmt.Errorf("--proposer-private-key is required when --with-proposer is enabled")
+		}
+		if cliCtx.String("dispute-game-factory-address") == "" {
+			return fmt.Errorf("--dispute-game-factory-address is required when --with-proposer is enabled")
+		}
+	}
+
+	// Count total startup steps for logging
 	totalSteps := 4
-	if ctx.Bool("with-batcher") {
+	if cliCtx.Bool("with-batcher") {
 		totalSteps++
 	}
-	if ctx.Bool("with-proposer") {
+	if cliCtx.Bool("with-proposer") {
 		totalSteps++
 	}
 
+	// ── Phase 1: Start op-geth (stays up for the lifetime of the process) ──
+
 	logStep(fmt.Sprintf("STEP 1/%d: Initializing op-geth datadir if needed...", totalSteps))
-	if err := initializeOpGeth(ctx, genesis); err != nil {
+	if err := initializeOpGeth(cliCtx, genesis); err != nil {
 		return fmt.Errorf("failed to initialize op-geth: %w", err)
 	}
 
-	// Start op-geth
 	logStep(fmt.Sprintf("STEP 2/%d: Starting op-geth execution layer...", totalSteps))
-	gethNode, err := startOpGeth(mainCtx, ctx, genesis)
+	gethNode, err := startOpGeth(mainCtx, cliCtx, genesis)
 	if err != nil {
 		return fmt.Errorf("failed to start op-geth: %w", err)
 	}
@@ -274,115 +320,163 @@ func runRollupNode(ctx *cli.Context) error {
 		}
 	}()
 
-	// Wait for op-geth to be ready
 	logStep(fmt.Sprintf("STEP 3/%d: Waiting for op-geth to be ready...", totalSteps))
-	if err := waitForGethReady(mainCtx, ctx); err != nil {
+	if err := waitForGethReady(mainCtx, cliCtx); err != nil {
 		return fmt.Errorf("op-geth failed to become ready: %w", err)
 	}
 
-	// Start execution layer health monitoring
-	go monitorExecutionLayer(mainCtx, cancel, ctx)
+	// Start execution layer health monitoring (independent of consensus restarts)
+	go monitorExecutionLayer(mainCtx, cancel, cliCtx)
 
-	// Get the engine API endpoint
-	engineEndpoint := fmt.Sprintf("http://%s:%d", ctx.String("l2-auth-addr"), ctx.Int("l2-auth-port"))
+	engineEndpoint := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-auth-addr"), cliCtx.Int("l2-auth-port"))
 
-	// Start op-node
-	logStep(fmt.Sprintf("STEP 4/%d: Starting op-node consensus layer...", totalSteps))
-	opNode, err := startOpNode(mainCtx, ctx, engineEndpoint, jwtPath)
-	if err != nil {
-		return fmt.Errorf("failed to start op-node: %w", err)
+	// Read consensus watchdog configuration
+	monitorWindow := cliCtx.Duration("consensus-monitor-window")
+	monitorThreshold := cliCtx.Int("consensus-monitor-threshold")
+	maxRestarts := cliCtx.Int("consensus-max-restarts")
+	restartWindow := cliCtx.Duration("consensus-restart-window")
+	restartCooldown := cliCtx.Duration("consensus-restart-cooldown")
+
+	log.Info("Consensus health watchdog configured",
+		"monitor_window", monitorWindow,
+		"monitor_threshold", monitorThreshold,
+		"max_restarts", maxRestarts,
+		"restart_window", restartWindow,
+		"restart_cooldown", restartCooldown)
+
+	// ── Phase 2: Consensus layer restart loop (op-node + batcher + proposer) ──
+
+	tracker := &restartTracker{
+		maxRestarts: maxRestarts,
+		window:      restartWindow,
 	}
-	defer func() {
-		log.Info("Stopping op-node...")
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stopCancel()
-		if err := opNode.Stop(stopCtx); err != nil {
-			log.Error("Error stopping op-node", "err", err)
-		}
-	}()
 
-	logStep("✓ Rollup node started successfully!")
-	log.Info("op-geth HTTP RPC", "endpoint", fmt.Sprintf("http://%s:%d", ctx.String("l2-http-addr"), ctx.Int("l2-http-port")))
-	log.Info("op-geth WebSocket RPC", "endpoint", fmt.Sprintf("ws://%s:%d", ctx.String("l2-ws-addr"), ctx.Int("l2-ws-port")))
-	log.Info("op-node RPC", "endpoint", fmt.Sprintf("http://%s:%d", ctx.String("op-node-rpc-addr"), ctx.Int("op-node-rpc-port")))
+	iteration := 0
+	for {
+		iteration++
 
-	// Track the current step number for optional components
-	currentStep := 5
-
-	// Optionally start the batcher (after op-node since batcher needs op-node RPC)
-	var batcherService *batcher.BatcherService
-	if ctx.Bool("with-batcher") {
-		// Wait a moment for op-node RPC to be ready
-		time.Sleep(2 * time.Second)
-
-		logStep(fmt.Sprintf("STEP %d/%d: Starting batcher...", currentStep, totalSteps))
-		currentStep++
-
-		batcherPrivateKey := ctx.String("batcher-private-key")
-		if batcherPrivateKey == "" {
-			return fmt.Errorf("--batcher-private-key is required when --with-batcher is enabled")
+		// Check for cancellation before starting a new iteration
+		select {
+		case <-mainCtx.Done():
+			logStep("Shutting down rollup node...")
+			return nil
+		default:
 		}
 
-		var err error
-		batcherService, err = startBatcher(mainCtx, ctx)
+		restartCh := make(chan struct{}, 1)
+
+		// Create the consensus logger chain: op-node -> consensusMonitor -> prefixHandler -> terminal
+		baseOpNodeHandler := oplog.NewLogHandler(os.Stdout, oplog.DefaultCLIConfig())
+		prefixed := &prefixHandler{Handler: baseOpNodeHandler, prefix: "[CONSENSUS]"}
+		monitor := newConsensusMonitor(prefixed, monitorWindow, monitorThreshold, restartCh)
+
+		// Start op-node
+		if iteration == 1 {
+			logStep(fmt.Sprintf("STEP 4/%d: Starting op-node consensus layer...", totalSteps))
+		} else {
+			logStep(fmt.Sprintf("Restarting op-node consensus layer (attempt %d)...", iteration))
+		}
+		opNode, err := startOpNode(mainCtx, cliCtx, engineEndpoint, jwtPath, monitor)
 		if err != nil {
-			return fmt.Errorf("failed to start batcher: %w", err)
+			return fmt.Errorf("failed to start op-node: %w", err)
 		}
-		defer func() {
-			log.Info("Stopping batcher...")
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer stopCancel()
-			if err := batcherService.Stop(stopCtx); err != nil {
-				log.Error("Error stopping batcher", "err", err)
-			}
-		}()
 
-		logStep("✓ Batcher started successfully!")
-		log.Info("Batcher RPC", "endpoint", "http://127.0.0.1:8548")
-	}
+		if iteration == 1 {
+			logStep("✓ Rollup node started successfully!")
+			log.Info("op-geth HTTP RPC", "endpoint", fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port")))
+			log.Info("op-geth WebSocket RPC", "endpoint", fmt.Sprintf("ws://%s:%d", cliCtx.String("l2-ws-addr"), cliCtx.Int("l2-ws-port")))
+			log.Info("op-node RPC", "endpoint", fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port")))
+		} else {
+			logStep("✓ Consensus layer restarted successfully!")
+		}
 
-	// Optionally start the proposer (after op-node since proposer needs op-node RPC)
-	var proposerService *ps.ProposerService
-	if ctx.Bool("with-proposer") {
-		// Wait a moment for op-node RPC to be ready (if batcher didn't already wait)
-		if !ctx.Bool("with-batcher") {
+		// Start batcher (optional)
+		var batcherSvc *batcher.BatcherService
+		if cliCtx.Bool("with-batcher") {
+			// Wait a moment for op-node RPC to be ready
 			time.Sleep(2 * time.Second)
-		}
 
-		logStep(fmt.Sprintf("STEP %d/%d: Starting proposer...", currentStep, totalSteps))
-
-		proposerPrivateKey := ctx.String("proposer-private-key")
-		if proposerPrivateKey == "" {
-			return fmt.Errorf("--proposer-private-key is required when --with-proposer is enabled")
-		}
-		dgfAddress := ctx.String("dispute-game-factory-address")
-		if dgfAddress == "" {
-			return fmt.Errorf("--dispute-game-factory-address is required when --with-proposer is enabled")
-		}
-
-		var err error
-		proposerService, err = startProposer(mainCtx, ctx)
-		if err != nil {
-			return fmt.Errorf("failed to start proposer: %w", err)
-		}
-		defer func() {
-			log.Info("Stopping proposer...")
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer stopCancel()
-			if err := proposerService.Stop(stopCtx); err != nil {
-				log.Error("Error stopping proposer", "err", err)
+			currentStep := 5
+			if iteration == 1 {
+				logStep(fmt.Sprintf("STEP %d/%d: Starting batcher...", currentStep, totalSteps))
+			} else {
+				logStep("Restarting batcher...")
 			}
-		}()
 
-		logStep("✓ Proposer started successfully!")
-		log.Info("Proposer RPC", "endpoint", proposerService.HTTPEndpoint())
+			batcherSvc, err = startBatcher(mainCtx, cliCtx)
+			if err != nil {
+				stopConsensusLayer(nil, nil, opNode)
+				return fmt.Errorf("failed to start batcher: %w", err)
+			}
+
+			if iteration == 1 {
+				logStep("✓ Batcher started successfully!")
+				log.Info("Batcher RPC", "endpoint", "http://127.0.0.1:8548")
+			}
+		}
+
+		// Start proposer (optional)
+		var proposerSvc *ps.ProposerService
+		if cliCtx.Bool("with-proposer") {
+			// Wait a moment for op-node RPC to be ready (if batcher didn't already wait)
+			if !cliCtx.Bool("with-batcher") {
+				time.Sleep(2 * time.Second)
+			}
+
+			currentStep := 5
+			if cliCtx.Bool("with-batcher") {
+				currentStep = 6
+			}
+			if iteration == 1 {
+				logStep(fmt.Sprintf("STEP %d/%d: Starting proposer...", currentStep, totalSteps))
+			} else {
+				logStep("Restarting proposer...")
+			}
+
+			proposerSvc, err = startProposer(mainCtx, cliCtx)
+			if err != nil {
+				stopConsensusLayer(nil, batcherSvc, opNode)
+				return fmt.Errorf("failed to start proposer: %w", err)
+			}
+
+			if iteration == 1 {
+				logStep("✓ Proposer started successfully!")
+				log.Info("Proposer RPC", "endpoint", proposerSvc.HTTPEndpoint())
+			}
+		}
+
+		// Wait for shutdown signal or consensus health watchdog restart signal
+		select {
+		case <-mainCtx.Done():
+			// Clean shutdown requested (SIGINT/SIGTERM or execution layer failure)
+			stopConsensusLayer(proposerSvc, batcherSvc, opNode)
+			logStep("Shutting down rollup node...")
+			return nil
+
+		case <-restartCh:
+			// Consensus health watchdog triggered a restart
+			log.Warn("Consensus health watchdog triggered restart",
+				"iteration", iteration,
+				"restarts_in_window", len(tracker.timestamps))
+
+			stopConsensusLayer(proposerSvc, batcherSvc, opNode)
+
+			// Check circuit breaker before restarting
+			if !tracker.canRestart() {
+				log.Error("Circuit breaker tripped: too many consensus restarts, shutting down",
+					"max_restarts", maxRestarts,
+					"restart_window", restartWindow,
+					"restarts", len(tracker.timestamps))
+				return fmt.Errorf("consensus layer failed %d times in %v, shutting down", maxRestarts, restartWindow)
+			}
+
+			log.Info("Cooling down before consensus layer restart...",
+				"cooldown", restartCooldown,
+				"restarts_so_far", len(tracker.timestamps))
+			time.Sleep(restartCooldown)
+			log.Info("Restarting consensus layer...")
+		}
 	}
-
-	// Wait for context cancellation
-	<-mainCtx.Done()
-	logStep("Shutting down rollup node...")
-
-	return nil
 }
 
 // prefixHandler wraps a slog.Handler to add a prefix to log messages
@@ -408,6 +502,158 @@ func (h *prefixHandler) WithGroup(name string) slog.Handler {
 	return &prefixHandler{
 		Handler: h.Handler.WithGroup(name),
 		prefix:  h.prefix,
+	}
+}
+
+// consensusMonitorState holds the shared mutable state for consensus error tracking.
+type consensusMonitorState struct {
+	mu        sync.Mutex
+	errors    []time.Time
+	triggered bool
+}
+
+// consensusMonitor wraps an slog.Handler to detect consensus engine error loops.
+// When "Engine failed temporarily" errors exceed a threshold within a sliding time window,
+// it signals a restart via restartCh.
+type consensusMonitor struct {
+	slog.Handler
+	state     *consensusMonitorState
+	window    time.Duration
+	threshold int
+	restartCh chan<- struct{}
+}
+
+func newConsensusMonitor(handler slog.Handler, window time.Duration, threshold int, restartCh chan<- struct{}) *consensusMonitor {
+	return &consensusMonitor{
+		Handler:   handler,
+		state:     &consensusMonitorState{},
+		window:    window,
+		threshold: threshold,
+		restartCh: restartCh,
+	}
+}
+
+func (m *consensusMonitor) Handle(ctx context.Context, r slog.Record) error {
+	// Always pass through to the wrapped handler
+	err := m.Handler.Handle(ctx, r)
+
+	// Only inspect error-level messages for the target pattern
+	if r.Level >= slog.LevelError && strings.Contains(r.Message, "Engine failed temporarily") {
+		m.state.mu.Lock()
+		defer m.state.mu.Unlock()
+
+		now := time.Now()
+		m.state.errors = append(m.state.errors, now)
+
+		// Prune entries outside the sliding window
+		cutoff := now.Add(-m.window)
+		start := 0
+		for start < len(m.state.errors) && m.state.errors[start].Before(cutoff) {
+			start++
+		}
+		if start > 0 {
+			m.state.errors = m.state.errors[start:]
+		}
+
+		if len(m.state.errors) >= m.threshold && !m.state.triggered {
+			m.state.triggered = true
+			log.Error("Consensus error loop detected",
+				"errors_in_window", len(m.state.errors),
+				"window", m.window,
+				"threshold", m.threshold)
+			select {
+			case m.restartCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	return err
+}
+
+func (m *consensusMonitor) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &consensusMonitor{
+		Handler:   m.Handler.WithAttrs(attrs),
+		state:     m.state, // share state across derivative handlers
+		window:    m.window,
+		threshold: m.threshold,
+		restartCh: m.restartCh,
+	}
+}
+
+func (m *consensusMonitor) WithGroup(name string) slog.Handler {
+	return &consensusMonitor{
+		Handler:   m.Handler.WithGroup(name),
+		state:     m.state, // share state across derivative handlers
+		window:    m.window,
+		threshold: m.threshold,
+		restartCh: m.restartCh,
+	}
+}
+
+// restartTracker tracks consensus restart timestamps and enforces a circuit breaker.
+// If the restart count within the window reaches maxRestarts, it signals that the
+// node should shut down rather than restart again.
+type restartTracker struct {
+	timestamps  []time.Time
+	maxRestarts int
+	window      time.Duration
+}
+
+// canRestart records a restart attempt and returns true if the restart is allowed,
+// or false if the circuit breaker limit has been reached (too many restarts in window).
+func (rt *restartTracker) canRestart() bool {
+	now := time.Now()
+
+	// Prune entries outside the window
+	cutoff := now.Add(-rt.window)
+	start := 0
+	for start < len(rt.timestamps) && rt.timestamps[start].Before(cutoff) {
+		start++
+	}
+	if start > 0 {
+		rt.timestamps = rt.timestamps[start:]
+	}
+
+	// Check if we've already hit the limit
+	if len(rt.timestamps) >= rt.maxRestarts {
+		return false
+	}
+
+	// Record this restart
+	rt.timestamps = append(rt.timestamps, now)
+	return true
+}
+
+// stopConsensusLayer gracefully stops proposer, batcher, and op-node in reverse order.
+func stopConsensusLayer(proposerSvc *ps.ProposerService, batcherSvc *batcher.BatcherService, opNode *opnode.OpNode) {
+	const stopTimeout = 10 * time.Second
+
+	if proposerSvc != nil {
+		log.Info("Stopping proposer...")
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), stopTimeout)
+		if err := proposerSvc.Stop(stopCtx); err != nil {
+			log.Error("Error stopping proposer", "err", err)
+		}
+		stopCancel()
+	}
+
+	if batcherSvc != nil {
+		log.Info("Stopping batcher...")
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), stopTimeout)
+		if err := batcherSvc.Stop(stopCtx); err != nil {
+			log.Error("Error stopping batcher", "err", err)
+		}
+		stopCancel()
+	}
+
+	if opNode != nil {
+		log.Info("Stopping op-node...")
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), stopTimeout)
+		if err := opNode.Stop(stopCtx); err != nil {
+			log.Error("Error stopping op-node", "err", err)
+		}
+		stopCancel()
 	}
 }
 
@@ -677,7 +923,7 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 	}
 }
 
-func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPath string) (*opnode.OpNode, error) {
+func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPath string, logHandler slog.Handler) (*opnode.OpNode, error) {
 	// Load rollup config
 	rollupConfigPath := cliCtx.String("rollup-config")
 	rollupCfg, err := loadRollupConfig(rollupConfigPath)
@@ -722,8 +968,8 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			ListenPort:  cliCtx.Int("op-node-rpc-port"),
 			EnableAdmin: true,
 		},
-		Sync: sync.Config{
-			SyncMode:           sync.CLSync,
+		Sync: opsync.Config{
+			SyncMode:           opsync.CLSync,
 			SkipSyncStartCheck: true, // Skip L1-origin sanity checks during walk-back to speed up reset
 		},
 		L1EpochPollInterval: 0, // Disabled: RSK doesn't support "safe"/"finalized" block labels
@@ -747,10 +993,8 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 		BeaconCheckIgnore: true, // Hardcoded: ignore beacon health checks for PoW chains
 	}
 
-	// Create logger with [CONSENSUS] prefix for op-node
-	baseHandler := oplog.NewLogHandler(os.Stdout, oplog.DefaultCLIConfig())
-	prefixedHandler := &prefixHandler{Handler: baseHandler, prefix: "[CONSENSUS]"}
-	logger := log.NewLogger(prefixedHandler)
+	// Create logger from the provided handler (includes [CONSENSUS] prefix and consensus monitor)
+	logger := log.NewLogger(logHandler)
 
 	// Create metrics
 	metrics := metrics.NewMetrics("rollup-node", nil)
