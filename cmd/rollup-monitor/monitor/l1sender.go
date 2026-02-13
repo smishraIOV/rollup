@@ -218,11 +218,11 @@ func (s *L1Sender) DepositUSDRIF() {
 		return
 	}
 
-	s.metrics.AppendLog("[usdrif] depositing %s USDRIF from %s via L1StandardBridge %s...",
-		weiToRBTCStr(amount), from.Hex()[:10], bridgeAddr.Hex()[:10])
+	s.metrics.AppendLog("[usdrif] depositing %s USDRIF from %s via L1StandardBridge %s",
+		weiToRBTCStr(amount), from.Hex(), bridgeAddr.Hex())
 
 	// Parse minimal ABIs
-	erc20ABI, err := abi.JSON(strings.NewReader(erc20ApproveABI))
+	erc20ABI, err := abi.JSON(strings.NewReader(erc20ABI_JSON))
 	if err != nil {
 		s.metrics.AppendLog("[usdrif] parse ERC20 ABI: %v", err)
 		return
@@ -235,50 +235,77 @@ func (s *L1Sender) DepositUSDRIF() {
 
 	var totalGasCost big.Int
 
-	// Step 1: Approve L1StandardBridge to spend USDRIF
-	s.metrics.UpdateEvent(eventID, EventPending, "approving")
-	s.metrics.AppendLog("[usdrif] step 1/2: approving bridge to spend USDRIF...")
-	approveData, err := erc20ABI.Pack("approve", bridgeAddr, amount)
-	if err != nil {
-		s.metrics.AppendLog("[usdrif] pack approve: %v", err)
-		return
+	// Step 1: Check existing allowance — skip approve if the bridge already
+	// has enough approved (accounting for the pending block state so that
+	// in-flight deposits reduce the visible allowance).
+	needApproval := true
+	allowanceData, err := erc20ABI.Pack("allowance", from, bridgeAddr)
+	if err == nil {
+		result, callErr := s.l1.PendingCallContract(s.ctx, ethereum.CallMsg{
+			To:   &l1Token,
+			Data: allowanceData,
+		})
+		if callErr == nil && len(result) >= 32 {
+			currentAllowance := new(big.Int).SetBytes(result[:32])
+			s.metrics.AppendLog("[usdrif] current allowance (pending): %s (%s USDRIF)",
+				currentAllowance.String(), weiToRBTCStr(currentAllowance))
+			if currentAllowance.Cmp(amount) >= 0 {
+				s.metrics.AppendLog("[usdrif] allowance sufficient, skipping approve")
+				needApproval = false
+			}
+		} else if callErr != nil {
+			s.metrics.AppendLog("[usdrif] allowance query failed: %v, will approve", callErr)
+		}
 	}
 
-	nonce, err := s.l1.PendingNonceAt(s.ctx, from)
-	if err != nil {
-		s.metrics.AppendLog("[usdrif] nonce error: %v", err)
-		return
-	}
-	gasPrice, err := s.l1GasPrice()
-	if err != nil {
-		s.metrics.AppendLog("[usdrif] gasPrice error: %v", err)
-		return
-	}
+	var approveCost *big.Int
+	if needApproval {
+		s.metrics.UpdateEvent(eventID, EventPending, "approving")
+		s.metrics.AppendLog("[usdrif] step 1/2: approving bridge to spend USDRIF...")
+		approveCallData, packErr := erc20ABI.Pack("approve", bridgeAddr, amount)
+		if packErr != nil {
+			s.metrics.AppendLog("[usdrif] pack approve: %v", packErr)
+			return
+		}
 
-	s.metrics.AppendLog("[usdrif] approve nonce=%d gasPrice=%s", nonce, gasPrice)
-	approveTx := types.NewTransaction(nonce, l1Token, big.NewInt(0), 100_000, gasPrice, approveData)
-	signedApprove, err := types.SignTx(approveTx, types.NewEIP155Signer(l1ChainID), pk)
-	if err != nil {
-		s.metrics.AppendLog("[usdrif] sign approve: %v", err)
-		return
-	}
-	if err := s.l1.SendTransaction(s.ctx, signedApprove); err != nil {
-		s.metrics.AppendLog("[usdrif] send approve: %v", err)
-		return
-	}
+		nonce, err := s.l1.PendingNonceAt(s.ctx, from)
+		if err != nil {
+			s.metrics.AppendLog("[usdrif] nonce error: %v", err)
+			return
+		}
+		gasPrice, err := s.l1GasPrice()
+		if err != nil {
+			s.metrics.AppendLog("[usdrif] gasPrice error: %v", err)
+			return
+		}
 
-	approveReceipt := s.waitForL1Receipt(signedApprove.Hash(), "usdrif-approve")
-	if approveReceipt == nil {
-		return
+		s.metrics.AppendLog("[usdrif] approve nonce=%d gasPrice=%s", nonce, gasPrice)
+		approveTx := types.NewTransaction(nonce, l1Token, big.NewInt(0), 100_000, gasPrice, approveCallData)
+		signedApprove, err := types.SignTx(approveTx, types.NewEIP155Signer(l1ChainID), pk)
+		if err != nil {
+			s.metrics.AppendLog("[usdrif] sign approve: %v", err)
+			return
+		}
+		if err := s.l1.SendTransaction(s.ctx, signedApprove); err != nil {
+			s.metrics.AppendLog("[usdrif] send approve: %v", err)
+			return
+		}
+
+		approveReceipt := s.waitForL1Receipt(signedApprove.Hash(), "usdrif-approve")
+		if approveReceipt == nil {
+			return
+		}
+		if approveReceipt.Status != types.ReceiptStatusSuccessful {
+			s.metrics.AppendLog("[usdrif] approve REVERTED at L1 #%d", approveReceipt.BlockNumber.Uint64())
+			s.metrics.UpdateEvent(eventID, EventFailed, "approve reverted")
+			return
+		}
+		approveCost = receiptGasCost(approveReceipt)
+		totalGasCost.Add(&totalGasCost, approveCost)
+		s.metrics.AppendLog("[usdrif] approved at L1 #%d (gas: %.8f RBTC)", approveReceipt.BlockNumber.Uint64(), weiToFloat(approveCost))
+	} else {
+		s.metrics.AppendLog("[usdrif] step 1/2: skipped (allowance sufficient)")
 	}
-	if approveReceipt.Status != types.ReceiptStatusSuccessful {
-		s.metrics.AppendLog("[usdrif] approve REVERTED at L1 #%d", approveReceipt.BlockNumber.Uint64())
-		s.metrics.UpdateEvent(eventID, EventFailed, "approve reverted")
-		return
-	}
-	approveCost := receiptGasCost(approveReceipt)
-	totalGasCost.Add(&totalGasCost, approveCost)
-	s.metrics.AppendLog("[usdrif] approved at L1 #%d (gas: %.8f RBTC)", approveReceipt.BlockNumber.Uint64(), weiToFloat(approveCost))
 
 	// Step 2: Call depositERC20 on L1StandardBridge
 	s.metrics.UpdateEvent(eventID, EventPending, "depositing via bridge")
@@ -289,9 +316,16 @@ func (s *L1Sender) DepositUSDRIF() {
 		return
 	}
 
-	nonce, err = s.l1.PendingNonceAt(s.ctx, from)
+	nonce, err := s.l1.PendingNonceAt(s.ctx, from)
 	if err != nil {
 		s.metrics.AppendLog("[usdrif] nonce error: %v", err)
+		return
+	}
+
+	// Fetch fresh gas price for the deposit tx.
+	gasPrice, err := s.l1GasPrice()
+	if err != nil {
+		s.metrics.AppendLog("[usdrif] gasPrice refresh error: %v", err)
 		return
 	}
 
@@ -310,6 +344,7 @@ func (s *L1Sender) DepositUSDRIF() {
 		s.metrics.AppendLog("[usdrif] estimated gas: %d, using limit: %d", estimatedGas, gasLimit)
 	}
 
+	s.metrics.AppendLog("[usdrif] deposit nonce=%d gasPrice=%s gasLimit=%d", nonce, gasPrice, gasLimit)
 	depositTx := types.NewTransaction(nonce, bridgeAddr, big.NewInt(0), gasLimit, gasPrice, depositData)
 	signedDeposit, err := types.SignTx(depositTx, types.NewEIP155Signer(l1ChainID), pk)
 	if err != nil {
@@ -322,6 +357,8 @@ func (s *L1Sender) DepositUSDRIF() {
 		return
 	}
 
+	s.metrics.AppendLog("[usdrif] deposit tx sent %s to bridge %s, waiting for L1 receipt...",
+		signedDeposit.Hash().Hex(), bridgeAddr.Hex())
 	s.metrics.UpdateEventTxHash(eventID, signedDeposit.Hash().Hex())
 	s.metrics.UpdateEvent(eventID, EventPending, "confirming deposit on L1")
 
@@ -353,9 +390,13 @@ func (s *L1Sender) DepositUSDRIF() {
 	depositCost := receiptGasCost(depositReceipt)
 	totalGasCost.Add(&totalGasCost, depositCost)
 
+	approveF := 0.0
+	if approveCost != nil {
+		approveF = weiToFloat(approveCost)
+	}
 	s.metrics.AppendLog("[usdrif] COMPLETE! %s USDRIF deposited at L1 #%d. Total gas cost: %.8f RBTC (approve: %.8f, deposit: %.8f)",
 		weiToRBTCStr(amount), depositReceipt.BlockNumber.Uint64(),
-		weiToFloat(&totalGasCost), weiToFloat(approveCost), weiToFloat(depositCost))
+		weiToFloat(&totalGasCost), approveF, weiToFloat(depositCost))
 	s.metrics.SetUSDRIFDepositCost(weiToFloat(&totalGasCost))
 	s.metrics.UpdateEvent(eventID, EventComplete, fmt.Sprintf("L1 #%d", depositReceipt.BlockNumber.Uint64()))
 }
@@ -392,12 +433,23 @@ func (s *L1Sender) waitForL1Receipt(txHash common.Hash, label string) *types.Rec
 			return receipt
 		}
 	}
-	s.metrics.AppendLog("[l1] %s receipt timeout after 5min (tx %s)", label, txHash.Hex()[:10])
+	// Timeout — try to determine whether the tx is still pending or was dropped.
+	_, isPending, err := s.l1.TransactionByHash(s.ctx, txHash)
+	if err != nil {
+		s.metrics.AppendLog("[l1] %s receipt timeout after 5min (tx %s) — tx not found, likely dropped",
+			label, txHash.Hex()[:10])
+	} else if isPending {
+		s.metrics.AppendLog("[l1] %s receipt timeout after 5min (tx %s) — tx still pending, gas price may be too low",
+			label, txHash.Hex()[:10])
+	} else {
+		s.metrics.AppendLog("[l1] %s receipt timeout after 5min (tx %s) — tx mined but receipt unavailable",
+			label, txHash.Hex()[:10])
+	}
 	return nil
 }
 
-// Minimal ABI for ERC20 approve.
-const erc20ApproveABI = `[
+// Minimal ABI for ERC20 approve + allowance.
+const erc20ABI_JSON = `[
 	{
 		"inputs": [
 			{"name": "spender", "type": "address"},
@@ -406,6 +458,16 @@ const erc20ApproveABI = `[
 		"name": "approve",
 		"outputs": [{"name": "", "type": "bool"}],
 		"stateMutability": "nonpayable",
+		"type": "function"
+	},
+	{
+		"inputs": [
+			{"name": "owner", "type": "address"},
+			{"name": "spender", "type": "address"}
+		],
+		"name": "allowance",
+		"outputs": [{"name": "", "type": "uint256"}],
+		"stateMutability": "view",
 		"type": "function"
 	}
 ]`
