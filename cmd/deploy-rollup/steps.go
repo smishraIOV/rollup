@@ -364,11 +364,11 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 	abiEncodeCmd := exec.CommandContext(ctx, "cast", "abi-encode",
 		"f((uint256,uint256,uint256,uint256,uint256,uint256,bytes32,uint256,uint256,uint256,uint256,address,address,address,address,address,bool))",
 		fmt.Sprintf("(%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s,%t)",
-			604800, // withdrawalDelaySeconds (7 days)
-			126000, // minProposalSizeBytes
-			86400,  // challengePeriodSeconds (1 day)
-			604800, // proofMaturityDelaySeconds (7 days)
-			302400, // disputeGameFinalityDelaySeconds (3.5 days)
+			r.cfg.WithdrawalDelaySeconds,          // withdrawalDelaySeconds
+			126000,                                 // minProposalSizeBytes
+			86400,                                  // challengePeriodSeconds (1 day)
+			r.cfg.ProofMaturityDelaySeconds,        // proofMaturityDelaySeconds
+			r.cfg.DisputeGameFinalityDelaySeconds,  // disputeGameFinalityDelaySeconds
 			8,      // mipsVersion (MIPS64)
 			"0x0000000000000000000000000000000000000000000000000000000000000000", // devFeatureBitmap
 			73,     // faultGameV2MaxGameDepth
@@ -1088,7 +1088,7 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 		"faultGameMaxClockDuration":                302400,
 		"faultGameGenesisBlock":                    0,
 		"faultGameGenesisOutputRoot":               "0x0000000000000000000000000000000000000000000000000000000000000000",
-		"faultGameWithdrawalDelay":                 604800,
+		"faultGameWithdrawalDelay":                 r.cfg.WithdrawalDelaySeconds,
 		"preimageOracleMinProposalSize":            126000,
 		"preimageOracleChallengePeriod":            86400,
 	}

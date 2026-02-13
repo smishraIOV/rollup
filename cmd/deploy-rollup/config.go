@@ -51,6 +51,11 @@ type Config struct {
 	SkipFaultProofs  bool   // Skip deploying large fault proof contracts (RSK compatibility)
 	DeployDisputeGame bool  // Deploy dispute game stub to existing chain
 
+	// Fault-proof withdrawal delays (seconds). -1 means "use auto" (0 for testnet, mainnet defaults otherwise).
+	ProofMaturityDelaySeconds       int
+	DisputeGameFinalityDelaySeconds int
+	WithdrawalDelaySeconds          int
+
 	// Internal
 	masterLogFile *os.File
 }
@@ -115,6 +120,10 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		UseSplitDeploy:    cliCtx.Bool("use-split-deploy"),
 		SkipFaultProofs:   cliCtx.Bool("skip-fault-proofs"),
 		DeployDisputeGame: cliCtx.Bool("deploy-dispute-game"),
+
+		ProofMaturityDelaySeconds:       cliCtx.Int("proof-maturity-delay"),
+		DisputeGameFinalityDelaySeconds: cliCtx.Int("dispute-game-finality-delay"),
+		WithdrawalDelaySeconds:          cliCtx.Int("withdrawal-delay"),
 	}
 
 	// Auto-detect RSK testnet (chain ID 31) and set appropriate defaults
@@ -127,6 +136,28 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		}
 		if !cliCtx.IsSet("skip-fault-proofs") {
 			cfg.SkipFaultProofs = true
+		}
+		// Testnet: near-instant withdrawal finalization unless explicitly overridden.
+		// Minimum is 1 because the Solidity scripts reject 0 as "not set".
+		if !cliCtx.IsSet("proof-maturity-delay") {
+			cfg.ProofMaturityDelaySeconds = 1
+		}
+		if !cliCtx.IsSet("dispute-game-finality-delay") {
+			cfg.DisputeGameFinalityDelaySeconds = 1
+		}
+		if !cliCtx.IsSet("withdrawal-delay") {
+			cfg.WithdrawalDelaySeconds = 1
+		}
+	} else {
+		// Non-testnet: use mainnet-safe defaults unless explicitly overridden
+		if !cliCtx.IsSet("proof-maturity-delay") {
+			cfg.ProofMaturityDelaySeconds = 604800 // 7 days
+		}
+		if !cliCtx.IsSet("dispute-game-finality-delay") {
+			cfg.DisputeGameFinalityDelaySeconds = 302400 // 3.5 days
+		}
+		if !cliCtx.IsSet("withdrawal-delay") {
+			cfg.WithdrawalDelaySeconds = 604800 // 7 days
 		}
 	}
 

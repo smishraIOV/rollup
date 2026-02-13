@@ -159,12 +159,27 @@ Features:
 				Value:   false,
 				EnvVars: []string{"SKIP_FAULT_PROOFS"},
 			},
-			&cli.BoolFlag{
-				Name:    "deploy-dispute-game",
-				Usage:   "Deploy PermissionedDisputeGameStub to an existing chain (requires existing workdir with l1.json)",
-				Value:   false,
-				EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
-			},
+		&cli.BoolFlag{
+			Name:    "deploy-dispute-game",
+			Usage:   "Deploy PermissionedDisputeGameStub to an existing chain (requires existing workdir with l1.json)",
+			Value:   false,
+			EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
+		},
+		&cli.IntFlag{
+			Name:    "proof-maturity-delay",
+			Usage:   "Proof maturity delay in seconds before withdrawal finalization (default: 0 for RSK testnet, 604800 otherwise)",
+			EnvVars: []string{"PROOF_MATURITY_DELAY"},
+		},
+		&cli.IntFlag{
+			Name:    "dispute-game-finality-delay",
+			Usage:   "Dispute game finality delay in seconds (default: 0 for RSK testnet, 302400 otherwise)",
+			EnvVars: []string{"DISPUTE_GAME_FINALITY_DELAY"},
+		},
+		&cli.IntFlag{
+			Name:    "withdrawal-delay",
+			Usage:   "Withdrawal delay in seconds for DelayedWETH (default: 0 for RSK testnet, 604800 otherwise)",
+			EnvVars: []string{"WITHDRAWAL_DELAY"},
+		},
 		},
 		Action: runDeploy,
 	}
