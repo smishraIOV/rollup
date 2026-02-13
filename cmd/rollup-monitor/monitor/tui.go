@@ -25,6 +25,52 @@ const (
 	labelDeposits        = "Deposits & Withdrawals"
 )
 
+// chartFormulaEntry holds the title, formula, and description for a chart panel.
+type chartFormulaEntry struct {
+	Title       string
+	Formula     string
+	Description string
+}
+
+// chartFormulas maps each chart index (0-6) to its formula explanation.
+var chartFormulas = [numCharts]chartFormulaEntry{
+	{ // 0 – TPS
+		Title:       "TPS (Transactions Per Second)",
+		Formula:     "TPS = userTxCount / blockTime",
+		Description: "Number of non-deposit L2 transactions in the block divided by the\nblock time in seconds (clamped to a minimum of 2s).",
+	},
+	{ // 1 – L2 Tx Cost
+		Title:       "L2 Tx Cost (RBTC)",
+		Formula:     "cost = avg(gasPrice × gasUsed + l1Fee)",
+		Description: "Mean gas cost across user transactions in the L2 block.\ngasPrice × gasUsed gives the L2 execution cost, l1Fee is the L1\ndata-availability surcharge. The sum is converted from wei to RBTC.",
+	},
+	{ // 2 – L2 Tx Speed
+		Title:       "L2 Tx Speed (seconds)",
+		Formula:     "speed = receiptTime − sendTime",
+		Description: "Seconds elapsed from transaction submission to receipt confirmation.\nOnly recorded when the traffic simulator is active.",
+	},
+	{ // 3 – Txs / L2 Block
+		Title:       "Transactions per L2 Block",
+		Formula:     "count = len(non-deposit txs)",
+		Description: "Number of user (non-deposit) transactions included in each L2 block.\nDeposit transactions originating from L1 are excluded from the count.",
+	},
+	{ // 4 – Batcher Post Cost
+		Title:       "Batcher Post Cost (RBTC)",
+		Formula:     "cost = gasPrice × gasUsed",
+		Description: "Gas cost of the batcher transaction posted to the batch inbox on L1,\nconverted from wei to RBTC.",
+	},
+	{ // 5 – Batch Data / Compression Ratio
+		Title:       "Batch Data / Compression Ratio",
+		Formula:     "bytes = len(batcherTx.data)\nratio = comprRatioSum / comprRatioCount",
+		Description: "When compression metrics are unavailable: raw calldata size of the\nbatcher transaction in bytes.\nWhen available: compression ratio from op_batcher Prometheus metrics\n(channel_compr_ratio_sum / channel_compr_ratio_count).",
+	},
+	{ // 6 – Deposits & Withdrawals
+		Title:       "Deposits & Withdrawals",
+		Formula:     "deposits  = depositTxCount − 1\nwithdrawals = count(txs to L2ToL1MessagePasser)",
+		Description: "Deposits: number of deposit transactions in the L2 block minus 1\n(the L1-attributes system deposit is excluded).\nWithdrawals: number of transactions sent to the L2ToL1MessagePasser\npredeploy contract.",
+	},
+}
+
 // cmdRegistryEntry describes a single command for completion and help.
 type cmdRegistryEntry struct {
 	Cmd  string // e.g. "deposit rbtc"
@@ -194,6 +240,14 @@ type Model struct {
 	// Info overlay
 	showInfo bool
 
+	// Formula overlay (shows calculation for the selected chart)
+	showFormula bool
+
+	// Quit-with-save prompt
+	quitPromptActive bool   // whether the "save CSV?" prompt is showing
+	saveCSV          bool   // set to true if user confirmed save
+	statsPath        string // permanent CSV path (for display in prompt)
+
 	// Whether the initial auto-zoom to fit historical data has been applied.
 	initialZoomApplied bool
 
@@ -207,7 +261,7 @@ type Model struct {
 }
 
 // NewModel creates a new TUI Model.
-func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore) Model {
+func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore, statsPath string) Model {
 	numAccounts := cfg.TrafficAccounts
 	if numAccounts <= 0 {
 		numAccounts = 1
@@ -221,6 +275,7 @@ func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore) Model {
 		pollInterval:    cfg.PollInterval,
 		trafficRate:     cfg.TrafficRate,
 		trafficAccounts: numAccounts,
+		statsPath:       statsPath,
 	}
 	for i := range m.chartScales {
 		m.chartScales[i] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
@@ -242,6 +297,11 @@ func (m *Model) SetTrafficSimulator(ts *TrafficSimulator) {
 // SetL1Sender sets the L1 sender for the TUI.
 func (m *Model) SetL1Sender(s *L1Sender) {
 	m.l1Sender = s
+}
+
+// SaveCSV returns whether the user chose to save the CSV on quit.
+func (m Model) SaveCSV() bool {
+	return m.saveCSV
 }
 
 // showPrompt activates the prompt overlay for a missing config value.
@@ -324,7 +384,9 @@ func (m *Model) initCharts(w, h int) {
 }
 
 // chartSize calculates the width and height for each chart panel.
-func (m *Model) chartSize(termW, termH int) (int, int) {
+// pendingEventLines is the number of extra lines consumed by the pending events
+// panel (0 when no events are active).
+func (m *Model) chartSize(termW, termH int, pendingEventLines ...int) (int, int) {
 	cols := 2
 	chartRows := 4 // 3 paired rows + 1 deposits row
 
@@ -339,11 +401,16 @@ func (m *Model) chartSize(termW, termH int) (int, int) {
 	//   header:    3 lines (block info + balances/pending + costs/maxTPS)
 	//   per chart row: chartH + 3 (2 border + 1 title)
 	//   log panel: logLines + 3 (2 border + 1 title)
-	//   footer:    1 line
-	// Total = 3 + chartRows*(chartH+3) + (logLines+3) + 1
-	//       = chartRows*chartH + chartRows*3 + logLines + 7
-	// Solve: chartH = (termH - chartRows*3 - logLines - 7) / chartRows
-	overhead := chartRows*3 + logLines + 7
+	//   pending events panel: eventLines (0 when empty, else N events + 3 border/title)
+	//   footer:    1 line (or 2 when suggestions shown)
+	// Total = 3 + chartRows*(chartH+3) + (logLines+3) + eventLines + 1
+	//       = chartRows*chartH + chartRows*3 + logLines + eventLines + 7
+	// Solve: chartH = (termH - chartRows*3 - logLines - eventLines - 7) / chartRows
+	evtLines := 0
+	if len(pendingEventLines) > 0 {
+		evtLines = pendingEventLines[0]
+	}
+	overhead := chartRows*3 + logLines + evtLines + 7
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -469,13 +536,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// When quit prompt is visible, handle y/n/esc/enter.
+		if m.quitPromptActive {
+			switch msg.String() {
+			case "y", "enter":
+				m.saveCSV = true
+				return m, tea.Quit
+			case "n", "esc":
+				m.saveCSV = false
+				return m, tea.Quit
+			case "ctrl+c":
+				return m, tea.Quit
+			default:
+				return m, nil
+			}
+		}
+
 		// When help overlay is visible, only allow dismissing it or quitting.
 		if m.showHelp {
 			switch msg.String() {
 			case "?", "esc":
 				m.showHelp = false
 				return m, nil
-			case "q", "ctrl+c":
+			case "ctrl+c":
 				return m, tea.Quit
 			default:
 				return m, nil
@@ -485,7 +568,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// When info overlay is visible, dismiss on Esc or any key.
 		if m.showInfo {
 			switch msg.String() {
-			case "q", "ctrl+c":
+			case "ctrl+c":
 				return m, tea.Quit
 			default:
 				m.showInfo = false
@@ -493,11 +576,25 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// When formula overlay is visible, dismiss on any key.
+		if m.showFormula {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			default:
+				m.showFormula = false
+				return m, nil
+			}
+		}
+
 		switch msg.String() {
-		case "q", "ctrl+c":
+		case "ctrl+c":
 			return m, tea.Quit
 		case "?":
 			m.showHelp = true
+			return m, nil
+		case "f":
+			m.showFormula = true
 			return m, nil
 		case ":":
 			ti := textinput.New()
@@ -849,8 +946,9 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 		m.showHelp = true
 		return m, nil
 
-	case "quit", "q":
-		return m, tea.Quit
+	case "quit":
+		m.quitPromptActive = true
+		return m, nil
 
 	default:
 		m.metrics.AppendLog("[cmd] unknown command: %s", verb)
@@ -972,6 +1070,20 @@ func (m *Model) chartByIndex(i int) *timeserieslinechart.Model {
 // all chart data. Each tick we clear and re-push to avoid duplicating data.
 func (m *Model) refreshCharts() {
 	snap := m.metrics.GetSnapshot()
+
+	// Resize charts to account for pending events panel height.
+	evtLines := 0
+	if len(snap.PendingEvents) > 0 {
+		evtLines = len(snap.PendingEvents) + 3
+	}
+	cw, ch := m.chartSize(m.width, m.height, evtLines)
+	m.chartTPS.Resize(cw, ch)
+	m.chartL2TxCost.Resize(cw, ch)
+	m.chartL2TxSpeed.Resize(cw, ch)
+	m.chartL2TxCount.Resize(cw, ch)
+	m.chartBatcherPostCost.Resize(cw, ch)
+	m.chartBatcherData.Resize(cw, ch)
+	m.chartDeposits.Resize(cw, ch)
 
 	// On the first tick with data, auto-widen the time window so historical
 	// data (from CSV or chain backfill) is immediately visible.
@@ -1139,7 +1251,13 @@ func (m *Model) applyChartZoom(chart *timeserieslinechart.Model, scale chartScal
 // View implements tea.Model.
 func (m Model) View() string {
 	snap := m.metrics.GetSnapshot()
-	cw, _ := m.chartSize(m.width, m.height)
+
+	// Account for pending events panel height in chart sizing.
+	evtLines := 0
+	if len(snap.PendingEvents) > 0 {
+		evtLines = len(snap.PendingEvents) + 3 // events + border (2) + title (1)
+	}
+	cw, _ := m.chartSize(m.width, m.height, evtLines)
 
 	// Header line 1: block info + counters
 	l2Info := fmt.Sprintf("L2: #%d", snap.LatestL2Block)
@@ -1282,7 +1400,7 @@ func (m Model) View() string {
 			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 		}
 		footer = statusStyle.Render(fmt.Sprintf(
-			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  ?: help  q: quit",
+			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  ?: help  ctrl+c: quit",
 			snap.Status, trafficStr, m.pollInterval,
 		))
 	}
@@ -1294,6 +1412,14 @@ func (m Model) View() string {
 	}
 	baseParts = append(baseParts, footer)
 	base := lipgloss.JoinVertical(lipgloss.Left, baseParts...)
+
+	if m.quitPromptActive {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderQuitPromptOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
 
 	if m.promptActive {
 		return lipgloss.Place(m.width, m.height,
@@ -1315,6 +1441,14 @@ func (m Model) View() string {
 		return lipgloss.Place(m.width, m.height,
 			lipgloss.Center, lipgloss.Center,
 			m.renderInfoOverlay(snap),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+
+	if m.showFormula {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderFormulaOverlay(),
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	}
@@ -1381,7 +1515,8 @@ func (m Model) renderHelpOverlay() string {
 		"",
 		key(":", "Enter command mode"),
 		key("?", "Toggle this help"),
-		key("q / Ctrl+C", "Quit"),
+		key("f", "Show chart formula"),
+		key("Ctrl+C", "Quit"),
 		key("Tab/S-Tab", "Select chart / cycle suggestions"),
 		key("Up / Down", "Zoom Y-axis in / out"),
 		key("Left/Right", "Zoom time window in / out"),
@@ -1571,6 +1706,83 @@ func redactURL(u string) string {
 		}
 	}
 	return u
+}
+
+// renderFormulaOverlay returns a styled popup showing the formula for the selected chart.
+func (m Model) renderFormulaOverlay() string {
+	entry := chartFormulas[m.selectedChart]
+
+	titleStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	formulaStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("99"))
+
+	descStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	sectionStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("214"))
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	content := strings.Join([]string{
+		titleStyle.Render(entry.Title),
+		"",
+		sectionStyle.Render("Formula"),
+		formulaStyle.Render(entry.Formula),
+		"",
+		sectionStyle.Render("Description"),
+		descStyle.Render(entry.Description),
+		"",
+		hintStyle.Render("      Press any key to close"),
+	}, "\n")
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
+	return box
+}
+
+// renderQuitPromptOverlay returns a styled popup asking whether to save the CSV before quitting.
+func (m Model) renderQuitPromptOverlay() string {
+	titleStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	descStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	pathStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("99"))
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	content := strings.Join([]string{
+		titleStyle.Render("Save session data?"),
+		"",
+		descStyle.Render("CSV will be saved to:"),
+		pathStyle.Render(m.statsPath),
+		"",
+		hintStyle.Render("y/Enter: Save and quit  |  n/Esc: Quit without saving"),
+	}, "\n")
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
+	return box
 }
 
 // renderPendingEventsPanel renders the pending events section if there are any events.

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -167,18 +168,30 @@ func run(c *cli.Context) error {
 		}
 	}
 
-	// Open stats CSV file for analytics export (append mode)
-	statsFile, err := os.OpenFile(statsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	// Open a temporary file for stats CSV export during the session.
+	// If a permanent CSV already exists, copy it into the temp file first
+	// so that saving on :quit preserves the full history.
+	// On ctrl+c the temp file is cleaned up automatically.
+	tmpStatsFile, err := os.CreateTemp("", "rollup-monitor-stats-*.csv")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: could not open stats file %s: %v\n", statsPath, err)
+		fmt.Fprintf(os.Stderr, "Warning: could not create temp stats file: %v\n", err)
 	} else {
-		defer statsFile.Close()
-		// Only write header if file is new (empty)
-		if fi, serr := statsFile.Stat(); serr == nil && fi.Size() == 0 {
-			metrics.SetStatsFile(statsFile)
+		defer func() {
+			tmpStatsFile.Close()
+			// Clean up temp file if it still exists (not moved).
+			os.Remove(tmpStatsFile.Name())
+		}()
+		// Copy existing permanent CSV into the temp file so history is preserved.
+		if existing, oerr := os.Open(statsPath); oerr == nil {
+			if _, cerr := io.Copy(tmpStatsFile, existing); cerr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not copy existing stats to temp: %v\n", cerr)
+			}
+			existing.Close()
+			// Existing file already has a header; append new rows without a second header.
+			metrics.SetStatsFileNoHeader(tmpStatsFile)
 		} else {
-			// File already has content; just set the writer (no header)
-			metrics.SetStatsFileNoHeader(statsFile)
+			// No existing file; write header for a fresh CSV.
+			metrics.SetStatsFile(tmpStatsFile)
 		}
 	}
 
@@ -187,7 +200,7 @@ func run(c *cli.Context) error {
 	defer cancel()
 
 	// Create TUI model
-	m := monitor.NewModel(ctx, cfg, metrics)
+	m := monitor.NewModel(ctx, cfg, metrics, statsPath)
 
 	collector, err := monitor.NewCollector(ctx, cfg, metrics)
 	if err != nil {
@@ -243,10 +256,49 @@ func run(c *cli.Context) error {
 
 	// Run the TUI
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	if _, err := p.Run(); err != nil {
+	finalModel, err := p.Run()
+	if err != nil {
 		return fmt.Errorf("TUI error: %w", err)
+	}
+
+	// If the user chose to save the CSV via :quit, move the temp file
+	// to the permanent location.
+	if fm, ok := finalModel.(monitor.Model); ok && fm.SaveCSV() && tmpStatsFile != nil {
+		tmpName := tmpStatsFile.Name()
+		tmpStatsFile.Close()
+		if rerr := os.Rename(tmpName, statsPath); rerr != nil {
+			// Rename may fail across filesystems; fall back to copy.
+			if cerr := copyFile(tmpName, statsPath); cerr != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not save stats CSV to %s: %v\n", statsPath, cerr)
+			} else {
+				os.Remove(tmpName)
+				fmt.Fprintf(os.Stderr, "Stats CSV saved to %s\n", statsPath)
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "Stats CSV saved to %s\n", statsPath)
+		}
 	}
 
 	cancel()
 	return nil
+}
+
+// copyFile copies the contents of src to dst, creating or truncating dst.
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	if _, err := io.Copy(out, in); err != nil {
+		return err
+	}
+	return out.Close()
 }
