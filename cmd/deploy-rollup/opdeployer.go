@@ -366,11 +366,32 @@ func WriteOpDeployerFiles(ctx context.Context, cfg *Config, state *DeploymentSta
 
 // getLatestL1Block gets the latest L1 block info for startBlock
 func getLatestL1Block(ctx context.Context, rpcURL string) (*StartBlock, error) {
-	// Use cast to get the latest block
-	cmd := exec.CommandContext(ctx, "cast", "block", "latest", "--json", "--rpc-url", rpcURL)
+	// Fetch a block a few confirmations behind the tip to avoid reorgs.
+	// RSK testnet has ~30s block times; 5 blocks ≈ 2.5 minutes of safety.
+	const confirmations = 5
+
+	// Get latest block number
+	numCmd := exec.CommandContext(ctx, "cast", "block-number", "--rpc-url", rpcURL)
+	numOutput, err := numCmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get latest block number: %w", err)
+	}
+
+	var latestNum uint64
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(numOutput)), "%d", &latestNum); err != nil {
+		return nil, fmt.Errorf("failed to parse block number %q: %w", strings.TrimSpace(string(numOutput)), err)
+	}
+
+	safeNum := latestNum
+	if latestNum > confirmations {
+		safeNum = latestNum - confirmations
+	}
+
+	// Fetch the confirmed block by number
+	cmd := exec.CommandContext(ctx, "cast", "block", fmt.Sprintf("%d", safeNum), "--json", "--rpc-url", rpcURL)
 	output, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get latest block: %w", err)
+		return nil, fmt.Errorf("failed to get block %d: %w", safeNum, err)
 	}
 
 	var blockData map[string]interface{}
