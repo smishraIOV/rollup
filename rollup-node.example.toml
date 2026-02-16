@@ -1,0 +1,340 @@
+# rollup-node.toml — Example configuration file for rollup-node.
+#
+# All values shown below are the RSK defaults. You only need to include
+# settings you want to override; omitted fields keep their defaults.
+#
+# Precedence (highest to lowest):
+#   1. CLI flags (e.g. --l1-rpc, --batcher-poll-interval)
+#   2. This TOML config file (explicit values)
+#   3. Workdir auto-discovery (when workdir is set)
+#   4. Hardcoded RSK defaults
+#
+# Usage (minimal):
+#   rollup-node --config rollup-node.toml
+#
+# All paths in this file are resolved relative to this config file's directory,
+# unless they are absolute paths.
+
+# ==============================================================================
+# Core settings
+# These replace the most common CLI flags.
+# ==============================================================================
+
+# L1 RPC endpoint URL (required).
+# l1_rpc = "http://localhost:7777"
+
+# L1 Beacon API endpoint URL (optional; RSK/PoW chains don't need a real beacon).
+# l1_beacon = ""
+
+# Path to L1 chain config JSON file (optional; will try known chains if not set).
+# Auto-discovered from workdir as l1-chainconfig.json.
+# l1_chain_config = "./l1-chainconfig.json"
+
+# Path to rollup config JSON file (required).
+# Auto-discovered from workdir as rollup.json.
+# rollup_config = "./rollup.json"
+
+# Path to genesis JSON file (required).
+# Auto-discovered from workdir as genesis.json.
+# genesis = "./genesis.json"
+
+# Data directory for op-geth (required).
+# Auto-discovered from workdir as op-geth-data.
+# datadir = "./op-geth-data"
+
+# Path to JWT secret file (will be created if it doesn't exist).
+# jwt_secret = "./jwt.txt"
+
+# Enable sequencer mode.
+# sequencer = false
+
+# Workdir: path to a deployment output directory.
+# When set, rollup-node auto-discovers configuration files within this directory:
+#   - rollup.json      → rollup_config
+#   - genesis.json      → genesis
+#   - l1-chainconfig.json → l1_chain_config
+#   - op-geth-data      → datadir
+#   - deployment_state.json → proposer dgf_address (opChain.disputeGameFactoryProxy)
+#
+# Explicit settings above take precedence over workdir auto-discovery.
+# Example: if your deployment output lives in ./my-deploy/:
+# workdir = "./my-deploy"
+
+# ==============================================================================
+# Batcher (batch submitter) configuration
+# Enable with enabled = true (replaces --with-batcher CLI flag).
+# ==============================================================================
+[batcher]
+# enabled = false
+
+# WARNING: storing private keys in config files risks secret leaks.
+# Ensure this file has restricted permissions and is NOT committed to version control.
+# private_key = ""
+# How often the batcher polls L2 for new blocks.
+# poll_interval = "2s"
+
+# Maximum number of L1 blocks to keep a channel open (0 = disabled).
+# max_channel_duration = 0
+
+# Maximum size of a batch transaction submitted to L1, in bytes.
+# Ignored when using blobs.
+# max_l1_tx_size = 120000
+
+# Safety margin in L1 blocks subtracted from channel timeout.
+# sub_safety_margin = 10
+
+# Maximum number of concurrent pending transactions (0 = no limit).
+# max_pending_transactions = 1
+
+# Maximum number of blocks to add to a span batch (0 = no maximum).
+# max_blocks_per_span_batch = 0
+
+# Target number of frames per channel.
+# target_num_frames = 1
+
+# Approximate compression ratio (for ratio compressor).
+# approx_compr_ratio = 0.4
+
+# Compressor type. One of: "shadow", "ratio", "none".
+# compressor = "shadow"
+
+# Compression algorithm. One of: "zlib", "brotli", "brotli-9", "brotli-10", "brotli-11".
+# compression_algo = "zlib"
+
+# Start in stopped state (requires admin RPC to resume batching).
+# stopped = false
+
+# Wait for sequencer to sync at startup.
+# wait_node_sync = false
+
+# How many blocks back to look for recent batcher txs at startup (0 = use current head).
+# check_recent_txs_depth = 0
+
+# Batch type. 0 = SingularBatch, 1 = SpanBatch.
+# batch_type = 0
+
+# Data availability type. One of: "calldata", "blobs", "auto".
+# RSK doesn't support blobs.
+# data_availability_type = "calldata"
+
+# Batcher transaction manager settings.
+[batcher.txmgr]
+# num_confirmations = 1
+# safe_abort_nonce_too_low_count = 3
+# fee_limit_multiplier = 5
+# fee_limit_threshold_gwei = 100.0
+# min_tip_cap_gwei = 0.0
+# min_base_fee_gwei = 0.0
+# max_tip_cap_gwei = 0.0
+# max_base_fee_gwei = 0.0
+# rebroadcast_interval = "12s"
+# resubmission_timeout = "48s"
+# network_timeout = "10s"
+# retry_interval = "1s"
+# max_retries = 10
+# tx_send_timeout = "0s"
+# tx_not_in_mempool_timeout = "2m"
+# receipt_query_interval = "1s"
+
+# Batcher RPC server settings.
+[batcher.rpc]
+# listen_addr = "127.0.0.1"
+# listen_port = 8548
+# enable_admin = true
+
+# Batcher logging settings.
+[batcher.log]
+# level = "info"       # trace, debug, info, warn, error, crit
+# color = true
+# format = "terminal"  # terminal, logfmt, json, jsonms
+
+# Batcher metrics settings.
+[batcher.metrics]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 7300
+
+# Batcher pprof settings.
+[batcher.pprof]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 6060
+
+# Batcher throttle settings. RSK defaults disable throttling.
+[batcher.throttle]
+# controller_type = "step"   # step, linear, quadratic, pid
+# lower_threshold = 0        # 0 disables throttling
+# upper_threshold = 0
+# tx_size_lower_limit = 0
+# tx_size_upper_limit = 0
+# block_size_lower_limit = 0
+# block_size_upper_limit = 0
+
+
+# ==============================================================================
+# Proposer (L2 output submitter) configuration
+# Enable with enabled = true (replaces --with-proposer CLI flag).
+# ==============================================================================
+[proposer]
+# enabled = false
+
+# WARNING: storing private keys in config files risks secret leaks.
+# Ensure this file has restricted permissions and is NOT committed to version control.
+# private_key = ""
+# How often to check whether it's time to propose an output root.
+# poll_interval = "2s"
+
+# Allow proposals for L2 blocks derived from non-finalized L1 data.
+# Required for PoW L1 chains like RSK that have no finality beacon.
+# allow_non_finalized = true
+
+# Duration between checks for the active sequencer endpoint.
+# active_sequencer_check_duration = "5s"
+
+# Wait for rollup node to sync to a recent block at startup.
+# wait_node_sync = false
+
+# DisputeGameFactory contract address on L1.
+# Can also be set via --dispute-game-factory-address CLI flag.
+# Auto-discovered from deployment_state.json in workdir (opChain.disputeGameFactoryProxy).
+# dgf_address = ""
+
+# Interval between submitting L2 output proposals.
+# Can also be set via --proposer-proposal-interval CLI flag.
+# proposal_interval = "2m"
+
+# Dispute game type (1 = permissioned).
+# Can also be set via --proposer-game-type CLI flag.
+# dispute_game_type = 1
+
+# Proposer transaction manager settings.
+[proposer.txmgr]
+# num_confirmations = 1
+# safe_abort_nonce_too_low_count = 3
+# fee_limit_multiplier = 5
+# fee_limit_threshold_gwei = 100.0
+# min_tip_cap_gwei = 0.0
+# min_base_fee_gwei = 0.0
+# max_tip_cap_gwei = 0.0
+# max_base_fee_gwei = 0.0
+# rebroadcast_interval = "12s"
+# resubmission_timeout = "48s"
+# network_timeout = "10s"
+# retry_interval = "1s"
+# max_retries = 10
+# tx_send_timeout = "0s"
+# tx_not_in_mempool_timeout = "2m"
+# receipt_query_interval = "1s"
+
+# Proposer RPC server settings.
+[proposer.rpc]
+# listen_addr = "127.0.0.1"
+# listen_port = 8560
+# enable_admin = true
+
+# Proposer logging settings.
+[proposer.log]
+# level = "info"
+# color = true
+# format = "terminal"
+
+# Proposer metrics settings.
+[proposer.metrics]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 7300
+
+# Proposer pprof settings.
+[proposer.pprof]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 6060
+
+
+# ==============================================================================
+# Node (op-node consensus layer) configuration
+# ==============================================================================
+[node]
+# Interval for polling L1 for finalized/safe blocks.
+# Disabled (0) for RSK since it doesn't support "safe"/"finalized" block labels.
+# l1_epoch_poll_interval = "0s"
+
+# Path to store safe head database. Defaults to <datadir>/safedb.
+# safe_db_path = ""
+
+# Halt when detecting an unsupported signaled protocol version change.
+# Empty string disables. Values: "major", "minor", "patch".
+# rollup_halt = ""
+
+# L1 RPC endpoint tuning.
+[node.l1]
+# Trust L1 RPC responses (skip re-verification of headers, tx senders).
+# trust_rpc = true
+
+# RPC provider kind. Affects receipt fetching strategy.
+# One of: "basic", "any", "standard", "alchemy", "quicknode", "infura",
+#          "parity", "nethermind", "debug_geth", "erigon".
+# rpc_kind = "basic"
+
+# Self-imposed rate limit on L1 requests (0 = no limit).
+# rate_limit = 0.0
+
+# Maximum RPC batch size (also the burst amount for rate limiting).
+# batch_size = 20
+
+# Interval between polling for the latest L1 block (HTTP connections).
+# http_poll_interval = "100ms"
+
+# Maximum number of concurrent L1 RPC requests.
+# max_concurrency = 10
+
+# Cache size for blocks, receipts, and transactions (0 = use default).
+# cache_size = 0
+
+# L1 Beacon API tuning.
+[node.beacon]
+# Ignore beacon health check failures at startup.
+# Required for PoW chains that don't have a beacon.
+# check_ignore = true
+
+# Fetch all blob sidecars and filter locally instead of requesting specific indices.
+# fetch_all_sidecars = false
+
+# Sequencer / driver settings.
+[node.driver]
+# Distance (in L1 blocks) to keep from the L1 head when reading L1 data for derivation.
+# verifier_conf_depth = 0
+
+# Distance (in L1 blocks) to keep from the L1 head as origin when sequencing.
+# sequencer_conf_depth = 2
+
+# Start sequencer in stopped state.
+# sequencer_stopped = false
+
+# Maximum L2 blocks between safe and unsafe head (0 = disabled).
+# sequencer_max_safe_lag = 0
+
+# Time allocated for sealing a block before its timestamp (0 = auto 50ms).
+# sequencer_sealing_duration = "0s"
+
+# Number of L1 blocks to look back for finality verification.
+# Uses default calculation if not set.
+# finality_lookback = 0
+
+# Number of L1 blocks to traverse before trying to finalize L2 blocks again.
+# Defaults to 64 if not set.
+# finality_delay = 0
+
+# Sync mode settings.
+[node.sync]
+# Sync mode. One of: "consensus-layer", "execution-layer".
+# sync_mode = "consensus-layer"
+
+# Skip L1-origin sanity checks during walk-back to speed up reset.
+# skip_sync_start_check = true
+
+# op-node RPC server settings.
+[node.rpc]
+# listen_addr = "127.0.0.1"
+# listen_port = 9545
+# enable_admin = true

@@ -27,3 +27,4 @@ go.work.sum
 __debug_*
 
 !RSK_COMPATIBILITY_BLOCKERS.md
+!rollup-node.example.toml

@@ -59,10 +59,9 @@ func main() {
 		Usage: "Run op-geth execution layer and op-node consensus layer as a single rollup node",
 		Flags: []cli.Flag{
 			&cli.StringFlag{
-				Name:     "l1-rpc",
-				Usage:    "L1 RPC endpoint URL",
-				Required: true,
-				EnvVars:  []string{"L1_RPC"},
+				Name:    "l1-rpc",
+				Usage:   "L1 RPC endpoint URL (can also be set in TOML config)",
+				EnvVars: []string{"L1_RPC"},
 			},
 			&cli.StringFlag{
 				Name:     "l1-beacon",
@@ -71,22 +70,19 @@ func main() {
 				EnvVars:  []string{"L1_BEACON"},
 			},
 			&cli.StringFlag{
-				Name:     "rollup-config",
-				Usage:    "Path to rollup config JSON file",
-				Required: true,
-				EnvVars:  []string{"ROLLUP_CONFIG"},
+				Name:    "rollup-config",
+				Usage:   "Path to rollup config JSON file (can also be set in TOML config or auto-discovered from workdir)",
+				EnvVars: []string{"ROLLUP_CONFIG"},
 			},
 			&cli.StringFlag{
-				Name:     "genesis",
-				Usage:    "Path to genesis JSON file",
-				Required: true,
-				EnvVars:  []string{"GENESIS"},
+				Name:    "genesis",
+				Usage:   "Path to genesis JSON file (can also be set in TOML config or auto-discovered from workdir)",
+				EnvVars: []string{"GENESIS"},
 			},
 			&cli.StringFlag{
-				Name:     "datadir",
-				Usage:    "Data directory for op-geth",
-				Required: true,
-				EnvVars:  []string{"DATADIR"},
+				Name:    "datadir",
+				Usage:   "Data directory for op-geth (can also be set in TOML config or auto-discovered from workdir)",
+				EnvVars: []string{"DATADIR"},
 			},
 			&cli.StringFlag{
 				Name:     "jwt-secret",
@@ -208,9 +204,15 @@ func main() {
 				Value:   1,
 				EnvVars: []string{"PROPOSER_GAME_TYPE"},
 			},
-			// Consensus health watchdog flags
-			&cli.DurationFlag{
-				Name:    "consensus-monitor-window",
+		// Config file
+		&cli.StringFlag{
+			Name:    "config",
+			Usage:   "Path to TOML config file for overriding subsystem defaults (batcher, proposer, op-node)",
+			EnvVars: []string{"ROLLUP_NODE_CONFIG"},
+		},
+		// Consensus health watchdog flags
+		&cli.DurationFlag{
+			Name:    "consensus-monitor-window",
 				Usage:   "Time window for counting consensus engine errors before triggering a restart",
 				Value:   2 * time.Minute,
 				EnvVars: []string{"CONSENSUS_MONITOR_WINDOW"},
@@ -266,50 +268,137 @@ func runRollupNode(cliCtx *cli.Context) error {
 		cancel()
 	}()
 
+	// Load optional TOML config file
+	var tomlCfg *RollupNodeConfig
+	if configPath := cliCtx.String("config"); configPath != "" {
+		var err error
+		tomlCfg, err = loadConfig(configPath)
+		if err != nil {
+			return fmt.Errorf("failed to load config file: %w", err)
+		}
+		log.Info("Loaded TOML config file", "path", configPath)
+	}
+
+	// Resolve core settings with precedence: CLI > TOML > defaults
+	var tomlL1RPC, tomlL1Beacon, tomlL1ChainConfig, tomlRollupConfig, tomlGenesis, tomlDatadir, tomlJWTSecret *string
+	var tomlSequencer *bool
+	if tomlCfg != nil {
+		tomlL1RPC = tomlCfg.L1RPC
+		tomlL1Beacon = tomlCfg.L1Beacon
+		tomlL1ChainConfig = tomlCfg.L1ChainConfig
+		tomlRollupConfig = tomlCfg.RollupConfig
+		tomlGenesis = tomlCfg.Genesis
+		tomlDatadir = tomlCfg.Datadir
+		tomlJWTSecret = tomlCfg.JWTSecret
+		tomlSequencer = tomlCfg.Sequencer
+	}
+
+	resolvedL1RPC := CoreSetting(cliCtx.IsSet("l1-rpc"), cliCtx.String("l1-rpc"), tomlL1RPC, "")
+	resolvedL1Beacon := CoreSetting(cliCtx.IsSet("l1-beacon"), cliCtx.String("l1-beacon"), tomlL1Beacon, "")
+	resolvedL1ChainConfig := CoreSetting(cliCtx.IsSet("l1-chain-config"), cliCtx.String("l1-chain-config"), tomlL1ChainConfig, "")
+	resolvedRollupConfig := CoreSetting(cliCtx.IsSet("rollup-config"), cliCtx.String("rollup-config"), tomlRollupConfig, "")
+	resolvedGenesis := CoreSetting(cliCtx.IsSet("genesis"), cliCtx.String("genesis"), tomlGenesis, "")
+	resolvedDatadir := CoreSetting(cliCtx.IsSet("datadir"), cliCtx.String("datadir"), tomlDatadir, "")
+	resolvedJWTSecret := CoreSetting(cliCtx.IsSet("jwt-secret"), cliCtx.String("jwt-secret"), tomlJWTSecret, "jwt.txt")
+	resolvedSequencer := CoreBool(cliCtx.IsSet("sequencer"), cliCtx.Bool("sequencer"), tomlSequencer, false)
+
+	// Validate required core settings
+	if resolvedL1RPC == "" {
+		return fmt.Errorf("l1-rpc is required (set via --l1-rpc flag or l1_rpc in config file)")
+	}
+	if resolvedRollupConfig == "" {
+		return fmt.Errorf("rollup-config is required (set via --rollup-config flag, rollup_config in config file, or workdir auto-discovery)")
+	}
+	if resolvedGenesis == "" {
+		return fmt.Errorf("genesis is required (set via --genesis flag, genesis in config file, or workdir auto-discovery)")
+	}
+	if resolvedDatadir == "" {
+		return fmt.Errorf("datadir is required (set via --datadir flag, datadir in config file, or workdir auto-discovery)")
+	}
+
+	// Resolve batcher/proposer enable flags and private keys
+	withBatcher := CoreBool(cliCtx.IsSet("with-batcher"), cliCtx.Bool("with-batcher"),
+		func() *bool {
+			if tomlCfg != nil && tomlCfg.Batcher != nil {
+				return tomlCfg.Batcher.Enabled
+			}
+			return nil
+		}(), false)
+
+	batcherPrivateKey := CoreSetting(cliCtx.IsSet("batcher-private-key"), cliCtx.String("batcher-private-key"),
+		func() *string {
+			if tomlCfg != nil && tomlCfg.Batcher != nil {
+				return tomlCfg.Batcher.PrivateKey
+			}
+			return nil
+		}(), "")
+
+	withProposer := CoreBool(cliCtx.IsSet("with-proposer"), cliCtx.Bool("with-proposer"),
+		func() *bool {
+			if tomlCfg != nil && tomlCfg.Proposer != nil {
+				return tomlCfg.Proposer.Enabled
+			}
+			return nil
+		}(), false)
+
+	proposerPrivateKey := CoreSetting(cliCtx.IsSet("proposer-private-key"), cliCtx.String("proposer-private-key"),
+		func() *string {
+			if tomlCfg != nil && tomlCfg.Proposer != nil {
+				return tomlCfg.Proposer.PrivateKey
+			}
+			return nil
+		}(), "")
+
+	proposerDGFAddress := CoreSetting(cliCtx.IsSet("dispute-game-factory-address"), cliCtx.String("dispute-game-factory-address"),
+		func() *string {
+			if tomlCfg != nil && tomlCfg.Proposer != nil {
+				return tomlCfg.Proposer.DGFAddress
+			}
+			return nil
+		}(), "")
+
 	// Ensure JWT secret exists
-	jwtPath := cliCtx.String("jwt-secret")
-	if err := ensureJWTSecret(jwtPath); err != nil {
+	if err := ensureJWTSecret(resolvedJWTSecret); err != nil {
 		return fmt.Errorf("failed to ensure JWT secret: %w", err)
 	}
 
 	// Load genesis
-	genesisPath := cliCtx.String("genesis")
-	genesis, err := loadGenesis(genesisPath)
+	genesis, err := loadGenesis(resolvedGenesis)
 	if err != nil {
 		return fmt.Errorf("failed to load genesis: %w", err)
 	}
 
-	// Validate batcher/proposer flags early (before entering the restart loop)
-	if cliCtx.Bool("with-batcher") && cliCtx.String("batcher-private-key") == "" {
-		return fmt.Errorf("--batcher-private-key is required when --with-batcher is enabled")
+	// Validate batcher/proposer settings early
+	if withBatcher && batcherPrivateKey == "" {
+		return fmt.Errorf("batcher private key is required when batcher is enabled (set via --batcher-private-key or [batcher] private_key in config)")
 	}
-	if cliCtx.Bool("with-proposer") {
-		if cliCtx.String("proposer-private-key") == "" {
-			return fmt.Errorf("--proposer-private-key is required when --with-proposer is enabled")
+	if withProposer {
+		if proposerPrivateKey == "" {
+			return fmt.Errorf("proposer private key is required when proposer is enabled (set via --proposer-private-key or [proposer] private_key in config)")
 		}
-		if cliCtx.String("dispute-game-factory-address") == "" {
-			return fmt.Errorf("--dispute-game-factory-address is required when --with-proposer is enabled")
+		if proposerDGFAddress == "" {
+			return fmt.Errorf("dispute-game-factory-address is required when proposer is enabled (set via --dispute-game-factory-address, [proposer] dgf_address in config, or workdir auto-discovery)")
 		}
 	}
 
 	// Count total startup steps for logging
 	totalSteps := 4
-	if cliCtx.Bool("with-batcher") {
+	if withBatcher {
 		totalSteps++
 	}
-	if cliCtx.Bool("with-proposer") {
+	if withProposer {
 		totalSteps++
 	}
 
 	// ── Phase 1: Start op-geth (stays up for the lifetime of the process) ──
 
 	logStep(fmt.Sprintf("STEP 1/%d: Initializing op-geth datadir if needed...", totalSteps))
-	if err := initializeOpGeth(cliCtx, genesis); err != nil {
+	if err := initializeOpGeth(resolvedDatadir, genesis); err != nil {
 		return fmt.Errorf("failed to initialize op-geth: %w", err)
 	}
 
 	logStep(fmt.Sprintf("STEP 2/%d: Starting op-geth execution layer...", totalSteps))
-	gethNode, err := startOpGeth(mainCtx, cliCtx, genesis)
+	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis)
 	if err != nil {
 		return fmt.Errorf("failed to start op-geth: %w", err)
 	}
@@ -328,6 +417,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 	// Start execution layer health monitoring (independent of consensus restarts)
 	go monitorExecutionLayer(mainCtx, cancel, cliCtx)
 
+	jwtPath := resolvedJWTSecret
 	engineEndpoint := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-auth-addr"), cliCtx.Int("l2-auth-port"))
 
 	// Read consensus watchdog configuration
@@ -376,7 +466,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 		} else {
 			logStep(fmt.Sprintf("Restarting op-node consensus layer (attempt %d)...", iteration))
 		}
-		opNode, err := startOpNode(mainCtx, cliCtx, engineEndpoint, jwtPath, monitor)
+		opNode, err := startOpNode(mainCtx, cliCtx, engineEndpoint, jwtPath, monitor, tomlCfg, resolvedL1RPC, resolvedL1Beacon, resolvedL1ChainConfig, resolvedRollupConfig, resolvedDatadir, resolvedSequencer)
 		if err != nil {
 			return fmt.Errorf("failed to start op-node: %w", err)
 		}
@@ -392,7 +482,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 
 		// Start batcher (optional)
 		var batcherSvc *batcher.BatcherService
-		if cliCtx.Bool("with-batcher") {
+		if withBatcher {
 			// Wait a moment for op-node RPC to be ready
 			time.Sleep(2 * time.Second)
 
@@ -403,7 +493,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting batcher...")
 			}
 
-			batcherSvc, err = startBatcher(mainCtx, cliCtx)
+			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey)
 			if err != nil {
 				stopConsensusLayer(nil, nil, opNode)
 				return fmt.Errorf("failed to start batcher: %w", err)
@@ -417,14 +507,14 @@ func runRollupNode(cliCtx *cli.Context) error {
 
 		// Start proposer (optional)
 		var proposerSvc *ps.ProposerService
-		if cliCtx.Bool("with-proposer") {
+		if withProposer {
 			// Wait a moment for op-node RPC to be ready (if batcher didn't already wait)
-			if !cliCtx.Bool("with-batcher") {
+			if !withBatcher {
 				time.Sleep(2 * time.Second)
 			}
 
 			currentStep := 5
-			if cliCtx.Bool("with-batcher") {
+			if withBatcher {
 				currentStep = 6
 			}
 			if iteration == 1 {
@@ -433,7 +523,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting proposer...")
 			}
 
-			proposerSvc, err = startProposer(mainCtx, cliCtx)
+			proposerSvc, err = startProposer(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, proposerPrivateKey, proposerDGFAddress)
 			if err != nil {
 				stopConsensusLayer(nil, batcherSvc, opNode)
 				return fmt.Errorf("failed to start proposer: %w", err)
@@ -704,9 +794,7 @@ func loadGenesis(genesisPath string) (*core.Genesis, error) {
 	return &genesis, nil
 }
 
-func initializeOpGeth(cliCtx *cli.Context, genesis *core.Genesis) error {
-	datadir := cliCtx.String("datadir")
-
+func initializeOpGeth(datadir string, genesis *core.Genesis) error {
 	// Create minimal node config just to access database opening functionality
 	nodeCfg := &node.Config{
 		DataDir: datadir,
@@ -756,7 +844,7 @@ func initializeOpGeth(cliCtx *cli.Context, genesis *core.Genesis) error {
 	return nil
 }
 
-func startOpGeth(ctx context.Context, cliCtx *cli.Context, genesis *core.Genesis) (*node.Node, error) {
+func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis) (*node.Node, error) {
 	// Set up op-geth logger with [EXECUTION] prefix
 	baseHandler := log.NewTerminalHandler(os.Stdout, true)
 	prefixedHandler := &prefixHandler{Handler: baseHandler, prefix: "[EXECUTION]"}
@@ -766,14 +854,14 @@ func startOpGeth(ctx context.Context, cliCtx *cli.Context, genesis *core.Genesis
 	// Create node config
 	nodeCfg := &node.Config{
 		Name:        "rollup-geth",
-		DataDir:     cliCtx.String("datadir"),
+		DataDir:     datadir,
 		HTTPHost:    cliCtx.String("l2-http-addr"),
 		HTTPPort:    cliCtx.Int("l2-http-port"),
 		WSHost:      cliCtx.String("l2-ws-addr"),
 		WSPort:      cliCtx.Int("l2-ws-port"),
 		AuthAddr:    cliCtx.String("l2-auth-addr"),
 		AuthPort:    cliCtx.Int("l2-auth-port"),
-		JWTSecret:   cliCtx.String("jwt-secret"),
+		JWTSecret:   jwtSecret,
 		HTTPModules: []string{"debug", "admin", "eth", "txpool", "net", "rpc", "web3", "engine"},
 		WSModules:   []string{"debug", "admin", "eth", "txpool", "net", "rpc", "web3", "engine"},
 	}
@@ -923,9 +1011,8 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 	}
 }
 
-func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPath string, logHandler slog.Handler) (*opnode.OpNode, error) {
+func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPath string, logHandler slog.Handler, tomlCfg *RollupNodeConfig, l1RPC, l1Beacon, l1ChainConfigPath, rollupConfigPath, datadir string, sequencer bool) (*opnode.OpNode, error) {
 	// Load rollup config
-	rollupConfigPath := cliCtx.String("rollup-config")
 	rollupCfg, err := loadRollupConfig(rollupConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load rollup config: %w", err)
@@ -935,17 +1022,17 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 	jwtSecret := readJWTSecret(jwtPath)
 
 	// Get L1 chain config
-	l1ChainConfig, err := getL1ChainConfig(rollupCfg.L1ChainID, cliCtx)
+	l1ChainConfig, err := getL1ChainConfigResolved(rollupCfg.L1ChainID, l1ChainConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get L1 chain config: %w", err)
 	}
 
-	// Create op-node config
+	// Create op-node config with RSK defaults
 	nodeCfg := &config.Config{
 		L1: &config.L1EndpointConfig{
-			L1NodeAddr:       cliCtx.String("l1-rpc"),
-			L1TrustRPC:       true, // Hardcoded: trust L1 RPC for PoW chains like RSK
-			L1RPCKind:        sources.RPCKindBasic, // RSK doesn't support eth_getBlockReceipts; use per-tx receipts
+			L1NodeAddr:       l1RPC,
+			L1TrustRPC:       true,                  // RSK default: trust L1 RPC for PoW chains
+			L1RPCKind:        sources.RPCKindBasic,   // RSK default: doesn't support eth_getBlockReceipts
 			RateLimit:        0,
 			BatchSize:        20,
 			HttpPollInterval: time.Millisecond * 100,
@@ -957,41 +1044,53 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			L2EngineJWTSecret: jwtSecret,
 		},
 		Driver: driver.Config{
-			SequencerEnabled:   cliCtx.Bool("sequencer"),
+			SequencerEnabled:   sequencer,
 			SequencerConfDepth: 2,
 		},
 		Rollup:            *rollupCfg,
 		L1ChainConfig:     l1ChainConfig,
-		ConfigPersistence: config.DisabledConfigPersistence{}, // Required for sequencer state listener
+		ConfigPersistence: config.DisabledConfigPersistence{},
 		RPC: oprpc.CLIConfig{
-			ListenAddr:  cliCtx.String("op-node-rpc-addr"),
-			ListenPort:  cliCtx.Int("op-node-rpc-port"),
+			ListenAddr:  "127.0.0.1",
+			ListenPort:  9545,
 			EnableAdmin: true,
 		},
 		Sync: opsync.Config{
 			SyncMode:           opsync.CLSync,
-			SkipSyncStartCheck: true, // Skip L1-origin sanity checks during walk-back to speed up reset
+			SkipSyncStartCheck: true, // RSK default: skip L1-origin sanity checks
 		},
-		L1EpochPollInterval: 0, // Disabled: RSK doesn't support "safe"/"finalized" block labels
-		SafeDBPath:          filepath.Join(cliCtx.String("datadir"), "safedb"), // Persist safe head progress across restarts
-		InteropConfig:       &interop.Config{},                                // Empty config to disable indexing mode
+		L1EpochPollInterval: 0,                                    // RSK default: disabled
+		SafeDBPath:          filepath.Join(datadir, "safedb"),
+		InteropConfig:       &interop.Config{},
 		Cancel: func(err error) {
 			log.Warn("op-node requested shutdown", "err", err)
 		},
 	}
 
-	// Set Beacon config: required if EcotoneTime is set, even for PoW chains
-	// For PoW chains like RSK, use a dummy endpoint with BeaconCheckIgnore=true
-	l1BeaconAddr := cliCtx.String("l1-beacon")
+	// Set Beacon config with RSK defaults
+	l1BeaconAddr := l1Beacon
 	if l1BeaconAddr == "" {
-		// Use dummy endpoint for PoW chains - will be ignored due to BeaconCheckIgnore=true
 		l1BeaconAddr = "http://localhost:0"
 		log.Info("L1 Beacon API not provided, using dummy endpoint (PoW chain, will be ignored)")
 	}
 	nodeCfg.Beacon = &config.L1BeaconEndpointConfig{
 		BeaconAddr:        l1BeaconAddr,
-		BeaconCheckIgnore: true, // Hardcoded: ignore beacon health checks for PoW chains
+		BeaconCheckIgnore: true, // RSK default: ignore beacon checks for PoW chains
 	}
+
+	// Apply TOML config overrides (if provided)
+	if tomlCfg != nil {
+		tomlCfg.Node.applyToNodeConfig(nodeCfg)
+	}
+
+	// Apply CLI flag overrides (highest precedence)
+	if cliCtx.IsSet("op-node-rpc-addr") {
+		nodeCfg.RPC.ListenAddr = cliCtx.String("op-node-rpc-addr")
+	}
+	if cliCtx.IsSet("op-node-rpc-port") {
+		nodeCfg.RPC.ListenPort = cliCtx.Int("op-node-rpc-port")
+	}
+	// sequencer already resolved via CoreBool at the top level
 
 	// Create logger from the provided handler (includes [CONSENSUS] prefix and consensus monitor)
 	logger := log.NewLogger(logHandler)
@@ -1047,7 +1146,7 @@ func readJWTSecret(jwtPath string) [32]byte {
 	return secret32
 }
 
-func getL1ChainConfig(chainID *big.Int, cliCtx *cli.Context) (*params.ChainConfig, error) {
+func getL1ChainConfigResolved(chainID *big.Int, l1ChainConfigPath string) (*params.ChainConfig, error) {
 	// First try known chains
 	if cfg := opeth.L1ChainConfigByChainID(opeth.ChainIDFromBig(chainID)); cfg != nil {
 		log.Info("Using known L1 chain config", "chainID", chainID)
@@ -1055,13 +1154,12 @@ func getL1ChainConfig(chainID *big.Int, cliCtx *cli.Context) (*params.ChainConfi
 	}
 
 	// If L1 chain config file is provided, load from it
-	if l1ChainConfigPath := cliCtx.String("l1-chain-config"); l1ChainConfigPath != "" {
+	if l1ChainConfigPath != "" {
 		return loadL1ChainConfigFromFile(l1ChainConfigPath, chainID)
 	}
 
 	// If no file provided and not a known chain, we need to query L1 RPC
-	// For now, return an error asking for the config file
-	return nil, fmt.Errorf("L1 chain ID %d is not a known chain. Please provide --l1-chain-config with path to L1 chain config JSON file", chainID)
+	return nil, fmt.Errorf("L1 chain ID %d is not a known chain. Please provide --l1-chain-config, l1_chain_config in config file, or workdir with l1-chainconfig.json", chainID)
 }
 
 func loadL1ChainConfigFromFile(path string, expectedChainID *big.Int) (*params.ChainConfig, error) {
@@ -1135,12 +1233,10 @@ func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.I
 }
 
 // startBatcher starts the batch submitter service
-func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherService, error) {
-	l1RPC := cliCtx.String("l1-rpc")
+func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string) (*batcher.BatcherService, error) {
 	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
-	privateKey := cliCtx.String("batcher-private-key")
 	// Ensure private key has 0x prefix
 	if len(privateKey) > 0 && privateKey[0] != '0' {
 		privateKey = "0x" + privateKey
@@ -1157,9 +1253,9 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 		L2EthRpc:  []string{l2RPC},
 		RollupRpc: []string{rollupRPC},
 
-		MaxChannelDuration:     cliCtx.Uint64("batcher-max-channel-duration"),
+		MaxChannelDuration:     0,
 		SubSafetyMargin:        10,
-		PollInterval:           cliCtx.Duration("batcher-poll-interval"),
+		PollInterval:           2 * time.Second,
 		MaxPendingTransactions: 1,
 		MaxL1TxSize:            120000,
 		MaxBlocksPerSpanBatch:  0,
@@ -1226,6 +1322,19 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 		},
 	}
 
+	// Apply TOML config overrides (if provided)
+	if tomlCfg != nil {
+		tomlCfg.Batcher.applyTo(cfg)
+	}
+
+	// Apply CLI flag overrides (highest precedence)
+	if cliCtx.IsSet("batcher-poll-interval") {
+		cfg.PollInterval = cliCtx.Duration("batcher-poll-interval")
+	}
+	if cliCtx.IsSet("batcher-max-channel-duration") {
+		cfg.MaxChannelDuration = cliCtx.Uint64("batcher-max-channel-duration")
+	}
+
 	// Validate config
 	if err := cfg.Check(); err != nil {
 		return nil, fmt.Errorf("invalid batcher configuration: %w", err)
@@ -1256,26 +1365,17 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context) (*batcher.BatcherSer
 }
 
 // startProposer starts the L2 output proposer service.
-func startProposer(ctx context.Context, cliCtx *cli.Context) (*ps.ProposerService, error) {
-	l1RPC := cliCtx.String("l1-rpc")
+func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey, dgfAddress string) (*ps.ProposerService, error) {
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
-	privateKey := cliCtx.String("proposer-private-key")
 	// Ensure private key has 0x prefix
 	if len(privateKey) > 0 && privateKey[0] != '0' {
 		privateKey = "0x" + privateKey
 	}
 
-	dgfAddress := cliCtx.String("dispute-game-factory-address")
-	proposalInterval := cliCtx.Duration("proposer-proposal-interval")
-	gameType := uint32(cliCtx.Uint("proposer-game-type"))
-
 	log.Info("Starting proposer",
 		"l1_rpc", l1RPC,
 		"rollup_rpc", rollupRPC,
-		"dgf_address", dgfAddress,
-		"proposal_interval", proposalInterval,
-		"game_type", gameType,
 	)
 
 	cfg := &ps.CLIConfig{
@@ -1285,8 +1385,8 @@ func startProposer(ctx context.Context, cliCtx *cli.Context) (*ps.ProposerServic
 		AllowNonFinalized: true, // Required for PoW L1 chains like RSK (no finality beacon)
 
 		DGFAddress:       dgfAddress,
-		ProposalInterval: proposalInterval,
-		DisputeGameType:  gameType,
+		ProposalInterval: 2 * time.Minute,
+		DisputeGameType:  1,
 
 		ActiveSequencerCheckDuration: 5 * time.Second,
 		WaitNodeSync:                 false,
@@ -1332,6 +1432,26 @@ func startProposer(ctx context.Context, cliCtx *cli.Context) (*ps.ProposerServic
 			EnableAdmin: true,
 		},
 	}
+
+	// Apply TOML config overrides (if provided)
+	if tomlCfg != nil {
+		tomlCfg.Proposer.applyTo(cfg)
+	}
+
+	// Apply CLI flag overrides (highest precedence)
+	// DGF address is already resolved via CoreSetting at the top level
+	if cliCtx.IsSet("proposer-proposal-interval") {
+		cfg.ProposalInterval = cliCtx.Duration("proposer-proposal-interval")
+	}
+	if cliCtx.IsSet("proposer-game-type") {
+		cfg.DisputeGameType = uint32(cliCtx.Uint("proposer-game-type"))
+	}
+
+	log.Info("Proposer config applied",
+		"dgf_address", cfg.DGFAddress,
+		"proposal_interval", cfg.ProposalInterval,
+		"game_type", cfg.DisputeGameType,
+	)
 
 	// Validate config
 	if err := cfg.Check(); err != nil {
