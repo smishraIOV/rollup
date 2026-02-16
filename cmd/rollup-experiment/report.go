@@ -1,0 +1,287 @@
+package main
+
+import (
+	"bufio"
+	"encoding/csv"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// GenerateReport creates a markdown report summarizing all experiment runs.
+func GenerateReport(results []*RunResult, outputPath string) error {
+	f, err := os.Create(outputPath)
+	if err != nil {
+		return fmt.Errorf("create report file: %w", err)
+	}
+	defer f.Close()
+
+	w := bufio.NewWriter(f)
+	defer w.Flush()
+
+	fmt.Fprintf(w, "# Experiment Report\n\n")
+	fmt.Fprintf(w, "Generated: %s\n\n", time.Now().Format("2006-01-02 15:04:05"))
+	fmt.Fprintf(w, "Total runs: %d\n\n", len(results))
+
+	// Summary comparison table
+	fmt.Fprintf(w, "## Summary Comparison\n\n")
+	fmt.Fprintf(w, "| Metric |")
+	for _, r := range results {
+		fmt.Fprintf(w, " Run %d |", r.RunID)
+	}
+	fmt.Fprintf(w, "\n|--------|")
+	for range results {
+		fmt.Fprintf(w, "--------|")
+	}
+	fmt.Fprintf(w, "\n")
+
+	// Batcher config rows
+	writeCompRow(w, "Max L1 Tx Size", results, func(r *RunResult) string {
+		return fmt.Sprintf("%d", r.BatcherCfg.MaxL1TxSize)
+	})
+	writeCompRow(w, "Max Channel Duration", results, func(r *RunResult) string {
+		return fmt.Sprintf("%d", r.BatcherCfg.MaxChannelDuration)
+	})
+	writeCompRow(w, "Max Blocks/Span Batch", results, func(r *RunResult) string {
+		return fmt.Sprintf("%d", r.BatcherCfg.MaxBlocksPerSpanBatch)
+	})
+	writeCompRow(w, "Max Pending Tx", results, func(r *RunResult) string {
+		return fmt.Sprintf("%d", r.BatcherCfg.MaxPendingTx)
+	})
+	writeCompRow(w, "Duration", results, func(r *RunResult) string {
+		return r.Duration.Round(time.Second).String()
+	})
+	writeCompRow(w, "Data Points", results, func(r *RunResult) string {
+		return strconv.Itoa(r.RowCount)
+	})
+	fmt.Fprintf(w, "\n")
+
+	// Per-run CSV analysis
+	for _, r := range results {
+		fmt.Fprintf(w, "---\n\n")
+		fmt.Fprintf(w, "## Run %d\n\n", r.RunID)
+		fmt.Fprintf(w, "**Batcher Config:** max_l1_tx_size=%d, max_channel_duration=%d, max_blocks_per_span_batch=%d, max_pending_tx=%d\n\n",
+			r.BatcherCfg.MaxL1TxSize, r.BatcherCfg.MaxChannelDuration,
+			r.BatcherCfg.MaxBlocksPerSpanBatch, r.BatcherCfg.MaxPendingTx)
+		fmt.Fprintf(w, "**Duration:** %s | **Data Points:** %d | **CSV:** `%s`\n\n",
+			r.Duration.Round(time.Second), r.RowCount, r.CSVPath)
+
+		// Analyze the CSV for this run
+		stats, err := analyzeCSV(r.CSVPath)
+		if err != nil {
+			fmt.Fprintf(w, "Error analyzing CSV: %v\n\n", err)
+			continue
+		}
+
+		fmt.Fprintf(w, "### Metrics Summary\n\n")
+		fmt.Fprintf(w, "| Metric | Peak | Average (non-zero) | Samples |\n")
+		fmt.Fprintf(w, "|--------|------|--------------------|---------|\n")
+		for _, m := range stats {
+			fmt.Fprintf(w, "| %s | %s | %s | %d |\n", m.Name, m.PeakStr, m.AvgStr, m.NonZeroCount)
+		}
+		fmt.Fprintf(w, "\n")
+	}
+
+	// Final metrics comparison
+	fmt.Fprintf(w, "---\n\n")
+	fmt.Fprintf(w, "## Final Metrics Comparison\n\n")
+	fmt.Fprintf(w, "| Metric |")
+	for _, r := range results {
+		fmt.Fprintf(w, " Run %d |", r.RunID)
+	}
+	fmt.Fprintf(w, "\n|--------|")
+	for range results {
+		fmt.Fprintf(w, "--------|")
+	}
+	fmt.Fprintf(w, "\n")
+
+	metricKeys := []string{
+		"tps", "l2_tx_cost_rbtc", "l2_tx_count",
+		"batcher_post_cost_rbtc", "batcher_data_size_bytes", "compression_ratio",
+		"total_l2_txs", "total_deposits", "total_withdrawals",
+		"safe_head_lag",
+	}
+	for _, key := range metricKeys {
+		writeCompRow(w, key, results, func(r *RunResult) string {
+			if v, ok := r.FinalMetrics[key]; ok {
+				if v == 0 {
+					return "0"
+				}
+				if v >= 1000 {
+					return fmt.Sprintf("%.0f", v)
+				}
+				if v >= 1 {
+					return fmt.Sprintf("%.4f", v)
+				}
+				return fmt.Sprintf("%.12f", v)
+			}
+			return "N/A"
+		})
+	}
+	fmt.Fprintf(w, "\n")
+
+	fmt.Fprintf(w, "> All costs are in RBTC.\n")
+	return nil
+}
+
+func writeCompRow(w *bufio.Writer, label string, results []*RunResult, fn func(*RunResult) string) {
+	fmt.Fprintf(w, "| %s |", label)
+	for _, r := range results {
+		fmt.Fprintf(w, " %s |", fn(r))
+	}
+	fmt.Fprintf(w, "\n")
+}
+
+// metricStat holds aggregated statistics for one metric column from a CSV.
+type metricStat struct {
+	Name         string
+	Peak         float64
+	PeakStr      string
+	Sum          float64
+	NonZeroSum   float64
+	Count        int
+	NonZeroCount int
+	AvgStr       string
+}
+
+// analyzeCSV reads an experiment CSV and computes per-metric statistics.
+func analyzeCSV(csvPath string) ([]metricStat, error) {
+	f, err := os.Open(csvPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	reader := csv.NewReader(f)
+	records, err := reader.ReadAll()
+	if err != nil {
+		return nil, err
+	}
+	if len(records) < 2 {
+		return nil, fmt.Errorf("CSV has no data rows")
+	}
+
+	header := records[0]
+	data := records[1:]
+
+	// Metrics columns to analyze (indices in CSV)
+	analyzeColumns := map[string]int{}
+	metricsOfInterest := []string{
+		"tps", "l2_tx_cost_rbtc", "l2_tx_speed_s", "l2_tx_count",
+		"posting_freq_s", "batcher_post_cost_rbtc", "batcher_data_size_bytes",
+		"compression_ratio", "amortized_l1_cost_per_l2_tx", "total_tx_cost_rbtc",
+	}
+	for i, col := range header {
+		for _, m := range metricsOfInterest {
+			if col == m {
+				analyzeColumns[m] = i
+			}
+		}
+	}
+
+	// Aggregate stats
+	stats := make(map[string]*metricStat)
+	for _, name := range metricsOfInterest {
+		stats[name] = &metricStat{Name: name}
+	}
+
+	for _, row := range data {
+		for name, idx := range analyzeColumns {
+			if idx >= len(row) {
+				continue
+			}
+			v, err := strconv.ParseFloat(strings.TrimSpace(row[idx]), 64)
+			if err != nil {
+				continue
+			}
+			s := stats[name]
+			s.Count++
+			s.Sum += v
+			if v > s.Peak {
+				s.Peak = v
+			}
+			if v != 0 {
+				s.NonZeroSum += v
+				s.NonZeroCount++
+			}
+		}
+	}
+
+	// Format results
+	var result []metricStat
+	for _, name := range metricsOfInterest {
+		s := stats[name]
+		s.PeakStr = formatMetricValue(name, s.Peak)
+		if s.NonZeroCount > 0 {
+			s.AvgStr = formatMetricValue(name, s.NonZeroSum/float64(s.NonZeroCount))
+		} else {
+			s.AvgStr = "N/A"
+		}
+		result = append(result, *s)
+	}
+
+	return result, nil
+}
+
+func formatMetricValue(name string, v float64) string {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return "N/A"
+	}
+	switch {
+	case strings.Contains(name, "cost") || strings.Contains(name, "rbtc"):
+		return fmt.Sprintf("%.12f", v)
+	case strings.Contains(name, "bytes") || strings.Contains(name, "count"):
+		return fmt.Sprintf("%.0f", v)
+	case strings.Contains(name, "ratio"):
+		return fmt.Sprintf("%.4f", v)
+	default:
+		return fmt.Sprintf("%.4f", v)
+	}
+}
+
+// CombineCSVs merges all per-run CSVs into a single combined CSV file.
+func CombineCSVs(results []*RunResult, outputPath string) error {
+	out, err := os.Create(outputPath)
+	if err != nil {
+		return fmt.Errorf("create combined CSV: %w", err)
+	}
+	defer out.Close()
+
+	w := csv.NewWriter(out)
+	defer w.Flush()
+
+	headerWritten := false
+	for _, r := range results {
+		f, err := os.Open(r.CSVPath)
+		if err != nil {
+			continue
+		}
+
+		reader := csv.NewReader(f)
+		records, err := reader.ReadAll()
+		f.Close()
+		if err != nil || len(records) < 2 {
+			continue
+		}
+
+		// Write header only once
+		if !headerWritten {
+			if err := w.Write(records[0]); err != nil {
+				return err
+			}
+			headerWritten = true
+		}
+
+		// Write data rows
+		for _, row := range records[1:] {
+			if err := w.Write(row); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
+}

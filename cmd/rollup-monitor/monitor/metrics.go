@@ -979,6 +979,48 @@ func summarySnap(s *MetricSummary, useNonZeroAvg bool) SummarySnapshot {
 	}
 }
 
+// MetricValues returns a flat map of current metric values for CSV export.
+// Each key matches the enriched CSV column name. Values are sampled under a
+// single read lock to ensure consistency.
+func (m *MetricsStore) MetricValues() map[string]float64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	vals := make(map[string]float64, 24)
+
+	lastVal := func(rb *RingBuffer) float64 {
+		if last, ok := rb.Last(); ok {
+			return last.Value
+		}
+		return 0
+	}
+
+	vals["tps"] = lastVal(m.TPS)
+	vals["l2_tx_cost_rbtc"] = lastVal(m.L2TxCost)
+	vals["l2_tx_speed_s"] = lastVal(m.L2TxSpeed)
+	vals["l2_tx_count"] = lastVal(m.L2TxCount)
+	vals["l1_tx_count"] = lastVal(m.L1TxCount)
+	vals["posting_freq_s"] = lastVal(m.PostingFreq)
+	vals["deposits"] = lastVal(m.Deposits)
+	vals["withdrawals"] = lastVal(m.Withdrawals)
+	vals["safe_head_lag"] = lastVal(m.SafeHeadLag)
+	vals["batcher_post_cost_rbtc"] = lastVal(m.BatcherPostCost)
+	vals["batcher_data_size_bytes"] = lastVal(m.BatcherDataSize)
+	vals["compression_ratio"] = lastVal(m.CompressionRatio)
+	vals["total_l2_txs"] = float64(m.TotalL2Txs)
+	vals["total_deposits"] = float64(m.TotalDeposits)
+	vals["total_withdrawals"] = float64(m.TotalWithdrawals)
+	vals["unsafe_l2"] = float64(m.UnsafeL2)
+	vals["safe_l2"] = float64(m.SafeL2)
+	vals["l1_balance_rbtc"] = m.L1Balance
+	vals["l2_balance_rbtc"] = m.L2Balance
+	vals["latest_l1_block"] = float64(m.LatestL1Block)
+	vals["latest_l2_block"] = float64(m.LatestL2Block)
+	vals["theoretical_max_tps"] = m.TheoreticalMaxTPS
+	vals["last_deposit_cost_rbtc"] = m.LastDepositCostRBTC
+	vals["exit_cost_rbtc"] = m.ExitCostRBTC
+	return vals
+}
+
 // GetSnapshot returns a consistent snapshot of all metrics under a single read lock.
 func (m *MetricsStore) GetSnapshot() Snapshot {
 	m.mu.RLock()

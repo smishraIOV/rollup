@@ -1,0 +1,495 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// ExperimentConfig is the top-level TOML experiment configuration.
+type ExperimentConfig struct {
+	Target      TargetConfig      `toml:"target"`
+	Simulation  SimulationConfig  `toml:"simulation"`
+	Batcher     BatcherKnobs      `toml:"batcher"`
+	Measurement MeasurementConfig `toml:"measurements"`
+}
+
+// TargetConfig specifies the running L2 infrastructure to connect to.
+type TargetConfig struct {
+	L1RPC      string `toml:"l1_rpc"`
+	L2RPC      string `toml:"l2_rpc"`
+	NodeRPC    string `toml:"node_rpc"`
+	PrivateKey string `toml:"private_key"`
+	WorkDir    string `toml:"workdir"`
+}
+
+// SimulationConfig defines the dynamic simulation parameters.
+type SimulationConfig struct {
+	Length         string       `toml:"length"`
+	Accounts       int          `toml:"accounts"`
+	OnlyMonologues bool         `toml:"only_monologues"`
+	SampleInterval string       `toml:"sample_interval"`
+	SimpleTx       SimpleTxTOML `toml:"simple_tx"`
+	DepositRBTC    BridgeTxTOML `toml:"deposit_rbtc"`
+	DepositERC20   BridgeTxTOML `toml:"deposit_erc20"`
+}
+
+// SimpleTxTOML defines simple transaction traffic parameters.
+// Both rate and value support the full curve syntax (constant, array, random, jitter).
+type SimpleTxTOML struct {
+	Rate  CurveValue `toml:"rate"`
+	Value CurveValue `toml:"value"`
+}
+
+// BridgeTxTOML defines bridging transaction parameters.
+// Value supports the full curve syntax (constant, array, random, jitter).
+type BridgeTxTOML struct {
+	Rate            string     `toml:"rate"`
+	Value           CurveValue `toml:"value"`
+	ERC20ContractL1 string     `toml:"erc20_contract_l1"`
+	ERC20ContractL2 string     `toml:"erc20_contract_l2"`
+}
+
+// BatcherKnobs defines batcher configuration. Array values trigger sweep runs.
+type BatcherKnobs struct {
+	MaxL1TxSize           SweepValue `toml:"max_l1_tx_size"`
+	MaxChannelDuration    SweepValue `toml:"max_channel_duration"`
+	MaxBlocksPerSpanBatch SweepValue `toml:"max_blocks_per_span_batch"`
+	MaxPendingTx          SweepValue `toml:"max_pending_tx"`
+	BatchType             *uint      `toml:"batch_type"`
+	CompressionAlgo       string     `toml:"compression_algo"`
+	SubSafetyMargin       *uint64    `toml:"sub_safety_margin"`
+}
+
+// MeasurementConfig selects which measurements to collect.
+type MeasurementConfig struct {
+	EnableAll        bool `toml:"enable_all"`
+	TPS              bool `toml:"tps"`
+	L1TxCost         bool `toml:"l1_tx_cost"`
+	L2TxCost         bool `toml:"l2_tx_cost"`
+	TotalTxCost      bool `toml:"total_tx_cost"`
+	DepositCost      bool `toml:"deposit_cost"`
+	WithdrawalCost   bool `toml:"withdrawal_cost"`
+	CompressionRatio bool `toml:"compression_ratio"`
+}
+
+// CurveValue is a TOML value that supports multiple forms:
+//
+// Scalar (constant):
+//
+//	rate = 10.0
+//
+// Array (piecewise-linear curve):
+//
+//	rate = [1.0, 10.0, 50.0, 100.0]
+//
+// Table with random mode:
+//
+//	rate = { random = true, min = 0.0, max = 100.0 }
+//
+// Table with base curve + jitter:
+//
+//	rate = { base = [1.0, 50.0], jitter = 5.0 }
+//
+// Table combining base curve + random cap (syntactic sugar for random with min from base):
+//
+//	rate = { random = true, cap = 100.0 }     # same as min=0, max=100
+type CurveValue struct {
+	Values []float64
+	Random bool
+	Min    float64
+	Max    float64
+	Jitter float64
+}
+
+func (cv *CurveValue) UnmarshalTOML(data interface{}) error {
+	switch v := data.(type) {
+	case int64:
+		cv.Values = []float64{float64(v)}
+	case float64:
+		cv.Values = []float64{v}
+	case string:
+		// Support string form for backward compatibility, e.g. value = "0.001"
+		f, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("curve string value must be a number, got %q: %w", v, err)
+		}
+		cv.Values = []float64{f}
+	case []interface{}:
+		cv.Values = make([]float64, 0, len(v))
+		for _, item := range v {
+			switch n := item.(type) {
+			case int64:
+				cv.Values = append(cv.Values, float64(n))
+			case float64:
+				cv.Values = append(cv.Values, n)
+			default:
+				return fmt.Errorf("curve array element must be a number, got %T", item)
+			}
+		}
+	case map[string]interface{}:
+		// Table form: { random = true, min = 0, max = 100 }
+		//          or { base = [1, 50], jitter = 5 }
+		//          or { random = true, cap = 100 }
+		if r, ok := v["random"]; ok {
+			if rb, ok := r.(bool); ok && rb {
+				cv.Random = true
+			}
+		}
+		if mn, ok := v["min"]; ok {
+			cv.Min = toFloat(mn)
+		}
+		if mx, ok := v["max"]; ok {
+			cv.Max = toFloat(mx)
+		}
+		// "cap" is syntactic sugar for max with min=0
+		if cap, ok := v["cap"]; ok {
+			cv.Max = toFloat(cap)
+			if cv.Min == 0 && !hasKey(v, "min") {
+				cv.Min = 0
+			}
+			cv.Random = true
+		}
+		if j, ok := v["jitter"]; ok {
+			cv.Jitter = toFloat(j)
+		}
+		// "base" provides the deterministic curve points
+		if base, ok := v["base"]; ok {
+			switch b := base.(type) {
+			case int64:
+				cv.Values = []float64{float64(b)}
+			case float64:
+				cv.Values = []float64{b}
+			case []interface{}:
+				cv.Values = make([]float64, 0, len(b))
+				for _, item := range b {
+					cv.Values = append(cv.Values, toFloat(item))
+				}
+			}
+		}
+		// Apply sensible defaults for random mode
+		if cv.Random && cv.Min == 0 && cv.Max == 0 {
+			cv.Max = 100.0 // default random cap
+		}
+	default:
+		return fmt.Errorf("curve value must be a number, array, or table, got %T", data)
+	}
+	return nil
+}
+
+// ToCurve converts the CurveValue to a Curve for interpolation.
+func (cv *CurveValue) ToCurve() Curve {
+	if cv == nil {
+		return NewConstantCurve(0)
+	}
+	if cv.Random {
+		return NewRandomCurve(cv.Min, cv.Max)
+	}
+	var c Curve
+	if len(cv.Values) == 0 {
+		c = NewConstantCurve(0)
+	} else {
+		c = NewCurve(cv.Values)
+	}
+	if cv.Jitter > 0 {
+		c = c.WithJitter(cv.Jitter)
+	}
+	return c
+}
+
+// toFloat coerces a TOML value to float64.
+func toFloat(v interface{}) float64 {
+	switch n := v.(type) {
+	case int64:
+		return float64(n)
+	case float64:
+		return n
+	default:
+		return 0
+	}
+}
+
+// hasKey checks if a map contains a given key.
+func hasKey(m map[string]interface{}, key string) bool {
+	_, ok := m[key]
+	return ok
+}
+
+// SweepValue is a TOML value that can be a single integer or an array of integers.
+// Single values produce one experiment run. Arrays produce multiple runs (sweep).
+type SweepValue struct {
+	Values []uint64
+}
+
+func (sv *SweepValue) UnmarshalTOML(data interface{}) error {
+	switch v := data.(type) {
+	case int64:
+		sv.Values = []uint64{uint64(v)}
+	case float64:
+		sv.Values = []uint64{uint64(v)}
+	case []interface{}:
+		sv.Values = make([]uint64, 0, len(v))
+		for _, item := range v {
+			switch n := item.(type) {
+			case int64:
+				sv.Values = append(sv.Values, uint64(n))
+			case float64:
+				sv.Values = append(sv.Values, uint64(n))
+			default:
+				return fmt.Errorf("sweep array element must be a number, got %T", item)
+			}
+		}
+	default:
+		return fmt.Errorf("sweep value must be a number or array, got %T", data)
+	}
+	return nil
+}
+
+// Single returns the single value (or the first value if it's a sweep).
+func (sv *SweepValue) Single() uint64 {
+	if sv == nil || len(sv.Values) == 0 {
+		return 0
+	}
+	return sv.Values[0]
+}
+
+// IsSweep returns true if this value has multiple entries (defines a parameter sweep).
+func (sv *SweepValue) IsSweep() bool {
+	return sv != nil && len(sv.Values) > 1
+}
+
+// LengthMode describes how the simulation length is specified.
+type LengthMode int
+
+const (
+	LengthTime       LengthMode = iota // wall-clock duration
+	LengthDataPoints                    // number of CSV rows
+	LengthL1Blocks                      // number of L1 blocks
+	LengthL2Blocks                      // number of L2 blocks
+)
+
+// ParsedLength is a parsed simulation length specification.
+type ParsedLength struct {
+	Mode     LengthMode
+	Duration time.Duration // only valid for LengthTime
+	Count    int           // only valid for LengthDataPoints, LengthL1Blocks, LengthL2Blocks
+}
+
+var lengthRe = regexp.MustCompile(`^(\d+)\s*(data-points?|l1-blocks?|l2-blocks?)$`)
+
+// ParseLength parses the length string from TOML.
+// Supported formats: "10m", "1h30m", "500 data-points", "100 l1-blocks", "200 l2-blocks"
+func ParseLength(s string) (ParsedLength, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ParsedLength{Mode: LengthTime, Duration: 10 * time.Minute}, nil
+	}
+
+	// Try matching count-based formats first
+	m := lengthRe.FindStringSubmatch(s)
+	if m != nil {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			return ParsedLength{}, fmt.Errorf("invalid count in length %q: %w", s, err)
+		}
+		unit := strings.TrimSuffix(m[2], "s") // normalize plural
+		switch unit {
+		case "data-point":
+			return ParsedLength{Mode: LengthDataPoints, Count: n}, nil
+		case "l1-block":
+			return ParsedLength{Mode: LengthL1Blocks, Count: n}, nil
+		case "l2-block":
+			return ParsedLength{Mode: LengthL2Blocks, Count: n}, nil
+		}
+	}
+
+	// Try parsing as a Go duration
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return ParsedLength{}, fmt.Errorf("invalid length %q: must be a duration (e.g. 10m) or count (e.g. 500 data-points): %w", s, err)
+	}
+	if d <= 0 {
+		return ParsedLength{}, fmt.Errorf("length must be positive, got %v", d)
+	}
+	return ParsedLength{Mode: LengthTime, Duration: d}, nil
+}
+
+// ParseBridgeRate parses a bridge rate string.
+// "0" or "" means disabled. "30s" means one event every 30 seconds.
+func ParseBridgeRate(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return 0, nil // disabled
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid bridge rate %q: %w", s, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("bridge rate must be non-negative, got %v", d)
+	}
+	return d, nil
+}
+
+// BatcherRunConfig holds the resolved batcher knobs for a single experiment run.
+type BatcherRunConfig struct {
+	MaxL1TxSize           uint64
+	MaxChannelDuration    uint64
+	MaxBlocksPerSpanBatch uint64
+	MaxPendingTx          uint64
+	BatchType             uint
+	CompressionAlgo       string
+	SubSafetyMargin       uint64
+}
+
+// ExpandBatcherSweep computes the cartesian product of all batcher sweep values,
+// producing one BatcherRunConfig per experiment run.
+func ExpandBatcherSweep(b BatcherKnobs) []BatcherRunConfig {
+	batchType := uint(0) // SingularBatch default
+	if b.BatchType != nil {
+		batchType = *b.BatchType
+	}
+	comprAlgo := "zlib"
+	if b.CompressionAlgo != "" {
+		comprAlgo = b.CompressionAlgo
+	}
+	subSafety := uint64(10)
+	if b.SubSafetyMargin != nil {
+		subSafety = *b.SubSafetyMargin
+	}
+
+	txSizes := ensureValues(b.MaxL1TxSize.Values, 120000)
+	chanDurs := ensureValues(b.MaxChannelDuration.Values, 0)
+	spanBatch := ensureValues(b.MaxBlocksPerSpanBatch.Values, 0)
+	pendTx := ensureValues(b.MaxPendingTx.Values, 1)
+
+	var runs []BatcherRunConfig
+	for _, ts := range txSizes {
+		for _, cd := range chanDurs {
+			for _, sb := range spanBatch {
+				for _, pt := range pendTx {
+					runs = append(runs, BatcherRunConfig{
+						MaxL1TxSize:           ts,
+						MaxChannelDuration:    cd,
+						MaxBlocksPerSpanBatch: sb,
+						MaxPendingTx:          pt,
+						BatchType:             batchType,
+						CompressionAlgo:       comprAlgo,
+						SubSafetyMargin:       subSafety,
+					})
+				}
+			}
+		}
+	}
+	return runs
+}
+
+// ensureValues returns values if non-empty, otherwise a slice with the default.
+func ensureValues(vals []uint64, def uint64) []uint64 {
+	if len(vals) == 0 {
+		return []uint64{def}
+	}
+	return vals
+}
+
+// LoadExperimentConfig reads and parses a TOML experiment config file.
+func LoadExperimentConfig(path string) (*ExperimentConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read experiment config %s: %w", path, err)
+	}
+	var cfg ExperimentConfig
+	if err := toml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parse experiment config %s: %w", path, err)
+	}
+
+	// Apply defaults
+	if cfg.Target.L2RPC == "" {
+		cfg.Target.L2RPC = "http://127.0.0.1:8545"
+	}
+	if cfg.Target.NodeRPC == "" {
+		cfg.Target.NodeRPC = "http://127.0.0.1:9545"
+	}
+	if cfg.Simulation.Length == "" {
+		cfg.Simulation.Length = "10m"
+	}
+	if cfg.Simulation.SampleInterval == "" {
+		cfg.Simulation.SampleInterval = "2s"
+	}
+	if cfg.Simulation.Accounts <= 0 {
+		cfg.Simulation.Accounts = 1
+	}
+
+	return &cfg, nil
+}
+
+// ResolvedSimConfig holds the fully parsed simulation configuration.
+type ResolvedSimConfig struct {
+	Length         ParsedLength
+	Accounts       int
+	OnlyMonologues bool
+	SampleInterval time.Duration
+
+	TxRate               Curve
+	TxValue              Curve
+	DepositRBTCInterval  time.Duration
+	DepositRBTCValue     Curve
+	DepositERC20Interval time.Duration
+	DepositERC20Value    Curve
+	ERC20ContractL1      string
+	ERC20ContractL2      string
+}
+
+// ResolveSimulation parses the simulation config into resolved form.
+func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
+	length, err := ParseLength(sim.Length)
+	if err != nil {
+		return nil, fmt.Errorf("simulation.length: %w", err)
+	}
+
+	sampleInterval, err := time.ParseDuration(sim.SampleInterval)
+	if err != nil || sampleInterval <= 0 {
+		sampleInterval = 2 * time.Second
+	}
+
+	txRate := sim.SimpleTx.Rate.ToCurve()
+	txValue := sim.SimpleTx.Value.ToCurve()
+
+	depositRBTCInterval, err := ParseBridgeRate(sim.DepositRBTC.Rate)
+	if err != nil {
+		return nil, fmt.Errorf("simulation.deposit_rbtc.rate: %w", err)
+	}
+	depositRBTCValue := sim.DepositRBTC.Value.ToCurve()
+	if len(sim.DepositRBTC.Value.Values) == 0 && !sim.DepositRBTC.Value.Random {
+		depositRBTCValue = NewConstantCurve(0.001)
+	}
+
+	depositERC20Interval, err := ParseBridgeRate(sim.DepositERC20.Rate)
+	if err != nil {
+		return nil, fmt.Errorf("simulation.deposit_erc20.rate: %w", err)
+	}
+	depositERC20Value := sim.DepositERC20.Value.ToCurve()
+	if len(sim.DepositERC20.Value.Values) == 0 && !sim.DepositERC20.Value.Random {
+		depositERC20Value = NewConstantCurve(0.001)
+	}
+
+	return &ResolvedSimConfig{
+		Length:               length,
+		Accounts:             sim.Accounts,
+		OnlyMonologues:       sim.OnlyMonologues,
+		SampleInterval:       sampleInterval,
+		TxRate:               txRate,
+		TxValue:              txValue,
+		DepositRBTCInterval:  depositRBTCInterval,
+		DepositRBTCValue:     depositRBTCValue,
+		DepositERC20Interval: depositERC20Interval,
+		DepositERC20Value:    depositERC20Value,
+		ERC20ContractL1:      sim.DepositERC20.ERC20ContractL1,
+		ERC20ContractL2:      sim.DepositERC20.ERC20ContractL2,
+	}, nil
+}

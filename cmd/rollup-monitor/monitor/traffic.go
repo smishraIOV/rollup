@@ -47,7 +47,8 @@ type TrafficSimulator struct {
 	mu            sync.Mutex
 	running       bool
 	rate          float64 // txs per second
-	gasMultiplier float64 // multiplier applied to SuggestGasPrice (default 1.0)
+	gasMultiplier float64   // multiplier applied to SuggestGasPrice (default 1.0)
+	txValue       *big.Int // per-tx send value (default 0 = self-transfer)
 	stopCh        chan struct{}
 
 	// Underpriced error tracking: auto-pause when txpool is full.
@@ -169,6 +170,28 @@ func (ts *TrafficSimulator) SetRate(rate float64) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 	ts.rate = rate
+}
+
+// SetTxValue sets the value (in wei) sent with each self-transfer transaction.
+// A nil or zero value means zero-value self-transfers (the default).
+func (ts *TrafficSimulator) SetTxValue(v *big.Int) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if v != nil && v.Sign() > 0 {
+		ts.txValue = new(big.Int).Set(v)
+	} else {
+		ts.txValue = nil
+	}
+}
+
+// getTxValue returns the current per-tx value under the lock.
+func (ts *TrafficSimulator) getTxValue() *big.Int {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.txValue != nil {
+		return new(big.Int).Set(ts.txValue)
+	}
+	return big.NewInt(0)
 }
 
 // IsRunning returns whether the simulator is active.
@@ -314,7 +337,8 @@ func (ts *TrafficSimulator) loop() {
 		// Apply user-configurable gas multiplier (bumped via TUI 'g' key).
 		gp = ts.applyGasMultiplier(gp)
 
-		tx := types.NewTransaction(n, acc.addr, big.NewInt(0), 21000, gp, nil)
+		txVal := ts.getTxValue()
+		tx := types.NewTransaction(n, acc.addr, txVal, 21000, gp, nil)
 		signed, signErr := types.SignTx(tx, signer, acc.key)
 		if signErr != nil {
 			errCount.Add(1)
