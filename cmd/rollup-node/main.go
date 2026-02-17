@@ -1293,8 +1293,9 @@ func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.I
 
 	log.Debug("RSK gas price estimate", "gasPrice", gasPrice, "tip", tip)
 
-	// Return nil for blob base fee - RSK doesn't support EIP-4844
-	return tip, gasPrice, nil, nil
+	// Return zero blob base fee - RSK doesn't support EIP-4844.
+	// Must be non-nil to avoid panic in upstream txmgr metrics (RecordBlobBaseFee).
+	return tip, gasPrice, big.NewInt(0), nil
 }
 
 // startBatcher starts the batch submitter service
