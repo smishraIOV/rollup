@@ -73,6 +73,18 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 		args = append(args, input.SigArgs...)
 	}
 
+	// Ensure forge's deployment-sequence cache directory exists.
+	// Forge writes to cache/<ScriptName>/<ChainID>/ but does not mkdir -p first.
+	scriptBase := input.Script
+	if idx := strings.Index(scriptBase, ":"); idx != -1 {
+		scriptBase = scriptBase[:idx]
+	}
+	scriptBase = filepath.Base(scriptBase)
+	cacheDir := filepath.Join(f.contractsDir, "cache", scriptBase, fmt.Sprintf("%d", f.cfg.L1ChainID))
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		logger.Printf("Warning: failed to create cache dir %s: %v\n", cacheDir, err)
+	}
+
 	cmd := exec.CommandContext(ctx, "forge", args...)
 	cmd.Dir = f.contractsDir
 
