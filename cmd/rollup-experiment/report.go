@@ -167,19 +167,10 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 	header := records[0]
 	data := records[1:]
 
-	// Metrics columns to analyze (indices in CSV)
-	analyzeColumns := map[string]int{}
 	metricsOfInterest := []string{
 		"tps", "l2_tx_cost_rbtc", "l2_tx_speed_s", "l2_tx_count",
 		"posting_freq_s", "batcher_post_cost_rbtc", "batcher_data_size_bytes",
 		"compression_ratio", "amortized_l1_cost_per_l2_tx", "total_tx_cost_rbtc",
-	}
-	for i, col := range header {
-		for _, m := range metricsOfInterest {
-			if col == m {
-				analyzeColumns[m] = i
-			}
-		}
 	}
 
 	// Aggregate stats
@@ -189,14 +180,13 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 	}
 
 	for _, row := range data {
-		for name, idx := range analyzeColumns {
-			if idx >= len(row) {
-				continue
-			}
-			v, err := strconv.ParseFloat(strings.TrimSpace(row[idx]), 64)
-			if err != nil {
-				continue
-			}
+		var sample ExperimentSample
+		if err := sample.FromCSVRow(header, row); err != nil {
+			continue
+		}
+
+		for _, name := range metricsOfInterest {
+			v := sample.MetricValue(name)
 			s := stats[name]
 			s.Count++
 			s.Sum += v

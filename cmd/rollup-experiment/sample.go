@@ -1,0 +1,314 @@
+package main
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// SampleKnobs holds the simulation input values (knobs) for a single CSV sample.
+// These are either fixed per-run (batcher config, accounts) or dynamic per-tick
+// (tx_rate, tx_value, deposit values).
+type SampleKnobs struct {
+	TxRate                float64
+	TxValue               float64
+	Accounts              int
+	DepositRBTCRateS      float64
+	DepositRBTCValue      float64
+	DepositERC20RateS     float64
+	DepositERC20Value     float64
+	MaxL1TxSize           uint64
+	MaxChannelDuration    uint64
+	MaxBlocksPerSpanBatch uint64
+	MaxPendingTx          uint64
+}
+
+// SampleMeasurements holds the observed output values from the metrics store.
+type SampleMeasurements struct {
+	L2Block              uint64
+	L1Block              uint64
+	TPS                  float64
+	L2TxCostRBTC         float64
+	L2TxSpeedS           float64
+	L2TxCount            uint64
+	L1TxCount            uint64
+	PostingFreqS         float64
+	Deposits             uint64
+	Withdrawals          uint64
+	TotalL2Txs           uint64
+	TotalDeposits        uint64
+	TotalWithdrawals     uint64
+	SafeHeadLag          uint64
+	UnsafeL2             uint64
+	SafeL2               uint64
+	BatcherPostCostRBTC  float64
+	BatcherDataSizeBytes uint64
+	CompressionRatio     float64
+}
+
+// DerivedMetrics holds values computed from cumulative measurements.
+type DerivedMetrics struct {
+	AmortizedL1CostPerL2Tx float64
+	TotalTxCostRBTC        float64
+}
+
+// ExperimentSample represents a single row of experiment CSV data,
+// combining run metadata, simulation knobs, measured outputs, and derived metrics.
+type ExperimentSample struct {
+	RunID     int
+	TSeconds  float64
+	Timestamp time.Time
+
+	Knobs        SampleKnobs
+	Measurements SampleMeasurements
+	Derived      DerivedMetrics
+}
+
+// ExperimentSampleCSVHeader returns the canonical CSV column ordering.
+func ExperimentSampleCSVHeader() []string {
+	return []string{
+		// Knob columns
+		"run_id",
+		"t_seconds",
+		"tx_rate",
+		"tx_value",
+		"accounts",
+		"deposit_rbtc_rate_s",
+		"deposit_rbtc_value",
+		"deposit_erc20_rate_s",
+		"deposit_erc20_value",
+		"max_l1_tx_size",
+		"max_channel_duration",
+		"max_blocks_per_span_batch",
+		"max_pending_tx",
+		// Measurement columns
+		"timestamp",
+		"l2_block",
+		"l1_block",
+		"tps",
+		"l2_tx_cost_rbtc",
+		"l2_tx_speed_s",
+		"l2_tx_count",
+		"l1_tx_count",
+		"posting_freq_s",
+		"deposits",
+		"withdrawals",
+		"total_l2_txs",
+		"total_deposits",
+		"total_withdrawals",
+		"safe_head_lag",
+		"unsafe_l2",
+		"safe_l2",
+		"batcher_post_cost_rbtc",
+		"batcher_data_size_bytes",
+		"compression_ratio",
+		// Derived columns
+		"amortized_l1_cost_per_l2_tx",
+		"total_tx_cost_rbtc",
+	}
+}
+
+// ToCSVRow serializes the sample to a CSV row with the canonical formatting.
+func (s *ExperimentSample) ToCSVRow() []string {
+	return []string{
+		// Knob columns
+		strconv.Itoa(s.RunID),
+		fmt.Sprintf("%.2f", s.TSeconds),
+		fmt.Sprintf("%.2f", s.Knobs.TxRate),
+		rbtcStr(s.Knobs.TxValue),
+		strconv.Itoa(s.Knobs.Accounts),
+		fmt.Sprintf("%.0f", s.Knobs.DepositRBTCRateS),
+		rbtcStr(s.Knobs.DepositRBTCValue),
+		fmt.Sprintf("%.0f", s.Knobs.DepositERC20RateS),
+		rbtcStr(s.Knobs.DepositERC20Value),
+		strconv.FormatUint(s.Knobs.MaxL1TxSize, 10),
+		strconv.FormatUint(s.Knobs.MaxChannelDuration, 10),
+		strconv.FormatUint(s.Knobs.MaxBlocksPerSpanBatch, 10),
+		strconv.FormatUint(s.Knobs.MaxPendingTx, 10),
+		// Measurement columns
+		s.Timestamp.Format("2006-01-02T15:04:05.000Z"),
+		fmt.Sprintf("%.0f", float64(s.Measurements.L2Block)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.L1Block)),
+		fmt.Sprintf("%.4f", s.Measurements.TPS),
+		fmt.Sprintf("%.12f", s.Measurements.L2TxCostRBTC),
+		fmt.Sprintf("%.4f", s.Measurements.L2TxSpeedS),
+		fmt.Sprintf("%.0f", float64(s.Measurements.L2TxCount)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.L1TxCount)),
+		fmt.Sprintf("%.2f", s.Measurements.PostingFreqS),
+		fmt.Sprintf("%.0f", float64(s.Measurements.Deposits)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.Withdrawals)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TotalL2Txs)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TotalDeposits)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TotalWithdrawals)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.SafeHeadLag)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.UnsafeL2)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.SafeL2)),
+		fmt.Sprintf("%.12f", s.Measurements.BatcherPostCostRBTC),
+		fmt.Sprintf("%.0f", float64(s.Measurements.BatcherDataSizeBytes)),
+		fmt.Sprintf("%.4f", s.Measurements.CompressionRatio),
+		// Derived columns
+		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
+		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
+	}
+}
+
+// FromMetricValues populates the Measurements fields from a metrics map
+// (as returned by MetricsStore.MetricValues()).
+func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
+	s.Measurements = SampleMeasurements{
+		L2Block:              uint64(mv["latest_l2_block"]),
+		L1Block:              uint64(mv["latest_l1_block"]),
+		TPS:                  mv["tps"],
+		L2TxCostRBTC:         mv["l2_tx_cost_rbtc"],
+		L2TxSpeedS:           mv["l2_tx_speed_s"],
+		L2TxCount:            uint64(mv["l2_tx_count"]),
+		L1TxCount:            uint64(mv["l1_tx_count"]),
+		PostingFreqS:         mv["posting_freq_s"],
+		Deposits:             uint64(mv["deposits"]),
+		Withdrawals:          uint64(mv["withdrawals"]),
+		TotalL2Txs:           uint64(mv["total_l2_txs"]),
+		TotalDeposits:        uint64(mv["total_deposits"]),
+		TotalWithdrawals:     uint64(mv["total_withdrawals"]),
+		SafeHeadLag:          uint64(mv["safe_head_lag"]),
+		UnsafeL2:             uint64(mv["unsafe_l2"]),
+		SafeL2:               uint64(mv["safe_l2"]),
+		BatcherPostCostRBTC:  mv["batcher_post_cost_rbtc"],
+		BatcherDataSizeBytes: uint64(mv["batcher_data_size_bytes"]),
+		CompressionRatio:     mv["compression_ratio"],
+	}
+}
+
+// FromCSVRow parses a CSV row into the sample, using the header to map columns.
+func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
+	idx := make(map[string]int, len(header))
+	for i, col := range header {
+		idx[col] = i
+	}
+
+	get := func(col string) string {
+		if i, ok := idx[col]; ok && i < len(row) {
+			return strings.TrimSpace(row[i])
+		}
+		return ""
+	}
+	getFloat := func(col string) float64 {
+		v, _ := strconv.ParseFloat(get(col), 64)
+		return v
+	}
+	getUint := func(col string) uint64 {
+		v, _ := strconv.ParseUint(get(col), 10, 64)
+		return v
+	}
+	getInt := func(col string) int {
+		v, _ := strconv.Atoi(get(col))
+		return v
+	}
+
+	s.RunID = getInt("run_id")
+	s.TSeconds = getFloat("t_seconds")
+
+	if ts := get("timestamp"); ts != "" {
+		t, err := time.Parse("2006-01-02T15:04:05.000Z", ts)
+		if err != nil {
+			return fmt.Errorf("parse timestamp %q: %w", ts, err)
+		}
+		s.Timestamp = t
+	}
+
+	s.Knobs = SampleKnobs{
+		TxRate:                getFloat("tx_rate"),
+		TxValue:               getFloat("tx_value"),
+		Accounts:              getInt("accounts"),
+		DepositRBTCRateS:      getFloat("deposit_rbtc_rate_s"),
+		DepositRBTCValue:      getFloat("deposit_rbtc_value"),
+		DepositERC20RateS:     getFloat("deposit_erc20_rate_s"),
+		DepositERC20Value:     getFloat("deposit_erc20_value"),
+		MaxL1TxSize:           getUint("max_l1_tx_size"),
+		MaxChannelDuration:    getUint("max_channel_duration"),
+		MaxBlocksPerSpanBatch: getUint("max_blocks_per_span_batch"),
+		MaxPendingTx:          getUint("max_pending_tx"),
+	}
+
+	s.Measurements = SampleMeasurements{
+		L2Block:              uint64(getFloat("l2_block")),
+		L1Block:              uint64(getFloat("l1_block")),
+		TPS:                  getFloat("tps"),
+		L2TxCostRBTC:         getFloat("l2_tx_cost_rbtc"),
+		L2TxSpeedS:           getFloat("l2_tx_speed_s"),
+		L2TxCount:            uint64(getFloat("l2_tx_count")),
+		L1TxCount:            uint64(getFloat("l1_tx_count")),
+		PostingFreqS:         getFloat("posting_freq_s"),
+		Deposits:             uint64(getFloat("deposits")),
+		Withdrawals:          uint64(getFloat("withdrawals")),
+		TotalL2Txs:           uint64(getFloat("total_l2_txs")),
+		TotalDeposits:        uint64(getFloat("total_deposits")),
+		TotalWithdrawals:     uint64(getFloat("total_withdrawals")),
+		SafeHeadLag:          uint64(getFloat("safe_head_lag")),
+		UnsafeL2:             uint64(getFloat("unsafe_l2")),
+		SafeL2:               uint64(getFloat("safe_l2")),
+		BatcherPostCostRBTC:  getFloat("batcher_post_cost_rbtc"),
+		BatcherDataSizeBytes: uint64(getFloat("batcher_data_size_bytes")),
+		CompressionRatio:     getFloat("compression_ratio"),
+	}
+
+	s.Derived = DerivedMetrics{
+		AmortizedL1CostPerL2Tx: getFloat("amortized_l1_cost_per_l2_tx"),
+		TotalTxCostRBTC:        getFloat("total_tx_cost_rbtc"),
+	}
+
+	return nil
+}
+
+// MetricValue returns the value of a named metric field from this sample.
+// This is useful for iterating over a set of metric names generically.
+func (s *ExperimentSample) MetricValue(name string) float64 {
+	switch name {
+	// Measurements
+	case "tps":
+		return s.Measurements.TPS
+	case "l2_tx_cost_rbtc":
+		return s.Measurements.L2TxCostRBTC
+	case "l2_tx_speed_s":
+		return s.Measurements.L2TxSpeedS
+	case "l2_tx_count":
+		return float64(s.Measurements.L2TxCount)
+	case "l1_tx_count":
+		return float64(s.Measurements.L1TxCount)
+	case "posting_freq_s":
+		return s.Measurements.PostingFreqS
+	case "deposits":
+		return float64(s.Measurements.Deposits)
+	case "withdrawals":
+		return float64(s.Measurements.Withdrawals)
+	case "total_l2_txs":
+		return float64(s.Measurements.TotalL2Txs)
+	case "total_deposits":
+		return float64(s.Measurements.TotalDeposits)
+	case "total_withdrawals":
+		return float64(s.Measurements.TotalWithdrawals)
+	case "safe_head_lag":
+		return float64(s.Measurements.SafeHeadLag)
+	case "unsafe_l2":
+		return float64(s.Measurements.UnsafeL2)
+	case "safe_l2":
+		return float64(s.Measurements.SafeL2)
+	case "batcher_post_cost_rbtc":
+		return s.Measurements.BatcherPostCostRBTC
+	case "batcher_data_size_bytes":
+		return float64(s.Measurements.BatcherDataSizeBytes)
+	case "compression_ratio":
+		return s.Measurements.CompressionRatio
+	case "l2_block":
+		return float64(s.Measurements.L2Block)
+	case "l1_block":
+		return float64(s.Measurements.L1Block)
+	// Derived
+	case "amortized_l1_cost_per_l2_tx":
+		return s.Derived.AmortizedL1CostPerL2Tx
+	case "total_tx_cost_rbtc":
+		return s.Derived.TotalTxCostRBTC
+	default:
+		return 0
+	}
+}

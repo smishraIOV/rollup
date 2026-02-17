@@ -37,47 +37,6 @@ func rbtcStr(rbtc float64) string {
 	return s
 }
 
-// csvColumns defines the enriched CSV header for experiment output.
-var csvColumns = []string{
-	// Knob columns
-	"run_id",
-	"t_seconds",
-	"tx_rate",
-	"tx_value",
-	"accounts",
-	"deposit_rbtc_rate_s",
-	"deposit_rbtc_value",
-	"deposit_erc20_rate_s",
-	"deposit_erc20_value",
-	"max_l1_tx_size",
-	"max_channel_duration",
-	"max_blocks_per_span_batch",
-	"max_pending_tx",
-	// Measurement columns
-	"timestamp",
-	"l2_block",
-	"l1_block",
-	"tps",
-	"l2_tx_cost_rbtc",
-	"l2_tx_speed_s",
-	"l2_tx_count",
-	"l1_tx_count",
-	"posting_freq_s",
-	"deposits",
-	"withdrawals",
-	"total_l2_txs",
-	"total_deposits",
-	"total_withdrawals",
-	"safe_head_lag",
-	"unsafe_l2",
-	"safe_l2",
-	"batcher_post_cost_rbtc",
-	"batcher_data_size_bytes",
-	"compression_ratio",
-	"amortized_l1_cost_per_l2_tx",
-	"total_tx_cost_rbtc",
-}
-
 // RunResult holds the result of a single experiment run.
 type RunResult struct {
 	RunID        int
@@ -139,7 +98,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	defer csvWriter.Flush()
 
 	// Write header
-	if err := csvWriter.Write(csvColumns); err != nil {
+	if err := csvWriter.Write(ExperimentSampleCSVHeader()); err != nil {
 		return nil, fmt.Errorf("write CSV header: %w", err)
 	}
 
@@ -278,50 +237,33 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			if cumulL2Txs > 0 {
 				amortizedL1Cost = cumulBatcherCost / cumulL2Txs
 			}
-			totalTxCost := mv["l2_tx_cost_rbtc"] + amortizedL1Cost
 
-			// Build CSV row
-			row := []string{
-				// Knob columns
-				strconv.Itoa(r.runID),
-				fmt.Sprintf("%.2f", elapsed.Seconds()),
-				fmt.Sprintf("%.2f", currentRate),
-				rbtcStr(currentTxValue),
-				strconv.Itoa(r.sim.Accounts),
-				fmt.Sprintf("%.0f", r.sim.DepositRBTCInterval.Seconds()),
-				rbtcStr(currentDepositRBTCValue),
-				fmt.Sprintf("%.0f", r.sim.DepositERC20Interval.Seconds()),
-				rbtcStr(currentDepositERC20Value),
-				strconv.FormatUint(r.batcher.MaxL1TxSize, 10),
-				strconv.FormatUint(r.batcher.MaxChannelDuration, 10),
-				strconv.FormatUint(r.batcher.MaxBlocksPerSpanBatch, 10),
-				strconv.FormatUint(r.batcher.MaxPendingTx, 10),
-				// Measurement columns
-				time.Now().Format("2006-01-02T15:04:05.000Z"),
-				fmt.Sprintf("%.0f", mv["latest_l2_block"]),
-				fmt.Sprintf("%.0f", mv["latest_l1_block"]),
-				fmt.Sprintf("%.4f", mv["tps"]),
-				fmt.Sprintf("%.12f", mv["l2_tx_cost_rbtc"]),
-				fmt.Sprintf("%.4f", mv["l2_tx_speed_s"]),
-				fmt.Sprintf("%.0f", mv["l2_tx_count"]),
-				fmt.Sprintf("%.0f", mv["l1_tx_count"]),
-				fmt.Sprintf("%.2f", mv["posting_freq_s"]),
-				fmt.Sprintf("%.0f", mv["deposits"]),
-				fmt.Sprintf("%.0f", mv["withdrawals"]),
-				fmt.Sprintf("%.0f", mv["total_l2_txs"]),
-				fmt.Sprintf("%.0f", mv["total_deposits"]),
-				fmt.Sprintf("%.0f", mv["total_withdrawals"]),
-				fmt.Sprintf("%.0f", mv["safe_head_lag"]),
-				fmt.Sprintf("%.0f", mv["unsafe_l2"]),
-				fmt.Sprintf("%.0f", mv["safe_l2"]),
-				fmt.Sprintf("%.12f", mv["batcher_post_cost_rbtc"]),
-				fmt.Sprintf("%.0f", mv["batcher_data_size_bytes"]),
-				fmt.Sprintf("%.4f", mv["compression_ratio"]),
-				fmt.Sprintf("%.12f", amortizedL1Cost),
-				fmt.Sprintf("%.12f", totalTxCost),
+			// Build experiment sample
+			sample := ExperimentSample{
+				RunID:     r.runID,
+				TSeconds:  elapsed.Seconds(),
+				Timestamp: time.Now(),
+				Knobs: SampleKnobs{
+					TxRate:                currentRate,
+					TxValue:               currentTxValue,
+					Accounts:              r.sim.Accounts,
+					DepositRBTCRateS:      r.sim.DepositRBTCInterval.Seconds(),
+					DepositRBTCValue:      currentDepositRBTCValue,
+					DepositERC20RateS:     r.sim.DepositERC20Interval.Seconds(),
+					DepositERC20Value:     currentDepositERC20Value,
+					MaxL1TxSize:           r.batcher.MaxL1TxSize,
+					MaxChannelDuration:    r.batcher.MaxChannelDuration,
+					MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
+					MaxPendingTx:          r.batcher.MaxPendingTx,
+				},
+				Derived: DerivedMetrics{
+					AmortizedL1CostPerL2Tx: amortizedL1Cost,
+					TotalTxCostRBTC:        mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
+				},
 			}
+			sample.FromMetricValues(mv)
 
-			if err := csvWriter.Write(row); err != nil {
+			if err := csvWriter.Write(sample.ToCSVRow()); err != nil {
 				r.logger.Error("Failed to write CSV row", "err", err)
 			}
 			csvWriter.Flush()
