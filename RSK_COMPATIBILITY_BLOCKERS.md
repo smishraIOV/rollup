@@ -5,7 +5,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 ## Summary
 
 | # | Blocker | Severity | Status | Location |
-|---|---------|----------|--------|----------|
+| --- | --- | --- | --- | --- |
 | 1 | Receipt root validation fails | Critical | Fixed[^1] | `op-service/sources/receipts.go` |
 | 2 | Transaction hash mismatch | Critical | Fixed[^2] | `op-service/sources/receipts_rpc.go` |
 | 3 | Nil BaseFee panic | Critical | Fixed[^3] | `op-node/rollup/derive/l1_block_info.go` |
@@ -16,10 +16,13 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 | 8 | L1 chain detection | Low | Fixed[^8] | `op-service/sources/receipts_rpc.go` |
 | 9 | Batcher throttling unsupported | Medium | Fixed[^9] | `cmd/rollup-node/main.go` |
 | 10 | Miner recommit interval | Medium | Fixed[^10] | `cmd/rollup-node/main.go` |
-| 11 | eth_getBlockReceipts unsupported | Low | Workaround[^11] | op-node fallback |
+| 11 | eth_getBlockReceipts unsupported | Low | Fixed[^11] | `cmd/rollup-node/main.go` |
 | 12 | SuggestGasPrice interface change | Low | Fixed[^12] | `gorsk/ethclient/*.go` |
-| 13 | RSK testnet block gas limit too low | Critical | Partial Fix[^13] | RSK testnet public node |
-| 14 | OPCM atomic deployment too large | Critical | Blocker[^14] | OPContractsManager.deploy() |
+| 13 | RSK testnet block gas limit too low | Critical | Fixed[^13] | `cmd/deploy-rollup/config.go` |
+| 14 | OPCM atomic deployment too large | Critical | Fixed[^14] | `cmd/deploy-rollup/steps.go` |
+| 15 | OP Stack upgrades blocked at Ecotone | High | Known Limitation[^15] | `rollup.json` / `genesis.json` |
+| 16 | PermissionedDisputeGame exceeds gas limit | Critical | Fixed[^16] | `src/dispute/PermissionedDisputeGameStub.sol` |
+| 17 | No L1 finality on PoW chain | High | Known Limitation[^17] | `cmd/rollup-node/main.go` |
 
 ---
 
@@ -30,6 +33,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     RSK uses a custom binary trie implementation (Unitrie) for computing receipt roots, which differs from Ethereum's Modified Merkle Patricia Trie. The `gorsk` library provides RSK-compatible trie operations.
 
     **Root Cause:** RSK's receipt trie uses different RLP encoding and trie structure:
+
     - Receipts use explicit `PostState`/`Status` fields with specific encoding rules
     - Gas values encoded as variable-length integers
     - Binary trie vs MPT
@@ -194,13 +198,15 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 
     **Root Cause:** This is a newer Ethereum RPC method that RSK hasn't implemented. The op-node uses it for efficient receipt fetching.
 
-    **Workaround:** The op-node automatically falls back to `eth_getTransactionReceipt` (batched) when `eth_getBlockReceipts` is unavailable. This is logged as a warning but doesn't affect functionality:
+    **Fix:** The rollup-node configures the L1 RPC as `RPCKindBasic`, which limits receipt fetching to batched `eth_getTransactionReceipt` and never attempts `eth_getBlockReceipts`:
 
-    ```
-    WARN failed to use selected RPC method for receipt fetching, 
-         temporarily falling back to alternatives
-         failed_method=eth_getBlockReceipts
-         fallback=eth_getTransactionReceipt (batched)
+    ```go
+    // In cmd/rollup-node/main.go
+    nodeCfg := &config.Config{
+        L1: &config.L1EndpointConfig{
+            L1RPCKind: sources.RPCKindBasic, // doesn't support eth_getBlockReceipts
+        },
+    }
     ```
 
 [^12]: **SuggestGasPrice Interface Change**
@@ -223,7 +229,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     **Root Cause:** Several OP Stack implementation contracts require more gas to deploy than RSK testnet's block gas limit allows:
 
     | Contract | Required Gas | Exceeds by |
-    |----------|-------------|------------|
+    | --- | --- | --- |
     | OptimismPortalInterop | 6,847,679 | 47,679 |
     | FaultDisputeGame | 7,161,567 | 361,567 |
     | PermissionedDisputeGame | 7,303,956 | 503,956 |
@@ -232,6 +238,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     **Status:** FIXED - Added `--skip-fault-proofs` flag to skip these large contracts.
 
     **Solution:** The `deploy-rollup` tool now supports a `--skip-fault-proofs` flag that skips deploying these 4 large contracts:
+
     - OptimismPortalInterop (use non-interop OptimismPortal2 instead)
     - FaultDisputeGame (fault proofs disabled)
     - PermissionedDisputeGame (fault proofs disabled)
@@ -240,6 +247,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     This flag is **auto-enabled** for RSK (L1 chain ID 31) and can be manually disabled with `--skip-fault-proofs=false` when RSK increases its block gas limits.
 
     **Usage:**
+
     ```bash
     # Auto-enabled for RSK testnet (chain ID 31)
     ./deploy-rollup --l1-chain-id 31 ...
@@ -252,11 +260,13 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     ```
 
     **Limitations when fault proofs are skipped:**
+
     - No permissionless withdrawals (requires trusted proposer)
     - No interop features (requires OptimismPortalInterop)
     - Standard validator checks skipped
 
     **Profile Configuration (`foundry.toml`):**
+
     ```toml
     [profile.rsk]
     optimizer = true
@@ -269,6 +279,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     The OPContractsManager (OPCM) deploys all OP Chain contracts in a single atomic transaction, requiring ~10.1M gas.
 
     **Root Cause:** The OPCM's `deploy()` function creates and initializes ~15+ proxy contracts in one transaction:
+
     - ProxyAdmin, AddressManager
     - L1StandardBridge, L1CrossDomainMessenger, L1ERC721Bridge
     - OptimismPortal, SystemConfig
@@ -286,6 +297,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     The `deploy-rollup` tool uses `--use-split-deploy` (auto-enabled for RSK) to call these split functions via `DeployOPChain.s.sol:runSplit()`.
 
     **Split Functions:**
+
     1. `deployAddressManager`
     2. `deployProxyAdmin`
     3. `deployL1ERC721Bridge`
@@ -301,6 +313,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     13. `setAndInitializeProxyImplementations`
 
     **Usage:**
+
     ```bash
     # Auto-enabled for RSK testnet (chain ID 31)
     ./deploy-rollup --l1-chain-id 31 ...
@@ -309,34 +322,198 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     ./deploy-rollup --use-split-deploy ...
     ```
 
+[^15]: **OP Stack Upgrades Blocked at Ecotone**
+
+    All post-Bedrock OP Stack upgrades (Regolith through Isthmus) are disabled by setting their activation timestamps to `math.MaxUint64` in `rollup.json` and `genesis.json`. The upgrades must be activated in strict order, and Ecotone — the fourth upgrade after Bedrock — is incompatible with RSK because it requires EIP-4844 (blob data) support on L1.
+
+    **Root Cause:** Ecotone changes the L1 fee model to use `BlobBaseFee` and `BlobBaseFeeScalar`, and switches the `L1Block` deposit transaction to `setL1BlockValuesEcotone()`. RSK has no `baseFeePerGas`, no `blobBaseFee`, no beacon chain, and no blob transaction support.
+
+    **Impact:** Features gated behind later upgrades are unavailable:
+
+    - **Span batches** (`batch_type = 1`) — requires Delta
+    - **Brotli compression** — requires Fjord
+    - **Reduced channel timeout** — requires Granite
+
+    **Status:** Known limitation. Regolith, Canyon, and Delta (the three upgrades before Ecotone) appear compatible with RSK and should be enabled to unlock span batches. Ecotone and later require EIP-4844 support that RSK does not have. See [OP Stack Upgrade Incompatibilities](#op-stack-upgrade-incompatibilities) for a full assessment.
+
+    **Mitigation:** The `rollup-experiment` tool validates batcher configurations against the fork schedule and automatically skips unsupported runs (see `ValidateBatcherRun()` in `cmd/rollup-experiment/config.go`).
+
+[^16]: **PermissionedDisputeGame Exceeds Gas Limit**
+
+    The full `PermissionedDisputeGame` contract requires ~7.3M gas to deploy, exceeding RSK testnet's 6.8M block gas limit. Without a dispute game implementation, the `DisputeGameFactory` has no registered games, and L2→L1 withdrawals cannot be finalized on L1.
+
+    **Root Cause:** `PermissionedDisputeGame` inherits from `FaultDisputeGame`, which includes the full MIPS fault proof verification logic (~7.3M deployment gas). RSK's 6.8M block gas limit cannot accommodate this.
+
+    **Fix:** A custom `PermissionedDisputeGameStub` contract was created as a minimal replacement. The stub:
+
+    - Uses Solady's `Clone` pattern (no constructor, uses CWIA immutable args)
+    - Resolves immediately as `DEFENDER_WINS` — no actual dispute resolution
+    - Maintains the same CWIA layout as the full `PermissionedDisputeGame` (284 bytes) for ABI compatibility with `DisputeGameFactory`, `AnchorStateRegistry`, and `OptimismPortal`
+    - Implements full bond management (`closeGame`, `claimCredit`) compatible with `DelayedWETH`
+    - Enforces `tx.origin == proposer()` on initialization (same as the full game)
+    - Provides `claimData(0)` returning the root claim for withdrawal proof verification
+
+    **Trust model:** The proposer's output roots are trusted without challenge (equivalent to the legacy `L2OutputOracle` model). This is NOT suitable for production use with untrusted proposers.
+
+    **Deployment flow** (`cmd/deploy-rollup/steps.go` → `deployDisputeGameStub`):
+
+    1. Deploy `PermissionedDisputeGameStub` via `DeployDisputeGame.s.sol` with `gameKind = "PermissionedDisputeGameStub"`
+    2. Register in `DisputeGameFactory.setImplementation(1, impl, gameArgs)` (game type 1 = `PERMISSIONED_CANNON`)
+    3. Set `AnchorStateRegistry.setRespectedGameType(1)` so the portal recognizes games created with this stub
+
+    **Withdrawal flow enabled by the stub:**
+
+    1. Proposer creates a game via `DisputeGameFactory.create(1, rootClaim, extraData)` — clones the stub with the output root
+    2. Anyone calls `resolve()` — immediately resolves as `DEFENDER_WINS`
+    3. After the finality delay + proof maturity delay, the withdrawal can be finalized via `OptimismPortal.finalizeWithdrawalTransaction()`
+
+    **Deployment:** Auto-deployed when `--skip-fault-proofs` is active (default for RSK chain ID 31). Can also be deployed independently with `--deploy-dispute-game`.
+
+[^17]: **No L1 Finality on PoW Chain**
+
+    The OP Stack assumes L1 is post-merge Ethereum with three block labels from the beacon chain: **unsafe** (latest), **safe** (justified), and **finalized** (irreversible). RSK is a PoW chain with no beacon chain, so it has no concept of "safe" or "finalized" blocks — all blocks are just "latest" and can be reorged.
+
+    **Impact on L2:**
+
+    - **L2 finality never advances.** The op-node's `Finalizer` waits for `OnL1Finalized` signals to promote L2 blocks from safe to finalized. Since RSK never reports a finalized L1 block, the L2 finalized head stays at genesis forever.
+    - **L2 safe head advances normally.** Block derivation from L1 batch submissions works correctly; the `safe` L2 chain progresses as batches are derived.
+    - **L2 unsafe head advances normally.** The sequencer produces blocks and the verifier tracks them.
+    - **Reorgs are possible.** RSK blocks can be reorged (PoW), so the derivation pipeline must handle stale L1 references (see `l1_traversal.go` and `l1_traversal_managed.go`).
+
+    **Mitigations in `cmd/rollup-node/main.go`:**
+
+    ```go
+    // Confirmation depth — stay behind L1 tip to reduce reorg exposure
+    VerifierConfDepth:  4,  // ~2 min at RSK's ~30s block time
+    SequencerConfDepth: 2,
+
+    // Disable L1 safe/finalized polling (RSK doesn't have these labels)
+    L1EpochPollInterval: 0,
+
+    // Trust L1 RPC and skip sync checks (no beacon to cross-reference)
+    L1TrustRPC:          true,
+    SkipSyncStartCheck:  true,
+
+    // Ignore beacon chain checks
+    BeaconCheckIgnore:   true,
+
+    // Proposer: allow non-finalized L1 as reference
+    AllowNonFinalized:   true,
+    ```
+
+    **Status:** Known limitation. The rollup operates correctly without L1 finality — derivation, sequencing, deposits, and withdrawals all function. However, L2 blocks are never marked as "finalized" in the OP Stack's three-label model, which affects clients that wait for the `finalized` tag (e.g. `eth_getBlockByNumber("finalized")` on L2 will return genesis). This is not the desired end state.
+
+    **Path forward:** A custom finality heuristic should be implemented that treats L1 blocks with N confirmations (e.g. 10+) as "finalized" for the purpose of advancing L2 finality. This would require modifying the L1 head subscription in `op-node/node/node.go` to synthesize `OnL1Finalized` signals based on confirmation depth.
+
 ---
 
 ## Files Modified
 
+### optimism/ (root)
+
+- `go.mod` - Switches `go-ethereum` replace from upstream `op-geth` to local `../op-geth` (RSK-modified fork)
+
+### op-geth/
+
+- `go.mod` - Adds `gorsk` dependency (`replace gorsk => ../gorsk`) for Unitrie operations
+
 ### op-geth/rsk/ (NEW)
+
 - `chain.go` - RSK chain ID constants and `IsRSKChain()` helper
 - `receipts.go` - RSK receipt conversion and Unitrie root calculation using `gorsk`
 - `transactions.go` - RSK transaction conversion and Unitrie root calculation using `gorsk`
 
 ### optimism/op-service/sources/
+
 - `receipts.go` - Receipt validation with RSK chain detection, uses `op-geth/rsk` for RSK roots
-- `types.go` - Transaction root validation using `op-geth/rsk`, block hash verification skipped for RSK
+- `types.go` - Transaction root validation using `op-geth/rsk`, block hash verification skipped for RSK. **Note:** Unlike `receipts.go` and `receipts_rpc.go`, the RSK-specific logic in `types.go` is applied **unconditionally** (not gated by `IsRSKChain()`). `RPCBlock.Verify()` always uses `rsk.CalculateTxRoot` for transaction root validation, and `RPCHeader.Info()` always skips block hash verification. This is correct for an RSK-only L1 fork, but would need refactoring if Ethereum L1 support were ever required alongside RSK.
 - `receipts_rpc.go` - Lazy L1 chain ID fetching, RSK tx hash handling
 - `eth_client.go` - Minor adjustments for RSK compatibility
 
+### optimism/op-service/txmgr/
+
+- `cli.go` - Adds `UseLegacyTx` flag for L1 chains without EIP-1559 (e.g. RSK)
+- `txmgr.go` - Legacy (type 0) transaction creation when `UseLegacyTx` is true, used by op-batcher and op-proposer on RSK
+
 ### optimism/op-node/rollup/derive/
+
 - `l1_block_info.go` - Nil BaseFee handling
+- `l1_traversal.go` - L1 reorg detection during receipt fetching; if block not found, re-fetches by number to detect hash change and signals pipeline reset instead of infinite retry (needed for RSK's PoW reorgs)
+- `l1_traversal_managed.go` - Same reorg-resilient receipt fetching in the managed traversal variant
+
+### optimism/op-proposer/contracts/
+
+- `disputegamefactory.go` - Makes proposer resilient to incompatible game implementations; skips games that can't be loaded (e.g. `PermissionedDisputeGameStub` lacking full `FaultDisputeGame` ABI) instead of blocking
+
+### optimism/packages/contracts-bedrock/
+
+- `scripts/deploy/DeployImplementations.s.sol` - `skipFaultProofs` support for RSK gas limit compatibility
+- `scripts/deploy/DeployOPChain.s.sol` - `runSplit()` entry point for split OPCM deployment
+- `src/L1/OPContractsManager.sol` - Split deployment functions (13 individual deploy steps)
+- `src/L1/OPCMStandardValidatorStub.sol` - Lightweight stub replacing full validator (exceeds RSK gas limit)
+- `src/dispute/PermissionedDisputeGameStub.sol` - Lightweight stub replacing full dispute game (exceeds RSK gas limit)
+- `interfaces/L1/IOPContractsManager.sol` - Interface additions for split deployment functions
+- `scripts/deploy/DeployDisputeGame.s.sol` - Deploys `PermissionedDisputeGameStub` for RSK L1
+- `scripts/deploy/SetDisputeGameImpl.s.sol` - Registers game implementation in `DisputeGameFactory` and sets respected game type
+- `test/opcm/DeployImplementations.t.sol` - Tests `skipFaultProofs` parameter
+- `test/opcm/DeployOPChain.t.sol` - Tests `skipFaultProofs` parameter
+- `scripts/deploy/Deploy.s.sol` - Adds `skipFaultProofs: false` parameter to deployment input struct
+- `justfile` - Removes `lint-fix-no-fail` dependency from `build-dev` target for failing lint test from upstream
+- `foundry.toml` - `[profile.rsk]` with `optimizer_runs = 50` for RSK's 6.8M gas limit
 
 ### cmd/deploy-rollup/
-- `steps.go` - Fork time configuration (max uint64)
+
+- `main.go` - CLI flags (`--use-split-deploy`, `--skip-fault-proofs`, `--l1-block-time`, `--foundry-profile`)
+- `config.go` - Auto-detect RSK testnet (chain ID 31) and set deployment defaults
+- `steps.go` - Fork time configuration (max uint64), `deployOPChainSplit`, `skipFaultProofs` logic
 - `genesis.go` - Consistent genesis hash computation
+- `runner.go` - Split vs monolithic deployment routing, `SkipFaultProofs` stub deployment
+- `forge.go` - `--legacy` and `--slow` flags for RSK, `runSplit` forge script signature
+- `opdeployer.go` - RSK testnet block time (~30s)
+- `create2.go` - RSK Cow account handling
 
 ### cmd/rollup-node/
-- `main.go` - ConfigPersistence fix, batcher integration, miner config, throttling disabled
 
-### gorsk/ethclient/
-- `estimator.go` - Use SuggestGasTipCap for RSK gas estimation
-- `txmgr.go` - Use SuggestGasTipCap for deployer gas estimation
+- `main.go` - ConfigPersistence fix, batcher integration, miner config, throttling disabled, `RPCKindBasic` for RSK, `L1TrustRPC`, `SkipSyncStartCheck`, RSK gas price estimator
+
+### cmd/bridge-test/ (NEW)
+
+- `main.go` - Automated bridge testing utility with RSK minimum gas price (0.06 gwei)
+
+### cmd/batcher/ (NEW)
+
+- `main.go` - Standalone batcher with RSK L1 RPC configuration
+
+### cmd/rollup-experiment/ (NEW)
+
+- `config.go` - `ValidateBatcherRun()` to skip unsupported configurations (span batches without Delta, brotli without Fjord)
+
+### cmd/rollup-monitor/ (NEW)
+
+- `main.go` - Monitor entry point with RSK RPC configuration
+- `monitor/config.go` - RSK testnet RPC defaults
+- `monitor/collector.go` - L1 block time ~30s on RSK, sender recovery on RSK
+- `monitor/l1sender.go` - RSK gas price handling, L1 (RSK) transaction submission
+- `monitor/l2sender.go` - RSK `eth_estimateGas` / `eth_call` workarounds
+
+### cmd/rollup-healthcheck/ (NEW)
+
+- `checks.go` - Preflight checks accounting for RSK L1 block time (~30s)
+
+### cmd/trie_comparisson/ (NEW)
+
+- `main.go` - RSKIP-126 trie root comparison tool
+- `rsk_trie.go` - RSKJ binary trie implementation
+- `tx_encoding.go` - RSKJ legacy transaction encoding
+
+### gorsk/ (NEW — RSK client library)
+
+- `ethclient/client.go` - RSK-compatible Ethereum client (`SuggestGasTipCap` maps to `eth_gasPrice`)
+- `ethclient/types.go` - RSK block header types
+- `ethclient/estimator.go` - RSK gas price estimator for `txmgr.ETHBackend`
+- `ethclient/txmgr.go` - RSK gas price estimator for deployer transactions
+- `rskblocks/` - RSK block, transaction, and receipt types; Unitrie root computation
+- `rsktrie/` - RSK Unitrie (binary trie) implementation
 
 ---
 
@@ -347,6 +524,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 Successfully tested bridging RBTC from RSK (L1) to the OP Chain rollup (L2) on February 5, 2026.
 
 **Test Results:**
+
 - Sent 0.01 RBTC to OptimismPortal on L1
 - L1 transaction confirmed in block #25,829
 - Deposit successfully derived and executed on L2
@@ -361,21 +539,90 @@ See [docs/BRIDGE_TEST_RESULTS.md](docs/BRIDGE_TEST_RESULTS.md) for detailed test
 L2 withdrawal initiation tested on February 5, 2026:
 
 **Test Results:**
+
 - Withdrawal initiated successfully on L2
 - TX Hash: `0xd0cf2eabda5dab08ca7c271e1f66bac9cf2c518769e18e7ddbf2a2cecc0bb1f4`
 - Amount: 0.001 ETH
 - Status: L2 side works correctly (withdrawal message stored in L2ToL1MessagePasser)
 
-**L1 Finalization Not Tested:**
-The L1 finalization step requires fault proofs infrastructure that is not currently deployed:
-- `PermissionedDisputeGame` contract not deployed (exceeds RSK testnet block gas limit)
-- `op-proposer` not configured to submit L2 output roots
-- `DisputeGameFactory` has no registered game implementations
+**L1 Finalization Infrastructure:**
 
-**Workaround Options for Full Withdrawal Testing:**
-1. Deploy to RSK with higher block gas limits (when available)
-2. Deploy legacy `L2OutputOracle` instead of fault-proofs system
-3. Manually deploy `PermissionedDisputeGame` with optimized settings
+The `PermissionedDisputeGameStub` (see Blocker #16[^16]) enables the L1 finalization path:
+
+- `PermissionedDisputeGameStub` deployed and registered in `DisputeGameFactory` as game type 1 (`PERMISSIONED_CANNON`)
+- `AnchorStateRegistry` configured with respected game type 1
+- Stub resolves immediately as `DEFENDER_WINS`, enabling withdrawal finalization after the protocol timing delays
+
+**Remaining steps for full end-to-end withdrawal testing:**
+
+- `op-proposer` needs to be configured to submit L2 output roots via `DisputeGameFactory.create()`
+- End-to-end test: initiate withdrawal on L2 → propose output root → resolve game → finalize on L1
+
+---
+
+## OP Stack Upgrade Incompatibilities
+
+The rollup currently runs on **Bedrock only**. All post-Bedrock OP Stack upgrades are disabled in `rollup.json` and `genesis.json` by setting their activation timestamps to `math.MaxUint64` (effectively "never"). This is because the upgrades must be activated **in strict order** (enforced by `rollup.Config.Check()` in `op-node/rollup/types.go`), and RSK's L1 characteristics block specific upgrades in the chain.
+
+### Activation Order
+
+```text
+Bedrock → Regolith → Canyon → Delta → Ecotone → Fjord → Granite → Holocene → Isthmus
+```
+
+Each upgrade's timestamp must be ≤ the next upgrade's timestamp. You cannot skip an upgrade or activate a later one without all predecessors.
+
+### Per-Upgrade Compatibility Assessment
+
+| Upgrade | Compatible? | Blocking Reason |
+| --- | --- | --- |
+| Regolith | Likely yes | L2-only derivation fixes (deposit gas accounting, skip empty seq windows). No new L1 requirements. |
+| Canyon | Likely yes | L2 execution changes (Shanghai EIPs on L2, EIP-1559 denominator change). Adds empty `Withdrawals` list to L2 blocks. No new L1 requirements. |
+| Delta | Likely yes | Enables span batches for more efficient L2 data packing. Batcher/derivation change only; no new L1 requirements. |
+| **Ecotone** | **No** | Changes L1 fee model to use **blob base fee** (`BlobBaseFee` from EIP-4844). The `L1Block.setL1BlockValuesEcotone()` deposit tx includes `BlobBaseFee` and `BlobBaseFeeScalar`. RSK has no EIP-4844 support and no blob base fee. Also enables blob DA for the batcher, which RSK cannot support. |
+| Fjord | No | Requires Ecotone. Adds brotli compression and RLP size limits. Would be compatible on its own merits but is blocked by Ecotone dependency. |
+| Granite | No | Requires Fjord. Reduces channel timeout, hardens derivation. Would be compatible on its own merits but is blocked by the Ecotone → Fjord chain. |
+| Holocene | No | Requires Granite. Adds strict batch ordering and configurable EIP-1559 params. Blocked by predecessor chain. |
+| Isthmus | No | Requires Holocene. Adds interop features and operator fee parameters. Blocked by predecessor chain. |
+
+### Key Blocker: Ecotone (EIP-4844 / Blob Data)
+
+Ecotone is the primary incompatibility. It fundamentally changes how L1 data costs are calculated:
+
+- **Bedrock** uses `L1FeeOverhead` and `L1FeeScalar` (simple scalar model)
+- **Ecotone** uses `BaseFeeScalar` and `BlobBaseFeeScalar` with a blob base fee from L1
+
+Since RSK is a pre-EIP-1559, pre-EIP-4844 chain, it has:
+
+- No `baseFeePerGas` in block headers (already worked around with nil → 0 default)
+- No `blobBaseFee` / `excessBlobGas` fields
+- No beacon chain for blob sidecar retrieval
+- No blob transaction type support
+
+Even though the L2 derivation code defaults `BlobBaseFee` to `1` when not available on L1, Ecotone also changes the `L1Block` deposit transaction format from `setL1BlockValues()` (8 args, 260 bytes) to `setL1BlockValuesEcotone()` (packed into 5 slots, 164 bytes), which changes the L2 predeploy contract interface. Activating Ecotone would require the L2 `L1Block` contract to handle the new format, but the fee model would produce incorrect results without a real blob base fee.
+
+### Potential Path Forward: Regolith + Canyon + Delta
+
+The first three upgrades after Bedrock (**Regolith**, **Canyon**, **Delta**) appear to be compatible with RSK as they only affect L2 execution rules and batcher behavior without requiring new L1 capabilities:
+
+- **Regolith**: Fixes deposit gas accounting, skips empty sequencing windows
+- **Canyon**: Enables Shanghai EIPs on L2 (PUSH0, warm coinbase, etc.), adjusts EIP-1559 denominator
+- **Delta**: Enables **span batches**, which pack multiple L2 blocks more efficiently and can reduce L1 posting costs
+
+Enabling these would unlock span batch support (`batch_type = 1`), which is a meaningful optimization for L1 data costs. This would require:
+
+1. Setting `regolith_time`, `canyon_time`, and `delta_time` to `0` (active at genesis) in both `genesis.json` and `rollup.json` in `deploy-rollup`
+2. Testing the full derivation pipeline with these upgrades active
+3. Verifying that Canyon's `Withdrawals` field handling works correctly with RSK's op-geth
+
+### Experiment Tool Validation
+
+The `rollup-experiment` tool automatically validates batcher configurations against the `rollup.json` fork schedule before running experiments. Unsupported configurations are filtered out:
+
+- `batch_type = 1` (SpanBatch) is skipped if Delta is not active
+- `compression_algo = "brotli*"` is skipped if Fjord is not active
+
+See `ValidateBatcherRun()` in `cmd/rollup-experiment/config.go`.
 
 ---
 
@@ -383,14 +630,15 @@ The L1 finalization step requires fault proofs infrastructure that is not curren
 
 1. **Receipt Root Validation**: ✅ Fixed - Now using `gorsk` Unitrie via `op-geth/rsk` package
 2. **Trusted L1 RPC**: Receipt validation now works correctly; untrusted RPCs can be used
-3. **Fork Configuration**: Monitor for any issues with disabled forks; may need adjustment for specific features
+3. **Fork Configuration**: All post-Bedrock upgrades are currently disabled. Regolith, Canyon, and Delta may be safely enabled (see [OP Stack Upgrade Incompatibilities](#op-stack-upgrade-incompatibilities)). Ecotone and later are blocked by RSK's lack of EIP-4844.
 4. **Testing**: ~~Comprehensive testing of deposit/withdrawal flows with RSK L1~~ Deposit flow tested ✓
-5. **Withdrawal Testing**: ✅ Partial - L2 initiation works; L1 finalization requires fault proofs infrastructure (see above)
+5. **Withdrawal Testing**: ✅ Partial - L2 initiation works; L1 finalization infrastructure deployed via `PermissionedDisputeGameStub` (Blocker #16[^16]). End-to-end test pending `op-proposer` configuration.
 6. **RSK Testnet Deployment**: Now supported on public RSK testnet with 6.8M block gas limit using:
    - `--use-split-deploy` - Splits OPCM deployment into 13 separate transactions
    - `--skip-fault-proofs` - Skips 4 contracts that individually exceed 6.8M gas
    - Both flags are auto-enabled for L1 chain ID 31 (RSK testnet)
 7. **Re-enabling Fault Proofs**: When RSK increases block gas limits to ≥10M, disable the workarounds with:
+
    ```bash
    ./deploy-rollup --l1-chain-id 31 --skip-fault-proofs=false
    ```
