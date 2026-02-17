@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -151,6 +152,17 @@ func main() {
 				Required: false,
 				EnvVars:  []string{"L1_CHAIN_CONFIG"},
 			},
+			&cli.StringFlag{
+				Name:    "workdir",
+				Usage:   "Path to deployment output directory for auto-discovering rollup.json, genesis.json, l1-chainconfig.json, op-geth-data, and deployment_state.json",
+				EnvVars: []string{"WORKDIR"},
+			},
+			&cli.BoolFlag{
+				Name:    "log-to-file",
+				Usage:   "Write logs to <workdir>/logs/node.log in addition to stdout (requires workdir)",
+				Value:   false,
+				EnvVars: []string{"LOG_TO_FILE"},
+			},
 			// Batcher flags
 			&cli.BoolFlag{
 				Name:    "with-batcher",
@@ -252,8 +264,11 @@ func main() {
 }
 
 func runRollupNode(cliCtx *cli.Context) error {
-	// Setup logging
-	log.SetDefault(log.NewLogger(log.NewTerminalHandler(os.Stdout, true)))
+	// Setup logging — logWriter is used for both the default logger and the
+	// consensus layer logger; it starts as stdout and may be upgraded to a
+	// multi-writer if --log-to-file is enabled.
+	logWriter := io.Writer(os.Stdout)
+	log.SetDefault(log.NewLogger(log.NewTerminalHandler(logWriter, true)))
 
 	// Create context with cancellation
 	mainCtx, cancel := context.WithCancel(context.Background())
@@ -279,7 +294,56 @@ func runRollupNode(cliCtx *cli.Context) error {
 		log.Info("Loaded TOML config file", "path", configPath)
 	}
 
-	// Resolve core settings with precedence: CLI > TOML > defaults
+	// CLI --workdir overrides TOML workdir and triggers auto-discovery.
+	if cliCtx.IsSet("workdir") {
+		cliWorkdir := cliCtx.String("workdir")
+		if tomlCfg == nil {
+			tomlCfg = &RollupNodeConfig{configDir: "."}
+		}
+		tomlCfg.Workdir = &cliWorkdir
+		if err := tomlCfg.resolveWorkdir(); err != nil {
+			return fmt.Errorf("failed to resolve --workdir: %w", err)
+		}
+		log.Info("Using workdir from CLI flag", "workdir", cliWorkdir)
+	}
+
+	// Setup log-to-file if requested.
+	logToFile := CoreBool(cliCtx.IsSet("log-to-file"), cliCtx.Bool("log-to-file"),
+		func() *bool {
+			if tomlCfg != nil {
+				return tomlCfg.LogToFile
+			}
+			return nil
+		}(), false)
+
+	if logToFile {
+		// Determine the resolved workdir path for the log directory.
+		var resolvedWorkdir string
+		if tomlCfg != nil && tomlCfg.Workdir != nil {
+			resolvedWorkdir = tomlCfg.resolvePath(*tomlCfg.Workdir)
+		}
+		if resolvedWorkdir == "" {
+			return fmt.Errorf("--log-to-file requires a workdir (set via --workdir flag or workdir in config file)")
+		}
+
+		logDir := filepath.Join(resolvedWorkdir, "logs")
+		if err := os.MkdirAll(logDir, 0o755); err != nil {
+			return fmt.Errorf("failed to create log directory %s: %w", logDir, err)
+		}
+
+		logPath := filepath.Join(logDir, "node.log")
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("failed to open log file %s: %w", logPath, err)
+		}
+		defer logFile.Close()
+
+		logWriter = io.MultiWriter(os.Stdout, logFile)
+		log.SetDefault(log.NewLogger(log.NewTerminalHandler(logWriter, true)))
+		log.Info("Logging to file", "path", logPath)
+	}
+
+	// Resolve core settings with precedence: CLI > TOML (incl. workdir auto-discovery) > defaults
 	var tomlL1RPC, tomlL1Beacon, tomlL1ChainConfig, tomlRollupConfig, tomlGenesis, tomlDatadir, tomlJWTSecret *string
 	var tomlSequencer *bool
 	if tomlCfg != nil {
@@ -455,8 +519,8 @@ func runRollupNode(cliCtx *cli.Context) error {
 
 		restartCh := make(chan struct{}, 1)
 
-		// Create the consensus logger chain: op-node -> consensusMonitor -> prefixHandler -> terminal
-		baseOpNodeHandler := oplog.NewLogHandler(os.Stdout, oplog.DefaultCLIConfig())
+		// Create the consensus logger chain: op-node -> consensusMonitor -> prefixHandler -> output
+		baseOpNodeHandler := oplog.NewLogHandler(logWriter, oplog.DefaultCLIConfig())
 		prefixed := &prefixHandler{Handler: baseOpNodeHandler, prefix: "[CONSENSUS]"}
 		monitor := newConsensusMonitor(prefixed, monitorWindow, monitorThreshold, restartCh)
 

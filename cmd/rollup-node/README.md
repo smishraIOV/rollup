@@ -24,9 +24,27 @@ Before running the rollup-node, you need:
 
 ## Quick Start
 
+### Using --workdir (recommended)
+
+Point `--workdir` at a deployment output directory to auto-discover `rollup.json`, `genesis.json`, `l1-chainconfig.json`, `op-geth-data`, and `deployment_state.json`:
+
+```bash
+go run ./cmd/rollup-node/... \
+  --l1-rpc=http://localhost:4444 \
+  --workdir=./deployment
+```
+
 ### Follower Mode (Read-only)
 
 Run a node that follows the L2 chain by deriving from L1:
+
+```bash
+go run ./cmd/rollup-node/... \
+  --l1-rpc=http://localhost:4444 \
+  --workdir=./deployment
+```
+
+Or with explicit paths instead of workdir:
 
 ```bash
 go run ./cmd/rollup-node/... \
@@ -44,10 +62,7 @@ Run a sequencer that produces new L2 blocks:
 ```bash
 go run ./cmd/rollup-node/... \
   --l1-rpc=http://localhost:4444 \
-  --l1-chain-config=./deployment/l1-chainconfig.json \
-  --rollup-config=./deployment/rollup.json \
-  --genesis=./deployment/genesis.json \
-  --datadir=./op-geth-data \
+  --workdir=./deployment \
   --sequencer
 ```
 
@@ -58,10 +73,7 @@ Run a full sequencer with integrated batch submission to L1:
 ```bash
 go run ./cmd/rollup-node/... \
   --l1-rpc=http://localhost:4444 \
-  --l1-chain-config=./deployment/l1-chainconfig.json \
-  --rollup-config=./deployment/rollup.json \
-  --genesis=./deployment/genesis.json \
-  --datadir=./op-geth-data \
+  --workdir=./deployment \
   --sequencer \
   --with-batcher \
   --batcher-private-key=0x...
@@ -72,11 +84,17 @@ go run ./cmd/rollup-node/... \
 ### Required Flags
 
 | Flag | Environment Variable | Description |
-|------|---------------------|-------------|
+| --- | --- | --- |
 | `--l1-rpc` | `L1_RPC` | L1 RPC endpoint URL |
-| `--rollup-config` | `ROLLUP_CONFIG` | Path to rollup.json |
-| `--genesis` | `GENESIS` | Path to genesis.json |
-| `--datadir` | `DATADIR` | Data directory for op-geth |
+| `--rollup-config` | `ROLLUP_CONFIG` | Path to rollup.json (or use `--workdir`) |
+| `--genesis` | `GENESIS` | Path to genesis.json (or use `--workdir`) |
+| `--datadir` | `DATADIR` | Data directory for op-geth (or use `--workdir`) |
+
+### Workdir
+
+| Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--workdir` | `WORKDIR` | - | Path to deployment output directory; auto-discovers rollup.json, genesis.json, l1-chainconfig.json, op-geth-data, and deployment_state.json |
 
 ### L1 Configuration
 

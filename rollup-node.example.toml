@@ -60,6 +60,10 @@
 # Example: if your deployment output lives in ./my-deploy/:
 # workdir = "./my-deploy"
 
+# Write logs to <workdir>/logs/node.log in addition to stdout.
+# Requires workdir to be set.
+# log_to_file = false
+
 # ==============================================================================
 # Batcher (batch submitter) configuration
 # Enable with enabled = true (replaces --with-batcher CLI flag).
@@ -338,3 +342,15 @@
 # listen_addr = "127.0.0.1"
 # listen_port = 9545
 # enable_admin = true
+
+# op-node metrics settings (Prometheus).
+[node.metrics]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 7300
+
+# op-node pprof settings.
+[node.pprof]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 6060

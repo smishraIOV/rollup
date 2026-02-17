@@ -51,6 +51,9 @@ type RollupNodeConfig struct {
 	JWTSecret     *string `toml:"jwt_secret"`
 	Sequencer     *bool   `toml:"sequencer"`
 
+	// When true, write logs to <workdir>/logs/node.log in addition to stdout.
+	LogToFile *bool `toml:"log_to_file"`
+
 	// Workdir enables auto-discovery of deployment artifacts.
 	// When set, rollup_config, genesis, l1_chain_config, and datadir default to
 	// paths inside this directory, and the proposer's dgf_address is read from
@@ -135,11 +138,13 @@ type NodeTOML struct {
 	SafeDBPath          *string   `toml:"safe_db_path"`
 	RollupHalt          *string   `toml:"rollup_halt"`
 
-	L1     *NodeL1TOML     `toml:"l1"`
-	Beacon *NodeBeaconTOML `toml:"beacon"`
-	Driver *NodeDriverTOML `toml:"driver"`
-	Sync   *NodeSyncTOML   `toml:"sync"`
-	RPC    *RPCTOML        `toml:"rpc"`
+	L1      *NodeL1TOML     `toml:"l1"`
+	Beacon  *NodeBeaconTOML `toml:"beacon"`
+	Driver  *NodeDriverTOML `toml:"driver"`
+	Sync    *NodeSyncTOML   `toml:"sync"`
+	RPC     *RPCTOML        `toml:"rpc"`
+	Metrics *MetricsTOML    `toml:"metrics"`
+	Pprof   *PprofTOML      `toml:"pprof"`
 }
 
 type NodeL1TOML struct {
@@ -505,6 +510,8 @@ func (t *NodeTOML) applyToNodeConfig(nodeCfg *config.Config) {
 	t.Driver.applyTo(nodeCfg)
 	t.Sync.applyTo(nodeCfg)
 	t.RPC.applyToRPC(&nodeCfg.RPC)
+	t.Metrics.applyToMetrics(&nodeCfg.Metrics)
+	t.Pprof.applyToPprof(&nodeCfg.Pprof)
 }
 
 func (t *NodeL1TOML) applyTo(nodeCfg *config.Config) {
@@ -735,4 +742,3 @@ func parseLogLevel(s string) slog.Level {
 		return slog.LevelInfo
 	}
 }
-
