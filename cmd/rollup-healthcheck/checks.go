@@ -1,0 +1,525 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
+)
+
+// CheckStatus represents the result status of a health check.
+type CheckStatus int
+
+const (
+	StatusPass CheckStatus = iota
+	StatusWarn
+	StatusFail
+	StatusSkip
+)
+
+func (s CheckStatus) String() string {
+	switch s {
+	case StatusPass:
+		return "PASS"
+	case StatusWarn:
+		return "WARN"
+	case StatusFail:
+		return "FAIL"
+	case StatusSkip:
+		return "SKIP"
+	}
+	return "????"
+}
+
+// CheckResult holds the outcome of a single health check.
+type CheckResult struct {
+	Name    string
+	Status  CheckStatus
+	Message string
+}
+
+// HealthConfig holds the resolved configuration for health checks.
+type HealthConfig struct {
+	L1RPC      string
+	L2RPC      string
+	NodeRPC    string
+	PrivateKey string
+	WorkDir    string
+	Rollup     *monitor.RollupConfig
+	L1Addrs    monitor.L1Contracts
+}
+
+// rpcCheckResult holds connection details from a successful RPC check.
+type rpcCheckResult struct {
+	client  *ethclient.Client
+	chainID *big.Int
+	block   uint64
+}
+
+// checkL2RPC verifies connectivity to the L2 execution engine.
+func checkL2RPC(ctx context.Context, cfg *HealthConfig) (CheckResult, *rpcCheckResult) {
+	name := "L2 RPC connectivity"
+	if cfg.L2RPC == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no L2 RPC configured"}, nil
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	client, err := ethclient.DialContext(dialCtx, cfg.L2RPC)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: %v", cfg.L2RPC, err)}, nil
+	}
+
+	chainID, err := client.ChainID(dialCtx)
+	if err != nil {
+		client.Close()
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: chain_id query failed: %v", cfg.L2RPC, err)}, nil
+	}
+
+	block, err := client.BlockNumber(dialCtx)
+	if err != nil {
+		client.Close()
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: block_number query failed: %v", cfg.L2RPC, err)}, nil
+	}
+
+	return CheckResult{
+		Name:    name,
+		Status:  StatusPass,
+		Message: fmt.Sprintf("%s (chain_id=%s, block=%d)", cfg.L2RPC, chainID, block),
+	}, &rpcCheckResult{client: client, chainID: chainID, block: block}
+}
+
+// checkL1RPC verifies connectivity to the L1 chain.
+func checkL1RPC(ctx context.Context, cfg *HealthConfig) (CheckResult, *rpcCheckResult) {
+	name := "L1 RPC connectivity"
+	if cfg.L1RPC == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no L1 RPC configured"}, nil
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	client, err := ethclient.DialContext(dialCtx, cfg.L1RPC)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: %v", cfg.L1RPC, err)}, nil
+	}
+
+	chainID, err := client.ChainID(dialCtx)
+	if err != nil {
+		client.Close()
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: chain_id query failed: %v", cfg.L1RPC, err)}, nil
+	}
+
+	block, err := client.BlockNumber(dialCtx)
+	if err != nil {
+		client.Close()
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: block_number query failed: %v", cfg.L1RPC, err)}, nil
+	}
+
+	return CheckResult{
+		Name:    name,
+		Status:  StatusPass,
+		Message: fmt.Sprintf("%s (chain_id=%s, block=%d)", cfg.L1RPC, chainID, block),
+	}, &rpcCheckResult{client: client, chainID: chainID, block: block}
+}
+
+// checkNodeRPC verifies connectivity to the op-node consensus layer.
+func checkNodeRPC(ctx context.Context, cfg *HealthConfig) CheckResult {
+	name := "op-node RPC connectivity"
+	if cfg.NodeRPC == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no op-node RPC configured"}
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	client, err := rpc.DialContext(dialCtx, cfg.NodeRPC)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("%s: %v", cfg.NodeRPC, err)}
+	}
+	client.Close()
+
+	return CheckResult{
+		Name:    name,
+		Status:  StatusPass,
+		Message: cfg.NodeRPC,
+	}
+}
+
+// checkL2BlockProduction verifies the L2 sequencer is producing blocks.
+func checkL2BlockProduction(ctx context.Context, cfg *HealthConfig, l2 *rpcCheckResult) CheckResult {
+	name := "L2 block production"
+	if l2 == nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "L2 RPC not available"}
+	}
+
+	blockTime := uint64(2) // default L2 block time
+	if cfg.Rollup != nil && cfg.Rollup.BlockTime > 0 {
+		blockTime = cfg.Rollup.BlockTime
+	}
+
+	// Wait 3x the expected block time for at least one new block
+	waitDuration := time.Duration(blockTime*3) * time.Second
+	startBlock := l2.block
+
+	select {
+	case <-ctx.Done():
+		return CheckResult{Name: name, Status: StatusSkip, Message: "cancelled"}
+	case <-time.After(waitDuration):
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	currentBlock, err := l2.client.BlockNumber(checkCtx)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("failed to re-query block number: %v", err)}
+	}
+
+	if currentBlock == startBlock {
+		return CheckResult{
+			Name:    name,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("block %d unchanged after %s (expected %ds block time)", startBlock, waitDuration, blockTime),
+		}
+	}
+
+	newBlocks := currentBlock - startBlock
+	actualBlockTime := float64(waitDuration.Seconds()) / float64(newBlocks)
+	expectedMax := float64(blockTime) * 2.0
+
+	if actualBlockTime > expectedMax {
+		return CheckResult{
+			Name:    name,
+			Status:  StatusWarn,
+			Message: fmt.Sprintf("%d -> %d (+%d in %s, %.1fs/block, expected %ds)", startBlock, currentBlock, newBlocks, waitDuration, actualBlockTime, blockTime),
+		}
+	}
+
+	return CheckResult{
+		Name:    name,
+		Status:  StatusPass,
+		Message: fmt.Sprintf("%d -> %d (+%d in %s)", startBlock, currentBlock, newBlocks, waitDuration),
+	}
+}
+
+// checkL1BlockProduction verifies the L1 chain is producing blocks.
+func checkL1BlockProduction(ctx context.Context, cfg *HealthConfig, l1 *rpcCheckResult) CheckResult {
+	name := "L1 block production"
+	if l1 == nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "L1 RPC not available"}
+	}
+
+	// RSK L1 block time is ~30s. Wait 35s.
+	waitDuration := 35 * time.Second
+	startBlock := l1.block
+
+	select {
+	case <-ctx.Done():
+		return CheckResult{Name: name, Status: StatusSkip, Message: "cancelled"}
+	case <-time.After(waitDuration):
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	currentBlock, err := l1.client.BlockNumber(checkCtx)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("failed to re-query block number: %v", err)}
+	}
+
+	if currentBlock == startBlock {
+		return CheckResult{
+			Name:    name,
+			Status:  StatusFail,
+			Message: fmt.Sprintf("block %d unchanged after %s", startBlock, waitDuration),
+		}
+	}
+
+	newBlocks := currentBlock - startBlock
+	return CheckResult{
+		Name:    name,
+		Status:  StatusPass,
+		Message: fmt.Sprintf("%d -> %d (+%d in %s)", startBlock, currentBlock, newBlocks, waitDuration),
+	}
+}
+
+// syncStatusResult mirrors the optimism_syncStatus response fields.
+type syncStatusResult struct {
+	UnsafeL2 struct {
+		Number uint64 `json:"number"`
+	} `json:"unsafe_l2"`
+	SafeL2 struct {
+		Number uint64 `json:"number"`
+	} `json:"safe_l2"`
+	FinalizedL2 struct {
+		Number uint64 `json:"number"`
+	} `json:"finalized_l2"`
+}
+
+// checkSyncStatus queries the op-node for sync status and checks safe head lag.
+func checkSyncStatus(ctx context.Context, cfg *HealthConfig) CheckResult {
+	name := "op-node sync status"
+	if cfg.NodeRPC == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no op-node RPC configured"}
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	client, err := rpc.DialContext(dialCtx, cfg.NodeRPC)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("dial failed: %v", err)}
+	}
+	defer client.Close()
+
+	var raw json.RawMessage
+	if err := client.CallContext(dialCtx, &raw, "optimism_syncStatus"); err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("optimism_syncStatus failed: %v", err)}
+	}
+
+	var status syncStatusResult
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("parse syncStatus failed: %v", err)}
+	}
+
+	unsafeL2 := status.UnsafeL2.Number
+	safeL2 := status.SafeL2.Number
+	lag := uint64(0)
+	if unsafeL2 > safeL2 {
+		lag = unsafeL2 - safeL2
+	}
+
+	msg := fmt.Sprintf("unsafe=%d, safe=%d, finalized=%d, lag=%d blocks",
+		unsafeL2, safeL2, status.FinalizedL2.Number, lag)
+
+	if lag >= 100 {
+		return CheckResult{Name: name, Status: StatusFail, Message: msg}
+	}
+	if lag >= 10 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg}
+	}
+	return CheckResult{Name: name, Status: StatusPass, Message: msg}
+}
+
+// checkBatcherHealth scans recent L1 blocks for batcher transactions.
+func checkBatcherHealth(ctx context.Context, cfg *HealthConfig, l1 *rpcCheckResult) CheckResult {
+	name := "Batcher health"
+	if l1 == nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "L1 RPC not available"}
+	}
+	if cfg.Rollup == nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no workdir configured (need rollup.json for batcher address)"}
+	}
+
+	batchInbox := cfg.Rollup.BatchInbox()
+	if batchInbox == (common.Address{}) {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no batch inbox address in rollup.json"}
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	height := l1.block
+	scanDepth := uint64(20)
+	start := uint64(0)
+	if height > scanDepth {
+		start = height - scanDepth
+	}
+
+	for blockNum := height; blockNum > start; blockNum-- {
+		block, err := l1.client.BlockByNumber(checkCtx, new(big.Int).SetUint64(blockNum))
+		if err != nil {
+			continue
+		}
+		for _, tx := range block.Transactions() {
+			to := tx.To()
+			if to != nil && *to == batchInbox {
+				blocksAgo := height - blockNum
+				if blocksAgo <= 10 {
+					return CheckResult{
+						Name:    name,
+						Status:  StatusPass,
+						Message: fmt.Sprintf("batcher tx found in L1 block %d (%d blocks ago)", blockNum, blocksAgo),
+					}
+				}
+				return CheckResult{
+					Name:    name,
+					Status:  StatusWarn,
+					Message: fmt.Sprintf("last batcher tx in L1 block %d (%d blocks ago)", blockNum, blocksAgo),
+				}
+			}
+		}
+	}
+
+	return CheckResult{
+		Name:    name,
+		Status:  StatusFail,
+		Message: fmt.Sprintf("no batcher txs to %s in last %d L1 blocks", batchInbox.Hex()[:10]+"...", scanDepth),
+	}
+}
+
+// checkFunding checks L1 and L2 balances for the configured account.
+func checkFunding(ctx context.Context, cfg *HealthConfig, l1, l2 *rpcCheckResult) []CheckResult {
+	var results []CheckResult
+
+	pk := deriveAddress(cfg.PrivateKey)
+	if pk == (common.Address{}) {
+		results = append(results,
+			CheckResult{Name: "Account funding (L2)", Status: StatusSkip, Message: "no private key configured"},
+			CheckResult{Name: "Account funding (L1)", Status: StatusSkip, Message: "no private key configured"},
+		)
+		return results
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// L2 balance
+	if l2 != nil {
+		bal, err := l2.client.BalanceAt(checkCtx, pk, nil)
+		if err != nil {
+			results = append(results, CheckResult{Name: "Account funding (L2)", Status: StatusFail, Message: fmt.Sprintf("balance query failed: %v", err)})
+		} else {
+			results = append(results, balanceResult("Account funding (L2)", bal))
+		}
+	} else {
+		results = append(results, CheckResult{Name: "Account funding (L2)", Status: StatusSkip, Message: "L2 RPC not available"})
+	}
+
+	// L1 balance
+	if l1 != nil {
+		bal, err := l1.client.BalanceAt(checkCtx, pk, nil)
+		if err != nil {
+			results = append(results, CheckResult{Name: "Account funding (L1)", Status: StatusFail, Message: fmt.Sprintf("balance query failed: %v", err)})
+		} else {
+			results = append(results, balanceResult("Account funding (L1)", bal))
+		}
+	} else {
+		results = append(results, CheckResult{Name: "Account funding (L1)", Status: StatusSkip, Message: "L1 RPC not available"})
+	}
+
+	return results
+}
+
+// checkTxTest sends a zero-value self-transfer on L2 and waits for inclusion.
+func checkTxTest(ctx context.Context, cfg *HealthConfig, l2 *rpcCheckResult, l2BlocksOK bool) CheckResult {
+	name := "Transaction test"
+	if cfg.PrivateKey == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no private key configured"}
+	}
+	if l2 == nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "L2 RPC not available"}
+	}
+	if !l2BlocksOK {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "L2 block production failed"}
+	}
+
+	pk, err := crypto.HexToECDSA(cfg.PrivateKey)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("invalid private key: %v", err)}
+	}
+	addr := crypto.PubkeyToAddress(pk.PublicKey)
+
+	sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	nonce, err := l2.client.PendingNonceAt(sendCtx, addr)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("nonce query failed: %v", err)}
+	}
+
+	gasPrice, err := l2.client.SuggestGasPrice(sendCtx)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("gas price query failed: %v", err)}
+	}
+
+	tx := types.NewTransaction(nonce, addr, big.NewInt(0), 21000, gasPrice, nil)
+	signer := types.NewEIP155Signer(l2.chainID)
+	signed, err := types.SignTx(tx, signer, pk)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("sign failed: %v", err)}
+	}
+
+	start := time.Now()
+	if err := l2.client.SendTransaction(sendCtx, signed); err != nil {
+		return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("send failed: %v", err)}
+	}
+
+	txHash := signed.Hash()
+
+	// Poll for receipt
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-sendCtx.Done():
+			return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("tx %s not included after %s", txHash.Hex()[:10]+"...", time.Since(start).Round(time.Second))}
+		case <-ticker.C:
+			receipt, err := l2.client.TransactionReceipt(sendCtx, txHash)
+			if err != nil {
+				continue
+			}
+			if receipt != nil {
+				elapsed := time.Since(start).Round(time.Millisecond)
+				if receipt.Status == types.ReceiptStatusSuccessful {
+					return CheckResult{Name: name, Status: StatusPass, Message: fmt.Sprintf("tx confirmed in %s (block %d)", elapsed, receipt.BlockNumber.Uint64())}
+				}
+				return CheckResult{Name: name, Status: StatusFail, Message: fmt.Sprintf("tx reverted in block %d after %s", receipt.BlockNumber.Uint64(), elapsed)}
+			}
+		}
+	}
+}
+
+// deriveAddress returns the Ethereum address for the given hex private key,
+// or the zero address if the key is empty or invalid.
+func deriveAddress(hexKey string) common.Address {
+	if hexKey == "" {
+		return common.Address{}
+	}
+	pk, err := crypto.HexToECDSA(hexKey)
+	if err != nil {
+		return common.Address{}
+	}
+	return crypto.PubkeyToAddress(pk.PublicKey)
+}
+
+// privateKey parses the hex private key, used only for assertions during checkTxTest.
+var _ *ecdsa.PrivateKey
+
+// balanceResult creates a CheckResult for a balance value.
+func balanceResult(name string, bal *big.Int) CheckResult {
+	rbtc := weiToRBTC(bal)
+	msg := fmt.Sprintf("%.6f RBTC", rbtc)
+	if bal.Sign() == 0 {
+		return CheckResult{Name: name, Status: StatusFail, Message: msg + " (empty)"}
+	}
+	// Warn if less than 0.01 RBTC
+	threshold := new(big.Int).Mul(big.NewInt(1e16), big.NewInt(1)) // 0.01 RBTC
+	if bal.Cmp(threshold) < 0 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg + " (low)"}
+	}
+	return CheckResult{Name: name, Status: StatusPass, Message: msg}
+}
+
+// weiToRBTC converts wei to RBTC as a float64.
+func weiToRBTC(wei *big.Int) float64 {
+	if wei == nil || wei.Sign() == 0 {
+		return 0
+	}
+	f := new(big.Float).SetInt(wei)
+	f.Quo(f, new(big.Float).SetFloat64(1e18))
+	r, _ := f.Float64()
+	return r
+}

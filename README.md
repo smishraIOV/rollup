@@ -4,6 +4,7 @@ A complete solution for deploying and running Optimism-style rollups using RSK a
 
 - **`deploy-rollup`**: A Go CLI tool for deploying OP Stack contracts to RSK
 - **`rollup-node`**: A unified binary that runs both execution (op-geth) and consensus (op-node) layers
+- **`rollup-healthcheck`**: Preflight health checker for running rollups (RPC, block production, batcher, funding)
 - **`op-geth/rsk`**: RSK-specific trie and RLP validation using the gorsk library
 
 ## Table of Contents
@@ -390,6 +391,7 @@ For detailed information on all compatibility blockers and their solutions, see 
 ├── cmd/
 │   ├── deploy-rollup/     # Contract deployment tool
 │   ├── rollup-node/       # Unified rollup node
+│   ├── rollup-healthcheck/ # Preflight health checker
 │   ├── batcher/           # Standalone batcher
 │   └── bridge-test/       # Bridge testing utility
 ├── op-geth/               # Execution layer (submodule, RSK-modified)
