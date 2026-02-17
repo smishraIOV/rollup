@@ -16,6 +16,8 @@ go.work.sum
 !/optimism
 !/rsk-service
 !/rsk-service/**
+!/completions
+!/completions/**
 
 !README.md
 !/docs
