@@ -1044,6 +1044,7 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			L2EngineJWTSecret: jwtSecret,
 		},
 		Driver: driver.Config{
+			VerifierConfDepth:  4, // RSK default: stay 4 L1 blocks (~2 min) behind the tip to avoid reorg-related receipt fetch failures
 			SequencerEnabled:   sequencer,
 			SequencerConfDepth: 2,
 		},
