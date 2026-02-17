@@ -185,6 +185,10 @@ value = 0.001
 #   Run 2: max_l1_tx_size=60000,  max_pending_tx=3
 #   Run 3: max_l1_tx_size=120000, max_pending_tx=1
 #   Run 4: max_l1_tx_size=120000, max_pending_tx=3
+#
+# NOTE: Some parameters require specific OP Stack hardfork upgrades.
+# Before running, the tool validates each configuration against the
+# rollup.json fork schedule and automatically skips unsupported runs.
 # ==============================================================================
 [batcher]
 # Maximum size of a batch tx submitted to L1 in bytes (frame size + 1).
@@ -200,6 +204,7 @@ max_channel_duration = 0
 
 # Maximum number of L2 blocks that can be packed into a single span batch.
 # 0 = unlimited. Relevant only when batch_type = 1 (SpanBatch).
+# Has no effect when batch_type = 0 (SingularBatch).
 max_blocks_per_span_batch = 0
 
 # Maximum number of L1 transactions that can be in-flight simultaneously.
@@ -208,12 +213,18 @@ max_pending_tx = 1
 
 # Batch type: 0 = SingularBatch, 1 = SpanBatch.
 # SpanBatch packs multiple L2 blocks more efficiently but requires
-# the span batch hardfork to be active.
+# the Delta upgrade to be active (fork order: Regolith > Canyon > Delta).
+# Runs with unsupported batch_type are automatically skipped based on
+# the rollup.json fork schedule.
 batch_type = 0
 
 # Compression algorithm for channel data.
 # Options: "zlib", "brotli", "brotli-9", "brotli-10", "brotli-11"
 # Higher brotli levels give better compression but use more CPU.
+# Brotli variants require the Fjord upgrade to be active
+# (fork order: Regolith > Canyon > Delta > Ecotone > Fjord).
+# Runs with unsupported compression_algo are automatically skipped based on
+# the rollup.json fork schedule.
 compression_algo = "zlib"
 
 # Safety margin in L1 blocks subtracted from the channel timeout.

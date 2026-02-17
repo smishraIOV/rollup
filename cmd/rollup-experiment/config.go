@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"regexp"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
 )
 
 // ExperimentConfig is the top-level TOML experiment configuration.
@@ -395,6 +397,61 @@ func ensureValues(vals []uint64, def uint64) []uint64 {
 		return []uint64{def}
 	}
 	return vals
+}
+
+// ValidateBatcherRun checks a BatcherRunConfig against the rollup fork schedule.
+// It returns a list of error reasons for configurations that are unsupported.
+// An empty slice means the run is fully valid.
+// Warnings (non-fatal issues like no-op settings) are returned separately.
+func ValidateBatcherRun(run BatcherRunConfig, rollup *monitor.RollupConfig) (errors []string, warnings []string) {
+	// SpanBatch (batch_type=1) requires the Delta upgrade.
+	if run.BatchType == 1 && !rollup.IsForkActive(rollup.DeltaTime) {
+		errors = append(errors, "batch_type=1 (SpanBatch) requires the Delta upgrade, which is not active")
+	}
+
+	// Brotli compression requires the Fjord upgrade.
+	if strings.Contains(run.CompressionAlgo, "brotli") && !rollup.IsForkActive(rollup.FjordTime) {
+		errors = append(errors, fmt.Sprintf("compression_algo=%q requires the Fjord upgrade, which is not active", run.CompressionAlgo))
+	}
+
+	// max_blocks_per_span_batch has no effect with SingularBatch.
+	if run.MaxBlocksPerSpanBatch > 0 && run.BatchType == 0 {
+		warnings = append(warnings, "max_blocks_per_span_batch has no effect when batch_type=0 (SingularBatch)")
+	}
+
+	return errors, warnings
+}
+
+// FilterBatcherRuns validates each run against the rollup fork schedule and
+// returns only the runs with supported configurations. Skipped runs are logged
+// as warnings; no-op configuration issues are logged at info level.
+func FilterBatcherRuns(runs []BatcherRunConfig, rollup *monitor.RollupConfig, logger *slog.Logger) []BatcherRunConfig {
+	var valid []BatcherRunConfig
+	for i, run := range runs {
+		errs, warns := ValidateBatcherRun(run, rollup)
+
+		for _, w := range warns {
+			logger.Info("Batcher run config warning",
+				"run", i+1,
+				"warning", w,
+			)
+		}
+
+		if len(errs) > 0 {
+			for _, e := range errs {
+				logger.Warn("Skipping unsupported batcher run",
+					"run", i+1,
+					"reason", e,
+					"batch_type", run.BatchType,
+					"compression_algo", run.CompressionAlgo,
+				)
+			}
+			continue
+		}
+
+		valid = append(valid, run)
+	}
+	return valid
 }
 
 // LoadExperimentConfig reads and parses a TOML experiment config file.

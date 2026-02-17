@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
 	"github.com/urfave/cli/v2"
 )
 
@@ -113,6 +114,27 @@ func runExperiment(cliCtx *cli.Context) error {
 			"max_blocks_per_span_batch", run.MaxBlocksPerSpanBatch,
 			"max_pending_tx", run.MaxPendingTx,
 		)
+	}
+
+	// Validate batcher runs against rollup fork schedule
+	if cfg.Target.WorkDir != "" {
+		rollupCfg, err := monitor.LoadRollupConfig(cfg.Target.WorkDir)
+		if err != nil {
+			logger.Warn("Could not load rollup.json for validation; skipping fork checks", "err", err)
+		} else {
+			before := len(batcherRuns)
+			batcherRuns = FilterBatcherRuns(batcherRuns, rollupCfg, logger)
+			if skipped := before - len(batcherRuns); skipped > 0 {
+				logger.Warn("Filtered out unsupported batcher configurations",
+					"skipped", skipped,
+					"remaining", len(batcherRuns),
+				)
+			}
+		}
+	}
+
+	if len(batcherRuns) == 0 {
+		return fmt.Errorf("no valid batcher configurations remain after validation; check rollup.json fork schedule")
 	}
 
 	// Prepare output directory

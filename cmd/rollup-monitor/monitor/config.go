@@ -3,6 +3,7 @@ package monitor
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -245,6 +246,23 @@ type RollupConfig struct {
 	} `json:"genesis"`
 	L1ChainID uint64 `json:"l1_chain_id"`
 	L2ChainID uint64 `json:"l2_chain_id"`
+
+	// Fork activation timestamps (math.MaxUint64 = not scheduled)
+	RegolithTime *uint64 `json:"regolith_time,omitempty"`
+	CanyonTime   *uint64 `json:"canyon_time,omitempty"`
+	DeltaTime    *uint64 `json:"delta_time,omitempty"`
+	EcotoneTime  *uint64 `json:"ecotone_time,omitempty"`
+	FjordTime    *uint64 `json:"fjord_time,omitempty"`
+	GraniteTime  *uint64 `json:"granite_time,omitempty"`
+	HoloceneTime *uint64 `json:"holocene_time,omitempty"`
+	IsthmusTime  *uint64 `json:"isthmus_time,omitempty"`
+}
+
+// IsForkActive returns true if the given fork activation timestamp represents
+// a scheduled (active) fork. A fork is considered inactive if the pointer is
+// nil or the timestamp equals math.MaxUint64.
+func (c *RollupConfig) IsForkActive(forkTime *uint64) bool {
+	return forkTime != nil && *forkTime != math.MaxUint64
 }
 
 // BatchInbox returns the batch inbox address.
