@@ -462,7 +462,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 	}
 
 	logStep(fmt.Sprintf("STEP 2/%d: Starting op-geth execution layer...", totalSteps))
-	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis)
+	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis, logWriter)
 	if err != nil {
 		return fmt.Errorf("failed to start op-geth: %w", err)
 	}
@@ -472,6 +472,11 @@ func runRollupNode(cliCtx *cli.Context) error {
 			log.Error("Error closing op-geth", "err", err)
 		}
 	}()
+
+	// Restore the default logger after startOpGeth overwrote it with the
+	// [EXECUTION]-prefixed logger so that top-level messages (step logs,
+	// health monitor, shutdown) still go through logWriter.
+	log.SetDefault(log.NewLogger(log.NewTerminalHandler(logWriter, true)))
 
 	logStep(fmt.Sprintf("STEP 3/%d: Waiting for op-geth to be ready...", totalSteps))
 	if err := waitForGethReady(mainCtx, cliCtx); err != nil {
@@ -557,7 +562,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting batcher...")
 			}
 
-			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey)
+			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey, logWriter)
 			if err != nil {
 				stopConsensusLayer(nil, nil, opNode)
 				return fmt.Errorf("failed to start batcher: %w", err)
@@ -587,7 +592,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting proposer...")
 			}
 
-			proposerSvc, err = startProposer(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, proposerPrivateKey, proposerDGFAddress)
+			proposerSvc, err = startProposer(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, proposerPrivateKey, proposerDGFAddress, logWriter)
 			if err != nil {
 				stopConsensusLayer(nil, batcherSvc, opNode)
 				return fmt.Errorf("failed to start proposer: %w", err)
@@ -908,9 +913,9 @@ func initializeOpGeth(datadir string, genesis *core.Genesis) error {
 	return nil
 }
 
-func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis) (*node.Node, error) {
+func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis, logWriter io.Writer) (*node.Node, error) {
 	// Set up op-geth logger with [EXECUTION] prefix
-	baseHandler := log.NewTerminalHandler(os.Stdout, true)
+	baseHandler := log.NewTerminalHandler(logWriter, true)
 	prefixedHandler := &prefixHandler{Handler: baseHandler, prefix: "[EXECUTION]"}
 	gethLogger := log.NewLogger(prefixedHandler)
 	log.SetDefault(gethLogger)
@@ -1299,7 +1304,7 @@ func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.I
 }
 
 // startBatcher starts the batch submitter service
-func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string) (*batcher.BatcherService, error) {
+func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer) (*batcher.BatcherService, error) {
 	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
@@ -1408,7 +1413,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 
 	// Create batcher logger with prefix
 	batcherLogger := log.NewLogger(&prefixHandler{
-		Handler: log.NewTerminalHandler(os.Stdout, true),
+		Handler: log.NewTerminalHandler(logWriter, true),
 		prefix:  "[BATCHER]",
 	})
 
@@ -1431,7 +1436,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 }
 
 // startProposer starts the L2 output proposer service.
-func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey, dgfAddress string) (*ps.ProposerService, error) {
+func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey, dgfAddress string, logWriter io.Writer) (*ps.ProposerService, error) {
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
 	// Ensure private key has 0x prefix
@@ -1526,7 +1531,7 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 
 	// Create proposer logger with prefix
 	proposerLogger := log.NewLogger(&prefixHandler{
-		Handler: log.NewTerminalHandler(os.Stdout, true),
+		Handler: log.NewTerminalHandler(logWriter, true),
 		prefix:  "[PROPOSER]",
 	})
 
