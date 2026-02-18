@@ -1279,10 +1279,15 @@ func (r *Runner) deployDisputeGameStub(ctx context.Context, logger *StepLogger) 
 
 		// Call setImplementation(uint32,address,bytes) on the factory
 		logger.Printf("Calling DisputeGameFactory.setImplementation...\n")
+		gasPrice, gpErr := getGasPrice(ctx, r.cfg.RPCURL)
+		if gpErr != nil {
+			return fmt.Errorf("failed to get gas price: %w", gpErr)
+		}
 		setImplCmd := exec.CommandContext(ctx, "cast", "send",
 			"--rpc-url", r.cfg.RPCURL,
 			"--private-key", r.cfg.PrivateKeyWith0x(),
 			"--legacy",
+			"--gas-price", gasPrice,
 			r.state.OpChain.DisputeGameFactoryProxy,
 			"setImplementation(uint32,address,bytes)",
 			"1", // GameType PERMISSIONED_CANNON
@@ -1298,10 +1303,15 @@ func (r *Runner) deployDisputeGameStub(ctx context.Context, logger *StepLogger) 
 
 		// Set respected game type in AnchorStateRegistry
 		logger.Printf("Calling AnchorStateRegistry.setRespectedGameType...\n")
+		gasPrice2, gpErr2 := getGasPrice(ctx, r.cfg.RPCURL)
+		if gpErr2 != nil {
+			return fmt.Errorf("failed to get gas price: %w", gpErr2)
+		}
 		setGameTypeCmd := exec.CommandContext(ctx, "cast", "send",
 			"--rpc-url", r.cfg.RPCURL,
 			"--private-key", r.cfg.PrivateKeyWith0x(),
 			"--legacy",
+			"--gas-price", gasPrice2,
 			r.state.OpChain.AnchorStateRegistryProxy,
 			"setRespectedGameType(uint32)",
 			"1", // GameType PERMISSIONED_CANNON

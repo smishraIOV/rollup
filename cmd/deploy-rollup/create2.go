@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"os"
 	"os/exec"
@@ -78,11 +79,16 @@ func fundEOAIfNeeded(ctx context.Context, cfg *Config) error {
 	// Send funds from funder to EOA
 	printStatus("Sending %s to %s...", cfg.FundAmount, cfg.EOAAddress)
 
+	gasPrice, err := getGasPrice(ctx, cfg.RPCURL)
+	if err != nil {
+		return fmt.Errorf("failed to get gas price: %w", err)
+	}
+
 	cmd := exec.CommandContext(ctx, "cast", "send",
 		"--rpc-url="+cfg.RPCURL,
 		"--private-key="+cfg.FunderPrivateKeyWith0x(),
 		"--legacy",
-		"--gas-price", "1000000000",
+		"--gas-price", gasPrice,
 		cfg.EOAAddress,
 		"--value", cfg.FundAmount,
 	)
@@ -271,13 +277,18 @@ func castBalance(ctx context.Context, address, rpcURL string) (string, error) {
 
 // fundCREATE2Signer funds the CREATE2 deployer signer address
 func fundCREATE2Signer(ctx context.Context, cfg *Config, logFile *os.File) error {
+	gasPrice, err := getGasPrice(ctx, cfg.RPCURL)
+	if err != nil {
+		return fmt.Errorf("failed to get gas price: %w", err)
+	}
+
 	// Try cast send first
 	cmd := exec.CommandContext(ctx, "cast", "send",
 		"--rpc-url="+cfg.RPCURL,
 		"--private-key="+cfg.PrivateKeyWith0x(),
 		"--legacy",
+		"--gas-price", gasPrice,
 		"--gas-limit", "21000",
-		"--gas-price", "1000000000",
 		CREATE2DeployerSigner,
 		"--value", CREATE2FundingAmount,
 	)
@@ -299,7 +310,7 @@ func fundCREATE2Signer(ctx context.Context, cfg *Config, logFile *os.File) error
 	fmt.Fprintf(logFile, "Using nonce: %s\n", nonce)
 
 	// Sign the transaction locally using cast mktx
-	signedTx, err := signFundingTx(ctx, cfg, nonce)
+	signedTx, err := signFundingTx(ctx, cfg, nonce, gasPrice)
 	if err != nil {
 		return fmt.Errorf("failed to sign funding transaction: %w", err)
 	}
@@ -352,7 +363,7 @@ func getNonce(ctx context.Context, address, rpcURL string) (string, error) {
 }
 
 // signFundingTx signs a funding transaction using cast mktx
-func signFundingTx(ctx context.Context, cfg *Config, nonce string) (string, error) {
+func signFundingTx(ctx context.Context, cfg *Config, nonce, gasPrice string) (string, error) {
 	// Parse nonce from hex
 	var nonceInt int64
 	fmt.Sscanf(nonce, "0x%x", &nonceInt)
@@ -361,8 +372,8 @@ func signFundingTx(ctx context.Context, cfg *Config, nonce string) (string, erro
 		"--rpc-url="+cfg.RPCURL,
 		"--private-key="+cfg.PrivateKeyWith0x(),
 		"--legacy",
+		"--gas-price", gasPrice,
 		"--gas-limit", "21000",
-		"--gas-price", "1000000000",
 		"--nonce", fmt.Sprintf("%d", nonceInt),
 		CREATE2DeployerSigner,
 		"--value", CREATE2FundingAmount,
@@ -437,4 +448,34 @@ func rpcCall(ctx context.Context, rpcURL string, reqBody interface{}) (map[strin
 	}
 
 	return result, nil
+}
+
+// getGasPrice queries eth_gasPrice from the node and returns the result as a
+// decimal string (e.g. "7706359"). cast's --gas-price flag expects decimal,
+// but eth_gasPrice returns hex, so we convert here.
+// This is used to explicitly set --gas-price on cast send/mktx commands,
+// preventing cast from applying its own gas price estimation which may
+// exceed the RSK node's gas price cap.
+func getGasPrice(ctx context.Context, rpcURL string) (string, error) {
+	reqBody := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"method":  "eth_gasPrice",
+		"params":  []interface{}{},
+		"id":      1,
+	}
+	resp, err := rpcCall(ctx, rpcURL, reqBody)
+	if err != nil {
+		return "", fmt.Errorf("eth_gasPrice RPC failed: %w", err)
+	}
+	hex, ok := resp["result"].(string)
+	if !ok {
+		return "", fmt.Errorf("unexpected eth_gasPrice result: %v", resp["result"])
+	}
+	// Strip 0x prefix and parse as hex integer, then return decimal string.
+	hex = strings.TrimPrefix(hex, "0x")
+	val, ok := new(big.Int).SetString(hex, 16)
+	if !ok {
+		return "", fmt.Errorf("failed to parse gas price hex value: 0x%s", hex)
+	}
+	return val.String(), nil
 }
