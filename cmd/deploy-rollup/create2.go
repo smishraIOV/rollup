@@ -479,3 +479,71 @@ func getGasPrice(ctx context.Context, rpcURL string) (string, error) {
 	}
 	return val.String(), nil
 }
+
+// fundRoleAccountsIfNeeded funds the derived batcher and proposer addresses
+// from the deployer (EOA) key when --fund-roles is set.
+func fundRoleAccountsIfNeeded(ctx context.Context, cfg *Config) error {
+	type roleAccount struct {
+		name    string
+		address string
+	}
+
+	roles := []roleAccount{}
+	if cfg.Batcher != "" && cfg.Batcher != cfg.EOAAddress {
+		roles = append(roles, roleAccount{"batcher", cfg.Batcher})
+	}
+	if cfg.Proposer != "" && cfg.Proposer != cfg.EOAAddress {
+		roles = append(roles, roleAccount{"proposer", cfg.Proposer})
+	}
+
+	if len(roles) == 0 {
+		printStatus("No separate role accounts to fund (all roles use EOA)")
+		return nil
+	}
+
+	for _, role := range roles {
+		printStatus("Checking %s account %s...", role.name, role.address)
+
+		needsFunding, err := checkNeedsFunding(ctx, role.address, cfg.MinBalance, cfg.RPCURL)
+		if err != nil {
+			printStatus("Warning: failed to check %s balance: %v, will attempt to fund", role.name, err)
+			needsFunding = true
+		}
+
+		if !needsFunding {
+			printStatus("✓ %s account has sufficient balance", role.name)
+			continue
+		}
+
+		printStatus("Funding %s account %s with %s...", role.name, role.address, cfg.FundAmount)
+
+		gasPrice, err := getGasPrice(ctx, cfg.RPCURL)
+		if err != nil {
+			return fmt.Errorf("failed to get gas price: %w", err)
+		}
+
+		cmd := exec.CommandContext(ctx, "cast", "send",
+			"--rpc-url="+cfg.RPCURL,
+			"--private-key="+cfg.PrivateKeyWith0x(),
+			"--legacy",
+			"--gas-price", gasPrice,
+			role.address,
+			"--value", cfg.FundAmount,
+		)
+
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("failed to fund %s account: %w\nOutput: %s", role.name, err, redact.Output(string(output)))
+		}
+
+		printStatus("Transaction sent, waiting for confirmation...")
+		time.Sleep(2 * time.Second)
+
+		newBalance, err := castBalance(ctx, role.address, cfg.RPCURL)
+		if err != nil {
+			printStatus("Warning: failed to verify %s balance: %v", role.name, err)
+		} else {
+			printStatus("✓ %s account funded. Balance: %s", role.name, newBalance)
+		}
+
+		cfg.LogToMaster("Funded %s account %s with %s", role.name, role.address, cfg.FundAmount)

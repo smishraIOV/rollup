@@ -110,13 +110,19 @@ Features:
 			},
 			&cli.StringFlag{
 				Name:    "proposer",
-				Usage:   "Proposer address (defaults to EOA_ADDRESS)",
+				Usage:   "Proposer address (derived from --private-key if not set)",
 				EnvVars: []string{"PROPOSER"},
 			},
 			&cli.StringFlag{
 				Name:    "batcher",
-				Usage:   "Batcher address (defaults to EOA_ADDRESS)",
+				Usage:   "Batcher address (derived from --private-key if not set)",
 				EnvVars: []string{"BATCHER"},
+			},
+			&cli.BoolFlag{
+				Name:    "fund-roles",
+				Usage:   "Fund derived batcher/proposer accounts from the deployer key before deployment",
+				Value:   false,
+				EnvVars: []string{"FUND_ROLES"},
 			},
 			&cli.StringFlag{
 				Name:    "workdir",
@@ -159,27 +165,27 @@ Features:
 				Value:   false,
 				EnvVars: []string{"SKIP_FAULT_PROOFS"},
 			},
-		&cli.BoolFlag{
-			Name:    "deploy-dispute-game",
-			Usage:   "Deploy PermissionedDisputeGameStub to an existing chain (requires existing workdir with l1.json)",
-			Value:   false,
-			EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
-		},
-		&cli.IntFlag{
-			Name:    "proof-maturity-delay",
-			Usage:   "Proof maturity delay in seconds before withdrawal finalization (default: 0 for RSK testnet, 604800 otherwise)",
-			EnvVars: []string{"PROOF_MATURITY_DELAY"},
-		},
-		&cli.IntFlag{
-			Name:    "dispute-game-finality-delay",
-			Usage:   "Dispute game finality delay in seconds (default: 0 for RSK testnet, 302400 otherwise)",
-			EnvVars: []string{"DISPUTE_GAME_FINALITY_DELAY"},
-		},
-		&cli.IntFlag{
-			Name:    "withdrawal-delay",
-			Usage:   "Withdrawal delay in seconds for DelayedWETH (default: 0 for RSK testnet, 604800 otherwise)",
-			EnvVars: []string{"WITHDRAWAL_DELAY"},
-		},
+			&cli.BoolFlag{
+				Name:    "deploy-dispute-game",
+				Usage:   "Deploy PermissionedDisputeGameStub to an existing chain (requires existing workdir with l1.json)",
+				Value:   false,
+				EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
+			},
+			&cli.IntFlag{
+				Name:    "proof-maturity-delay",
+				Usage:   "Proof maturity delay in seconds before withdrawal finalization (default: 0 for RSK testnet, 604800 otherwise)",
+				EnvVars: []string{"PROOF_MATURITY_DELAY"},
+			},
+			&cli.IntFlag{
+				Name:    "dispute-game-finality-delay",
+				Usage:   "Dispute game finality delay in seconds (default: 0 for RSK testnet, 302400 otherwise)",
+				EnvVars: []string{"DISPUTE_GAME_FINALITY_DELAY"},
+			},
+			&cli.IntFlag{
+				Name:    "withdrawal-delay",
+				Usage:   "Withdrawal delay in seconds for DelayedWETH (default: 0 for RSK testnet, 604800 otherwise)",
+				EnvVars: []string{"WITHDRAWAL_DELAY"},
+			},
 		},
 		Action: runDeploy,
 	}

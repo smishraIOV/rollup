@@ -102,17 +102,20 @@ export DEPLOY_CREATE2=true
 
 ### Role Address Flags
 
-All role addresses default to the `--eoa-address` value:
+Most role addresses default to the `--eoa-address` value. **Batcher and proposer** are special: when not explicitly set, their addresses are deterministically derived from `--private-key` using `keccak256(keyBytes || role)`. This gives each role its own L1 nonce space and avoids nonce contention.
 
-| Flag | Environment Variable | Description |
-|------|---------------------|-------------|
-| `--superchain-proxy-admin-owner` | `SUPERCHAIN_PROXY_ADMIN_OWNER` | Superchain proxy admin owner |
-| `--protocol-versions-owner` | `PROTOCOL_VERSIONS_OWNER` | Protocol versions owner |
-| `--guardian` | `GUARDIAN` | Guardian address |
-| `--upgrade-controller` | `UPGRADE_CONTROLLER` | Upgrade controller address |
-| `--challenger` | `CHALLENGER` | Challenger address |
-| `--proposer` | `PROPOSER` | Proposer address |
-| `--batcher` | `BATCHER` | Batcher address |
+| Flag | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `--superchain-proxy-admin-owner` | `SUPERCHAIN_PROXY_ADMIN_OWNER` | EOA | Superchain proxy admin owner |
+| `--protocol-versions-owner` | `PROTOCOL_VERSIONS_OWNER` | EOA | Protocol versions owner |
+| `--guardian` | `GUARDIAN` | EOA | Guardian address |
+| `--upgrade-controller` | `UPGRADE_CONTROLLER` | EOA | Upgrade controller address |
+| `--challenger` | `CHALLENGER` | EOA | Challenger address |
+| `--proposer` | `PROPOSER` | Derived | Proposer address |
+| `--batcher` | `BATCHER` | Derived | Batcher address |
+| `--fund-roles` | `FUND_ROLES` | `false` | Fund derived batcher/proposer from deployer key |
+
+When `--fund-roles` is set, the tool sends `--fund-amount` (default `10ether`) to each derived role account before deployment, using the deployer key. Use `rollup-node --master-private-key` at runtime so the node derives the same signing keys.
 
 ## Output Files
 

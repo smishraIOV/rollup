@@ -52,6 +52,19 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.cfg.HasFunder() {
 		printStatus("Funder configured: yes (will fund EOA with %s if below %s)", r.cfg.FundAmount, r.cfg.MinBalance)
 	}
+	if r.cfg.Batcher != r.cfg.EOAAddress {
+		printStatus("Batcher address: %s (derived)", r.cfg.Batcher)
+	} else {
+		printStatus("Batcher address: %s (same as EOA)", r.cfg.Batcher)
+	}
+	if r.cfg.Proposer != r.cfg.EOAAddress {
+		printStatus("Proposer address: %s (derived)", r.cfg.Proposer)
+	} else {
+		printStatus("Proposer address: %s (same as EOA)", r.cfg.Proposer)
+	}
+	if r.cfg.FundRoles {
+		printStatus("Fund roles: yes (will fund batcher/proposer with %s if below %s)", r.cfg.FundAmount, r.cfg.MinBalance)
+	}
 	printStatus("Work Directory: %s", r.cfg.WorkDir)
 	printStatus("═══════════════════════════════════════════════════════════")
 
@@ -92,6 +105,14 @@ func (r *Runner) Run(ctx context.Context) error {
 		printStep("Checking/funding EOA account...")
 		if err := fundEOAIfNeeded(ctx, r.cfg); err != nil {
 			return fmt.Errorf("failed to fund EOA: %w", err)
+		}
+	}
+
+	// Fund derived role accounts if --fund-roles is set
+	if r.cfg.FundRoles {
+		printStep("Checking/funding role accounts (batcher, proposer)...")
+		if err := fundRoleAccountsIfNeeded(ctx, r.cfg); err != nil {
+			return fmt.Errorf("failed to fund role accounts: %w", err)
 		}
 	}
 

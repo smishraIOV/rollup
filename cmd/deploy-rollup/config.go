@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jurajpiar/rollup/internal/keyderive"
 	"github.com/jurajpiar/rollup/internal/redact"
 	"github.com/urfave/cli/v2"
 )
@@ -24,7 +25,7 @@ type Config struct {
 	PrivateKey string
 	EOAAddress string
 
-	// Role addresses (default to EOAAddress)
+	// Role addresses (default to EOAAddress, or derived from PrivateKey)
 	SuperchainProxyAdminOwner string
 	ProtocolVersionsOwner     string
 	Guardian                  string
@@ -32,6 +33,11 @@ type Config struct {
 	Challenger                string
 	Proposer                  string
 	Batcher                   string
+
+	// Derived private keys for batcher and proposer (hex, no 0x prefix).
+	// Populated when addresses are derived from the master private key.
+	BatcherPrivateKey  string
+	ProposerPrivateKey string
 
 	// Paths
 	WorkspaceFolder string
@@ -43,13 +49,14 @@ type Config struct {
 	MinBalance       string
 
 	// Options
-	DeployCREATE2    bool
-	Verbose          bool
-	ForceRedeploy    bool
-	FoundryProfile   string // Foundry profile for contract compilation (e.g., "rsk")
-	UseSplitDeploy   bool   // Use split deployment for RSK compatibility
-	SkipFaultProofs  bool   // Skip deploying large fault proof contracts (RSK compatibility)
-	DeployDisputeGame bool  // Deploy dispute game stub to existing chain
+	DeployCREATE2     bool
+	Verbose           bool
+	ForceRedeploy     bool
+	FundRoles         bool   // Fund derived batcher/proposer accounts before deployment
+	FoundryProfile    string // Foundry profile for contract compilation (e.g., "rsk")
+	UseSplitDeploy    bool   // Use split deployment for RSK compatibility
+	SkipFaultProofs   bool   // Skip deploying large fault proof contracts (RSK compatibility)
+	DeployDisputeGame bool   // Deploy dispute game stub to existing chain
 
 	// Fault-proof withdrawal delays (seconds). -1 means "use auto" (0 for testnet, mainnet defaults otherwise).
 	ProofMaturityDelaySeconds       int
@@ -88,6 +95,29 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		workDir = filepath.Join(workspaceFolder, folderName)
 	}
 
+	// Derive batcher/proposer addresses from the master private key when not
+	// explicitly set. This gives each role its own L1 nonce space.
+	batcherAddr := cliCtx.String("batcher")
+	proposerAddr := cliCtx.String("proposer")
+	var batcherPrivKey, proposerPrivKey string
+
+	if batcherAddr == "" {
+		key, addr, err := keyderive.DeriveKey(privateKey, keyderive.RoleBatcher)
+		if err != nil {
+			return nil, fmt.Errorf("failed to derive batcher key: %w", err)
+		}
+		batcherAddr = addr.Hex()
+		batcherPrivKey = key
+	}
+	if proposerAddr == "" {
+		key, addr, err := keyderive.DeriveKey(privateKey, keyderive.RoleProposer)
+		if err != nil {
+			return nil, fmt.Errorf("failed to derive proposer key: %w", err)
+		}
+		proposerAddr = addr.Hex()
+		proposerPrivKey = key
+	}
+
 	cfg := &Config{
 		L1ChainID:   cliCtx.Int("l1-chain-id"),
 		L2ChainID:   cliCtx.Int("l2-chain-id"),
@@ -96,14 +126,17 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		PrivateKey:  privateKey,
 		EOAAddress:  eoaAddress,
 
-		// Role addresses default to EOA
+		// Role addresses default to EOA, except batcher/proposer which are derived
 		SuperchainProxyAdminOwner: getOrDefault(cliCtx.String("superchain-proxy-admin-owner"), eoaAddress),
 		ProtocolVersionsOwner:     getOrDefault(cliCtx.String("protocol-versions-owner"), eoaAddress),
 		Guardian:                  getOrDefault(cliCtx.String("guardian"), eoaAddress),
 		UpgradeController:         getOrDefault(cliCtx.String("upgrade-controller"), eoaAddress),
 		Challenger:                getOrDefault(cliCtx.String("challenger"), eoaAddress),
-		Proposer:                  getOrDefault(cliCtx.String("proposer"), eoaAddress),
-		Batcher:                   getOrDefault(cliCtx.String("batcher"), eoaAddress),
+		Proposer:                  proposerAddr,
+		Batcher:                   batcherAddr,
+
+		BatcherPrivateKey:  batcherPrivKey,
+		ProposerPrivateKey: proposerPrivKey,
 
 		WorkspaceFolder: workspaceFolder,
 		WorkDir:         workDir,
@@ -116,6 +149,7 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		DeployCREATE2:     cliCtx.Bool("deploy-create2"),
 		Verbose:           cliCtx.Bool("verbose"),
 		ForceRedeploy:     cliCtx.Bool("force-redeploy"),
+		FundRoles:         cliCtx.Bool("fund-roles"),
 		FoundryProfile:    cliCtx.String("foundry-profile"),
 		UseSplitDeploy:    cliCtx.Bool("use-split-deploy"),
 		SkipFaultProofs:   cliCtx.Bool("skip-fault-proofs"),
@@ -136,6 +170,14 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		}
 		if !cliCtx.IsSet("skip-fault-proofs") {
 			cfg.SkipFaultProofs = true
+		}
+		// RSK testnet accounts have limited balances; use conservative
+		// funding defaults so the deployer keeps enough for gas.
+		if !cliCtx.IsSet("fund-amount") {
+			cfg.FundAmount = "0.01ether"
+		}
+		if !cliCtx.IsSet("min-balance") {
+			cfg.MinBalance = "0.01ether"
 		}
 		// Testnet: near-instant withdrawal finalization unless explicitly overridden.
 		// Minimum is 1 because the Solidity scripts reject 0 as "not set".
