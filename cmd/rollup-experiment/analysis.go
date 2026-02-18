@@ -1,0 +1,1017 @@
+package main
+
+import (
+	"encoding/csv"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/NimbleMarkets/ntcharts/linechart/timeserieslinechart"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
+)
+
+// ---------------------------------------------------------------------------
+// Styles (mirrors monitor TUI for visual consistency)
+// ---------------------------------------------------------------------------
+
+var (
+	anTitleStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("205"))
+	anStatusStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("241"))
+	anChartBorderStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(lipgloss.Color("62")).
+				Padding(0, 0)
+	anSelectedChartBorderStyle = lipgloss.NewStyle().
+					Border(lipgloss.RoundedBorder()).
+					BorderForeground(lipgloss.Color("205")).
+					Padding(0, 0)
+	anChartLabelStyle = lipgloss.NewStyle().
+				Bold(true).
+				Foreground(lipgloss.Color("99"))
+	anAvgStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	anPeakStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
+)
+
+// Per-run colors for chart datasets.
+var runColors = []lipgloss.Style{
+	lipgloss.NewStyle().Foreground(lipgloss.Color("82")),  // green
+	lipgloss.NewStyle().Foreground(lipgloss.Color("205")), // magenta
+	lipgloss.NewStyle().Foreground(lipgloss.Color("39")),  // blue
+	lipgloss.NewStyle().Foreground(lipgloss.Color("214")), // orange
+	lipgloss.NewStyle().Foreground(lipgloss.Color("159")), // cyan
+	lipgloss.NewStyle().Foreground(lipgloss.Color("196")), // red
+	lipgloss.NewStyle().Foreground(lipgloss.Color("226")), // yellow
+	lipgloss.NewStyle().Foreground(lipgloss.Color("141")), // purple
+}
+
+func runColor(runID int) lipgloss.Style {
+	idx := (runID - 1) % len(runColors)
+	if idx < 0 {
+		idx = 0
+	}
+	return runColors[idx]
+}
+
+func runLabel(runID int) string {
+	return fmt.Sprintf("Run %d", runID)
+}
+
+// ---------------------------------------------------------------------------
+// Chart helpers (adapted from monitor TUI)
+// ---------------------------------------------------------------------------
+
+const (
+	anNumCharts         = 7
+	anDefaultTimeWindow = 5 * time.Minute
+)
+
+type anChartScale struct {
+	yZoom   float64
+	timeWin time.Duration
+}
+
+func anAdaptiveYFormatter(_ int, v float64) string {
+	abs := v
+	if abs < 0 {
+		abs = -abs
+	}
+	switch {
+	case v == 0:
+		return "0"
+	case abs < 0.01:
+		return fmt.Sprintf("%.4f", v)
+	case abs < 1:
+		return fmt.Sprintf("%.2f", v)
+	case abs < 10:
+		return fmt.Sprintf("%.1f", v)
+	default:
+		return fmt.Sprintf("%.0f", v)
+	}
+}
+
+func anUnitYFormatter(unit string) func(int, float64) string {
+	return func(i int, v float64) string {
+		return anAdaptiveYFormatter(i, v) + " " + unit
+	}
+}
+
+func anLastValueStr(data []monitor.TimeValue, format string) string {
+	if len(data) == 0 {
+		return "[-]"
+	}
+	return fmt.Sprintf("["+format+"]", data[len(data)-1].Value)
+}
+
+func anFmtSummaryVal(v float64, format string) string {
+	if v == 0 {
+		return "-"
+	}
+	return fmt.Sprintf(format, v)
+}
+
+func anZoomIndicator(s anChartScale) string {
+	yDefault := s.yZoom == 1.0
+	tDefault := s.timeWin == anDefaultTimeWindow
+	if yDefault && tDefault {
+		return ""
+	}
+	var parts []string
+	if !yDefault {
+		parts = append(parts, fmt.Sprintf("y:%.1fx", s.yZoom))
+	}
+	if !tDefault {
+		parts = append(parts, fmt.Sprintf("t:%s", anFmtTimeWin(s.timeWin)))
+	}
+	return strings.Join(parts, " ")
+}
+
+func anFmtTimeWin(d time.Duration) string {
+	if d >= time.Hour {
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	if d >= time.Minute {
+		m := int(d.Minutes())
+		s := int(d.Seconds()) - m*60
+		if s > 0 {
+			return fmt.Sprintf("%dm%ds", m, s)
+		}
+		return fmt.Sprintf("%dm", m)
+	}
+	return fmt.Sprintf("%ds", int(d.Seconds()))
+}
+
+func anDataYRange(data []monitor.TimeValue) (float64, float64) {
+	if len(data) == 0 {
+		return 0, 0
+	}
+	minY, maxY := data[0].Value, data[0].Value
+	for _, tv := range data[1:] {
+		if tv.Value < minY {
+			minY = tv.Value
+		}
+		if tv.Value > maxY {
+			maxY = tv.Value
+		}
+	}
+	return minY, maxY
+}
+
+// ---------------------------------------------------------------------------
+// CSVWatcher -- polls experiment CSV files for new rows
+// ---------------------------------------------------------------------------
+
+// CSVWatcher monitors an experiment output directory for CSV files and feeds
+// new rows into per-run MetricsStores.
+type CSVWatcher struct {
+	dir          string
+	pollInterval time.Duration
+	stores       map[int]*monitor.MetricsStore
+	mu           sync.RWMutex
+	offsets      map[string]int64 // file path -> last read offset
+	totalRows    int
+	runIDs       []int // sorted
+	stopCh       chan struct{}
+
+	// Optional channel to receive samples (for --live mode).
+	sampleCh <-chan ExperimentSample
+}
+
+// NewCSVWatcher creates a watcher for experiment CSVs in the given directory.
+func NewCSVWatcher(dir string, pollInterval time.Duration) *CSVWatcher {
+	return &CSVWatcher{
+		dir:          dir,
+		pollInterval: pollInterval,
+		stores:       make(map[int]*monitor.MetricsStore),
+		offsets:      make(map[string]int64),
+		stopCh:       make(chan struct{}),
+	}
+}
+
+// NewCSVWatcherWithChannel creates a watcher that reads from a sample channel
+// (for --live embedded mode) instead of polling files.
+func NewCSVWatcherWithChannel(sampleCh <-chan ExperimentSample) *CSVWatcher {
+	return &CSVWatcher{
+		stores:   make(map[int]*monitor.MetricsStore),
+		offsets:  make(map[string]int64),
+		stopCh:   make(chan struct{}),
+		sampleCh: sampleCh,
+	}
+}
+
+// Stores returns a snapshot of the current run stores map.
+func (w *CSVWatcher) Stores() map[int]*monitor.MetricsStore {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make(map[int]*monitor.MetricsStore, len(w.stores))
+	for k, v := range w.stores {
+		out[k] = v
+	}
+	return out
+}
+
+// RunIDs returns sorted run IDs.
+func (w *CSVWatcher) RunIDs() []int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	out := make([]int, len(w.runIDs))
+	copy(out, w.runIDs)
+	return out
+}
+
+// TotalRows returns the total number of rows ingested.
+func (w *CSVWatcher) TotalRows() int {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.totalRows
+}
+
+// Stop signals the watcher to stop.
+func (w *CSVWatcher) Stop() {
+	select {
+	case <-w.stopCh:
+	default:
+		close(w.stopCh)
+	}
+}
+
+// Run starts the polling loop (blocks until Stop or stopCh closes).
+func (w *CSVWatcher) Run() {
+	if w.sampleCh != nil {
+		w.runFromChannel()
+		return
+	}
+	w.runFromFiles()
+}
+
+func (w *CSVWatcher) runFromChannel() {
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case sample, ok := <-w.sampleCh:
+			if !ok {
+				return
+			}
+			w.ingestSample(sample)
+		}
+	}
+}
+
+func (w *CSVWatcher) runFromFiles() {
+	// Initial scan
+	w.pollFiles()
+
+	ticker := time.NewTicker(w.pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-w.stopCh:
+			return
+		case <-ticker.C:
+			w.pollFiles()
+		}
+	}
+}
+
+func (w *CSVWatcher) pollFiles() {
+	pattern := filepath.Join(w.dir, "experiment_run_*.csv")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return
+	}
+	sort.Strings(matches)
+
+	for _, path := range matches {
+		w.readNewRows(path)
+	}
+}
+
+func (w *CSVWatcher) readNewRows(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	// Seek to last known offset
+	offset := w.offsets[path]
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return
+		}
+	}
+
+	reader := csv.NewReader(f)
+	reader.FieldsPerRecord = -1
+	reader.TrimLeadingSpace = true
+	reader.ReuseRecord = true
+
+	// If starting from the beginning, read and store the header
+	var header []string
+	if offset == 0 {
+		headerRow, err := reader.Read()
+		if err != nil {
+			return
+		}
+		header = make([]string, len(headerRow))
+		copy(header, headerRow)
+	} else {
+		header = ExperimentSampleCSVHeader()
+	}
+
+	for {
+		row, err := reader.Read()
+		if err != nil {
+			break
+		}
+		rowCopy := make([]string, len(row))
+		copy(rowCopy, row)
+
+		var sample ExperimentSample
+		if parseErr := sample.FromCSVRow(header, rowCopy); parseErr != nil {
+			continue
+		}
+		w.ingestSample(sample)
+	}
+
+	// Update offset
+	newOffset, _ := f.Seek(0, io.SeekCurrent)
+	w.offsets[path] = newOffset
+}
+
+func (w *CSVWatcher) ingestSample(sample ExperimentSample) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	runID := sample.RunID
+	store, exists := w.stores[runID]
+	if !exists {
+		store = monitor.NewMetricsStore(10000)
+		w.stores[runID] = store
+		w.runIDs = append(w.runIDs, runID)
+		sort.Ints(w.runIDs)
+	}
+
+	values := sampleToMetricMap(sample)
+	store.IngestExperimentSample(sample.Timestamp, values)
+	w.totalRows++
+}
+
+// sampleToMetricMap converts an ExperimentSample to the flat metric map
+// expected by MetricsStore.IngestExperimentSample.
+func sampleToMetricMap(s ExperimentSample) map[string]float64 {
+	return map[string]float64{
+		"tps":                     s.Measurements.TPS,
+		"l2_tx_cost_rbtc":         s.Measurements.L2TxCostRBTC,
+		"l2_tx_speed_s":           s.Measurements.L2TxSpeedS,
+		"l2_tx_count":             float64(s.Measurements.L2TxCount),
+		"l1_tx_count":             float64(s.Measurements.L1TxCount),
+		"posting_freq_s":          s.Measurements.PostingFreqS,
+		"deposits":                float64(s.Measurements.Deposits),
+		"withdrawals":             float64(s.Measurements.Withdrawals),
+		"safe_head_lag":           float64(s.Measurements.SafeHeadLag),
+		"batcher_post_cost_rbtc":  s.Measurements.BatcherPostCostRBTC,
+		"batcher_data_size_bytes": float64(s.Measurements.BatcherDataSizeBytes),
+		"compression_ratio":       s.Measurements.CompressionRatio,
+		"l2_block":                float64(s.Measurements.L2Block),
+		"l1_block":                float64(s.Measurements.L1Block),
+		"total_l2_txs":            float64(s.Measurements.TotalL2Txs),
+		"total_deposits":          float64(s.Measurements.TotalDeposits),
+		"total_withdrawals":       float64(s.Measurements.TotalWithdrawals),
+		"unsafe_l2":               float64(s.Measurements.UnsafeL2),
+		"safe_l2":                 float64(s.Measurements.SafeL2),
+	}
+}
+
+// ---------------------------------------------------------------------------
+// AnalysisModel -- Bubble Tea TUI for experiment analysis
+// ---------------------------------------------------------------------------
+
+type analysisTickMsg time.Time
+
+// chartPanel describes one of the 7 chart panels.
+type chartPanel struct {
+	label  string
+	unit   string
+	format string
+	// extractFn returns the time series for a given metric from a snapshot.
+	extractFn func(snap monitor.Snapshot) []monitor.TimeValue
+	// summaryFn returns the summary snapshot for this metric.
+	summaryFn func(snap monitor.Snapshot) monitor.SummarySnapshot
+}
+
+var analysisPanels = []chartPanel{
+	{label: "TPS", unit: "tx/s", format: "%.2f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.TPS },
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS },
+	},
+	{label: "L2 Tx Cost (RBTC)", unit: "RBTC", format: "%.8f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCost },
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost },
+	},
+	{label: "L2 Tx Speed (s)", unit: "s", format: "%.2f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxSpeed },
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Speed },
+	},
+	{label: "Txs / L2 Block", unit: "tx", format: "%.0f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCount },
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Count },
+	},
+	{label: "Batcher Post Cost (RBTC)", unit: "RBTC", format: "%.8f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.BatcherPostCost },
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherPostCost },
+	},
+	{label: "Compression Ratio", unit: "", format: "%.3f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
+			if len(s.CompressionRatio) > 0 {
+				return s.CompressionRatio
+			}
+			return s.BatcherDataSize
+		},
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot {
+			if s.SumCompressionRatio.Peak > 0 {
+				return s.SumCompressionRatio
+			}
+			return s.SumBatcherDataSize
+		},
+	},
+	{label: "Deposits & Withdrawals", unit: "", format: "%.0f",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
+			return append(s.Deposits, s.Withdrawals...)
+		},
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumDeposits },
+	},
+}
+
+// AnalysisModel is the Bubble Tea model for experiment analysis.
+type AnalysisModel struct {
+	watcher *CSVWatcher
+	dir     string
+
+	// Charts (7 panels, same as monitor)
+	charts [anNumCharts]timeserieslinechart.Model
+
+	// Terminal dimensions
+	width, height int
+
+	// Chart zoom state
+	selectedChart int
+	chartScales   [anNumCharts]anChartScale
+
+	// Refresh rate
+	pollInterval time.Duration
+
+	// Whether the initial auto-zoom has been applied
+	initialZoomApplied bool
+
+	// Start time for elapsed display
+	startTime time.Time
+}
+
+// NewAnalysisModel creates the analysis TUI model.
+func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duration) AnalysisModel {
+	m := AnalysisModel{
+		watcher:      watcher,
+		dir:          dir,
+		width:        80,
+		height:       40,
+		pollInterval: pollInterval,
+		startTime:    time.Now(),
+	}
+	for i := range m.chartScales {
+		m.chartScales[i] = anChartScale{yZoom: 1.0, timeWin: anDefaultTimeWindow}
+	}
+	m.initCharts(80, 40)
+	return m
+}
+
+func (m *AnalysisModel) initCharts(w, h int) {
+	cw, ch := m.chartSize(w, h)
+	now := time.Now()
+
+	for i, panel := range analysisPanels {
+		opts := []timeserieslinechart.Option{
+			timeserieslinechart.WithXLabelFormatter(timeserieslinechart.HourTimeLabelFormatter()),
+			timeserieslinechart.WithTimeRange(now.Add(-5*time.Minute), now),
+			timeserieslinechart.WithXYSteps(3, 2),
+		}
+		if panel.unit != "" {
+			opts = append(opts, timeserieslinechart.WithYLabelFormatter(anUnitYFormatter(panel.unit)))
+		} else {
+			opts = append(opts, timeserieslinechart.WithYLabelFormatter(anAdaptiveYFormatter))
+		}
+		m.charts[i] = timeserieslinechart.New(cw, ch, opts...)
+	}
+}
+
+func (m *AnalysisModel) chartSize(termW, termH int) (int, int) {
+	cols := 2
+	chartRows := 4 // 3 paired rows + 1 full-width deposits row
+
+	chartW := (termW - 8) / cols
+	if chartW < 20 {
+		chartW = 20
+	}
+
+	// header (2) + chartRows*(chartH+3) + summary (3) + footer (1)
+	overhead := chartRows*3 + 9
+	chartH := (termH - overhead) / chartRows
+	if chartH < 3 {
+		chartH = 3
+	}
+	return chartW, chartH
+}
+
+// Init implements tea.Model.
+func (m AnalysisModel) Init() tea.Cmd {
+	return tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
+		return analysisTickMsg(t)
+	})
+}
+
+// Update implements tea.Model.
+func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		cw, ch := m.chartSize(msg.Width, msg.Height)
+		for i := range m.charts {
+			m.charts[i].Resize(cw, ch)
+		}
+		return m, nil
+
+	case tea.KeyMsg:
+		switch msg.String() {
+		case "q", "ctrl+c":
+			m.watcher.Stop()
+			return m, tea.Quit
+		case "tab":
+			m.selectedChart = (m.selectedChart + 1) % anNumCharts
+			return m, nil
+		case "shift+tab":
+			m.selectedChart = (m.selectedChart - 1 + anNumCharts) % anNumCharts
+			return m, nil
+		case "+", "=":
+			m.chartScales[m.selectedChart].yZoom *= 1.5
+			return m, nil
+		case "-":
+			z := m.chartScales[m.selectedChart].yZoom / 1.5
+			if z < 0.1 {
+				z = 0.1
+			}
+			m.chartScales[m.selectedChart].yZoom = z
+			return m, nil
+		case "[":
+			tw := m.chartScales[m.selectedChart].timeWin / 2
+			if tw < 10*time.Second {
+				tw = 10 * time.Second
+			}
+			m.chartScales[m.selectedChart].timeWin = tw
+			return m, nil
+		case "]":
+			m.chartScales[m.selectedChart].timeWin *= 2
+			return m, nil
+		case "0":
+			m.chartScales[m.selectedChart] = anChartScale{yZoom: 1.0, timeWin: anDefaultTimeWindow}
+			return m, nil
+		}
+
+	case analysisTickMsg:
+		m.refreshCharts()
+		return m, tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
+			return analysisTickMsg(t)
+		})
+	}
+
+	return m, nil
+}
+
+func (m *AnalysisModel) refreshCharts() {
+	stores := m.watcher.Stores()
+	runIDs := m.watcher.RunIDs()
+
+	if len(runIDs) == 0 {
+		return
+	}
+
+	cw, ch := m.chartSize(m.width, m.height)
+	for i := range m.charts {
+		m.charts[i].Resize(cw, ch)
+	}
+
+	// Collect snapshots for all runs.
+	snapshots := make(map[int]monitor.Snapshot, len(runIDs))
+	for _, id := range runIDs {
+		if store, ok := stores[id]; ok {
+			snapshots[id] = store.GetSnapshot()
+		}
+	}
+
+	// Apply dataset styles for each run.
+	for _, id := range runIDs {
+		color := runColor(id)
+		label := runLabel(id)
+		for i := range m.charts {
+			m.charts[i].SetDataSetStyle(label, color)
+		}
+	}
+
+	// Push data into charts.
+	for panelIdx := range m.charts {
+		m.charts[panelIdx].ClearAllData()
+
+		// For the deposits/withdrawals panel, handle multi-series specially.
+		if panelIdx == 6 {
+			for _, id := range runIDs {
+				snap := snapshots[id]
+				depLabel := fmt.Sprintf("Run %d Dep", id)
+				wdlLabel := fmt.Sprintf("Run %d Wdl", id)
+				m.charts[panelIdx].SetDataSetStyle(depLabel, runColor(id))
+				// Use a dimmer version for withdrawals.
+				wdlColor := lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+				if id > 1 {
+					wdlColor = lipgloss.NewStyle().Foreground(lipgloss.Color("208"))
+				}
+				m.charts[panelIdx].SetDataSetStyle(wdlLabel, wdlColor)
+				for _, tv := range snap.Deposits {
+					m.charts[panelIdx].PushDataSet(depLabel, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+				for _, tv := range snap.Withdrawals {
+					m.charts[panelIdx].PushDataSet(wdlLabel, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+			}
+		} else {
+			panel := analysisPanels[panelIdx]
+			for _, id := range runIDs {
+				snap := snapshots[id]
+				label := runLabel(id)
+				data := panel.extractFn(snap)
+				for _, tv := range data {
+					m.charts[panelIdx].PushDataSet(label, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+			}
+		}
+	}
+
+	// Auto-fit time window on first tick with data.
+	if !m.initialZoomApplied {
+		m.autoFitTimeWindow(snapshots, runIDs)
+	}
+
+	// Apply zoom to all charts.
+	for i := range m.charts {
+		var allData []monitor.TimeValue
+		for _, id := range runIDs {
+			snap := snapshots[id]
+			if i == 6 {
+				allData = append(allData, snap.Deposits...)
+				allData = append(allData, snap.Withdrawals...)
+			} else {
+				allData = append(allData, analysisPanels[i].extractFn(snap)...)
+			}
+		}
+		m.applyChartZoom(&m.charts[i], m.chartScales[i], allData)
+	}
+}
+
+func (m *AnalysisModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, runIDs []int) {
+	var earliest, latest time.Time
+	found := false
+
+	for _, id := range runIDs {
+		snap := snapshots[id]
+		allSeries := [][]monitor.TimeValue{
+			snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
+			snap.BatcherPostCost, snap.BatcherDataSize, snap.CompressionRatio,
+			snap.Deposits, snap.Withdrawals,
+		}
+		for _, series := range allSeries {
+			if len(series) == 0 {
+				continue
+			}
+			first := series[0].Time
+			last := series[len(series)-1].Time
+			if !found || first.Before(earliest) {
+				earliest = first
+			}
+			if !found || last.After(latest) {
+				latest = last
+			}
+			found = true
+		}
+	}
+
+	if !found {
+		return
+	}
+
+	m.initialZoomApplied = true
+
+	span := latest.Sub(earliest)
+	if span <= anDefaultTimeWindow {
+		return
+	}
+
+	fitWindow := span + span/10
+	if fitWindow < anDefaultTimeWindow {
+		fitWindow = anDefaultTimeWindow
+	}
+	for i := range m.chartScales {
+		m.chartScales[i].timeWin = fitWindow
+	}
+}
+
+func (m *AnalysisModel) applyChartZoom(chart *timeserieslinechart.Model, scale anChartScale, data []monitor.TimeValue) {
+	now := time.Now()
+	earliest := now.Add(-scale.timeWin)
+	if len(data) > 0 && data[0].Time.Before(earliest) {
+		earliest = data[0].Time
+	}
+	chart.SetTimeRange(earliest, now)
+	chart.SetViewTimeRange(now.Add(-scale.timeWin), now)
+
+	minY, maxY := anDataYRange(data)
+	if len(data) == 0 {
+		return
+	}
+	mid := (minY + maxY) / 2
+	halfRange := (maxY - minY) / 2
+	if halfRange < 1e-9 {
+		halfRange = 1.0
+	}
+	adjustedHalf := halfRange / scale.yZoom
+	lo := mid - adjustedHalf
+	if lo < 0 {
+		lo = 0
+	}
+	chart.SetYRange(lo, mid+adjustedHalf)
+	chart.SetViewYRange(lo, mid+adjustedHalf)
+}
+
+// View implements tea.Model.
+func (m AnalysisModel) View() string {
+	stores := m.watcher.Stores()
+	runIDs := m.watcher.RunIDs()
+	totalRows := m.watcher.TotalRows()
+
+	cw, _ := m.chartSize(m.width, m.height)
+
+	// Header
+	elapsed := time.Since(m.startTime).Round(time.Second)
+	dirName := m.dir
+	if dirName == "" {
+		dirName = "(live)"
+	} else {
+		dirName = filepath.Base(dirName)
+	}
+	headerLine1 := anTitleStyle.Render(fmt.Sprintf(
+		"Experiment Analysis   Dir: %s", dirName,
+	))
+	headerLine2 := anStatusStyle.Render(fmt.Sprintf(
+		"Runs: %d   Rows: %d   Elapsed: %s",
+		len(runIDs), totalRows, elapsed,
+	))
+
+	// Run legend
+	var legendParts []string
+	for _, id := range runIDs {
+		style := runColor(id)
+		legendParts = append(legendParts, style.Render(fmt.Sprintf("Run %d", id)))
+	}
+	if len(legendParts) > 0 {
+		headerLine2 += "   " + strings.Join(legendParts, " ")
+	}
+
+	header := headerLine1 + "\n" + headerLine2
+
+	// Build snapshots for summary display.
+	snapshots := make(map[int]monitor.Snapshot, len(runIDs))
+	for _, id := range runIDs {
+		if store, ok := stores[id]; ok {
+			snapshots[id] = store.GetSnapshot()
+		}
+	}
+
+	// Render chart panels.
+	renderPanel := func(chartIdx int) string {
+		panel := analysisPanels[chartIdx]
+		chart := &m.charts[chartIdx]
+		chart.DrawAll()
+
+		// Build title with per-run last values.
+		var lastVals []string
+		for _, id := range runIDs {
+			snap := snapshots[id]
+			data := panel.extractFn(snap)
+			style := runColor(id)
+			lastVals = append(lastVals, style.Render(
+				fmt.Sprintf("R%d:%s", id, anLastValueStr(data, panel.format)),
+			))
+		}
+
+		title := anChartLabelStyle.Render(fmt.Sprintf(" %s ", panel.label))
+		if len(lastVals) > 0 {
+			title += strings.Join(lastVals, " ")
+		}
+
+		// Append overall peak/avg across all runs.
+		var allData []monitor.TimeValue
+		for _, id := range runIDs {
+			snap := snapshots[id]
+			allData = append(allData, panel.extractFn(snap)...)
+		}
+		if len(allData) > 0 {
+			_, maxY := anDataYRange(allData)
+			title += " " + anPeakStyle.Render(fmt.Sprintf("peak:%s", anFmtSummaryVal(maxY, panel.format)))
+		}
+
+		if zi := anZoomIndicator(m.chartScales[chartIdx]); zi != "" {
+			title += " " + anStatusStyle.Render(zi)
+		}
+
+		content := chart.View()
+		borderStyle := anChartBorderStyle
+		if chartIdx == m.selectedChart {
+			borderStyle = anSelectedChartBorderStyle
+		}
+		return borderStyle.Width(cw + 2).Render(title + "\n" + content)
+	}
+
+	// Row 1: TPS | L2 Tx Cost
+	row1 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(0), renderPanel(1))
+	// Row 2: L2 Tx Speed | Txs/Block
+	row2 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(2), renderPanel(3))
+	// Row 3: Batcher Post Cost | Compression Ratio
+	row3 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(4), renderPanel(5))
+
+	// Row 4: Deposits & Withdrawals (full width)
+	depChart := &m.charts[6]
+	depChart.DrawAll()
+	depTitle := anChartLabelStyle.Render(" Deposits & Withdrawals ")
+	if zi := anZoomIndicator(m.chartScales[6]); zi != "" {
+		depTitle += " " + anStatusStyle.Render(zi)
+	}
+	depContent := depChart.View()
+	depBorderStyle := anChartBorderStyle
+	if m.selectedChart == 6 {
+		depBorderStyle = anSelectedChartBorderStyle
+	}
+	depPanel := depBorderStyle.Width(cw*2 + 6).Render(depTitle + "\n" + depContent)
+
+	// Summary stats row
+	summary := m.renderSummary(snapshots, runIDs)
+
+	// Footer
+	footer := anStatusStyle.Render(
+		"q: quit   Tab: cycle chart   +/-: Y-zoom   [/]: time zoom   0: reset zoom",
+	)
+
+	parts := []string{header, row1, row2, row3, depPanel}
+	if summary != "" {
+		parts = append(parts, summary)
+	}
+	parts = append(parts, footer)
+
+	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+}
+
+func (m AnalysisModel) renderSummary(snapshots map[int]monitor.Snapshot, runIDs []int) string {
+	if len(runIDs) == 0 {
+		return ""
+	}
+
+	type metricDef struct {
+		name      string
+		format    string
+		extractFn func(snap monitor.Snapshot) monitor.SummarySnapshot
+	}
+	metrics := []metricDef{
+		{"TPS", "%.2f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS }},
+		{"L2 Cost", "%.8f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost }},
+		{"Batcher Cost", "%.8f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherPostCost }},
+		{"Compression", "%.3f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumCompressionRatio }},
+	}
+
+	// Build header: | Metric | Run 1 Peak | Run 1 Avg | Run 2 Peak | ...
+	headerCols := []string{"Metric"}
+	for _, id := range runIDs {
+		headerCols = append(headerCols, fmt.Sprintf("R%d Peak", id), fmt.Sprintf("R%d Avg", id))
+	}
+
+	maxColWidth := 14
+	padStr := func(s string) string {
+		if len(s) > maxColWidth {
+			s = s[:maxColWidth]
+		}
+		return fmt.Sprintf("%-*s", maxColWidth, s)
+	}
+
+	var lines []string
+	// Header line
+	var hParts []string
+	for _, h := range headerCols {
+		hParts = append(hParts, padStr(h))
+	}
+	lines = append(lines, anChartLabelStyle.Render(strings.Join(hParts, " ")))
+
+	// Data rows
+	for _, met := range metrics {
+		var rowParts []string
+		rowParts = append(rowParts, padStr(met.name))
+		for _, id := range runIDs {
+			snap := snapshots[id]
+			sum := met.extractFn(snap)
+			peakStr := anFmtSummaryVal(sum.Peak, met.format)
+			avgStr := anFmtSummaryVal(sum.Avg, met.format)
+			style := runColor(id)
+			rowParts = append(rowParts,
+				style.Render(padStr(peakStr)),
+				anAvgStyle.Render(padStr(avgStr)),
+			)
+		}
+		lines = append(lines, strings.Join(rowParts, " "))
+	}
+
+	return strings.Join(lines, "\n")
+}
+
+// RunAnalysisTUI starts the analysis TUI and blocks until it exits.
+// Returns the final Bubble Tea model.
+func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration) error {
+	model := NewAnalysisModel(watcher, dir, pollInterval)
+	p := tea.NewProgram(model, tea.WithAltScreen())
+	_, err := p.Run()
+	return err
+}
+
+// RunAnalysisTUIAsync starts the analysis TUI in the background and returns
+// a function that blocks until the TUI exits.
+func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration) (wait func() error) {
+	model := NewAnalysisModel(watcher, dir, pollInterval)
+	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := p.Run()
+		errCh <- err
+	}()
+
+	return func() error {
+		return <-errCh
+	}
+}
+
+// ExperimentSampleToMetricMap is an exported alias for sampleToMetricMap,
+// allowing the standalone analysis binary to use it.
+func ExperimentSampleToMetricMap(s ExperimentSample) map[string]float64 {
+	return sampleToMetricMap(s)
+}
+
+// AnalysisCSVHeader returns the canonical experiment CSV header for reference.
+func AnalysisCSVHeader() []string {
+	return ExperimentSampleCSVHeader()
+}
+
+// ParseExperimentSample wraps FromCSVRow for external callers.
+func ParseExperimentSample(header, row []string) (ExperimentSample, error) {
+	var s ExperimentSample
+	err := s.FromCSVRow(header, row)
+	return s, err
+}
+
+// NewAnalysisMetricsStore creates a MetricsStore sized for experiment analysis.
+func NewAnalysisMetricsStore() *monitor.MetricsStore {
+	return monitor.NewMetricsStore(10000)
+}
+
+// FormatRunID returns a string like "Run 1".
+func FormatRunID(id int) string {
+	return runLabel(id)
+}
+
+// RunIDFromCSVPath extracts the run ID from a filename like experiment_run_3.csv.
+func RunIDFromCSVPath(path string) (int, error) {
+	base := filepath.Base(path)
+	base = strings.TrimPrefix(base, "experiment_run_")
+	base = strings.TrimSuffix(base, ".csv")
+	return strconv.Atoi(base)
+}

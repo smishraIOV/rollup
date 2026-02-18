@@ -56,6 +56,10 @@ type Runner struct {
 	sim       *ResolvedSimConfig
 	batcher   BatcherRunConfig
 	outputDir string
+
+	// sampleCh, when non-nil, receives each ExperimentSample as it is produced.
+	// Used by --live mode to feed the analysis TUI in real time.
+	sampleCh chan<- ExperimentSample
 }
 
 // NewRunner creates a runner for one experiment run.
@@ -351,6 +355,14 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 			csvWriter.Flush()
 			rowCount++
+
+			// Send sample to live analysis TUI if active.
+			if r.sampleCh != nil {
+				select {
+				case r.sampleCh <- sample:
+				default:
+				}
+			}
 
 			// Log progress periodically
 			if rowCount%30 == 0 {

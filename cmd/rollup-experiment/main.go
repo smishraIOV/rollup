@@ -57,6 +57,11 @@ The experiment is configured via a TOML file that defines:
 				Value:   "info",
 				EnvVars: []string{"LOG_LEVEL"},
 			},
+			&cli.BoolFlag{
+				Name:  "live",
+				Usage: "Show real-time analysis TUI while the experiment runs",
+				Value: false,
+			},
 		},
 		Action: runExperiment,
 	}
@@ -184,6 +189,18 @@ func runExperiment(cliCtx *cli.Context) error {
 		cancel()
 	}()
 
+	// Live analysis TUI setup
+	liveMode := cliCtx.Bool("live")
+	var sampleCh chan ExperimentSample
+	var waitTUI func() error
+	if liveMode {
+		sampleCh = make(chan ExperimentSample, 256)
+		watcher := NewCSVWatcherWithChannel(sampleCh)
+		go watcher.Run()
+		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval)
+		logger.Info("Live analysis TUI started")
+	}
+
 	// Run experiments
 	var results []*RunResult
 	for i, batcherCfg := range batcherRuns {
@@ -205,6 +222,9 @@ func runExperiment(cliCtx *cli.Context) error {
 
 		// Create and run the experiment
 		runner := NewRunner(runID, logger, cfg.Target, simCfg, batcherCfg, outputDir)
+		if sampleCh != nil {
+			runner.sampleCh = sampleCh
+		}
 		result, err := runner.Run(ctx)
 		if err != nil {
 			logger.Error("Experiment run failed", "run", runID, "err", err)
@@ -240,6 +260,11 @@ func runExperiment(cliCtx *cli.Context) error {
 	}
 
 generateReport:
+	// Close sample channel so the live TUI watcher stops.
+	if sampleCh != nil {
+		close(sampleCh)
+	}
+
 	// Generate report
 	if len(results) > 0 {
 		reportPath := filepath.Join(outputDir, "report.md")
@@ -255,6 +280,14 @@ generateReport:
 			logger.Error("Failed to combine CSVs", "err", err)
 		} else {
 			logger.Info("Combined CSV generated", "path", combinedPath)
+		}
+	}
+
+	// Wait for the live TUI to exit (user presses q).
+	if waitTUI != nil {
+		logger.Info("Experiment complete. Live analysis TUI still running — press q to exit.")
+		if err := waitTUI(); err != nil {
+			logger.Warn("Analysis TUI error", "err", err)
 		}
 	}
 
