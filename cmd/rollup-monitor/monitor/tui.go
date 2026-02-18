@@ -243,6 +243,10 @@ type Model struct {
 	// Formula overlay (shows calculation for the selected chart)
 	showFormula bool
 
+	// Expanded action log overlay
+	showLogOverlay   bool
+	logOverlayOffset int // 0 = pinned to bottom (most recent)
+
 	// Quit-with-save prompt
 	quitPromptActive bool   // whether the "save CSV?" prompt is showing
 	saveCSV          bool   // set to true if user confirmed save
@@ -587,6 +591,55 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// When log overlay is visible, handle scrolling and dismiss.
+		if m.showLogOverlay {
+			snap := m.metrics.GetSnapshot()
+			visibleLines := m.logOverlayVisibleLines()
+			maxOffset := len(snap.Log) - visibleLines
+			if maxOffset < 0 {
+				maxOffset = 0
+			}
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "l", "esc":
+				m.showLogOverlay = false
+				return m, nil
+			case "up", "k":
+				m.logOverlayOffset++
+				if m.logOverlayOffset > maxOffset {
+					m.logOverlayOffset = maxOffset
+				}
+				return m, nil
+			case "down", "j":
+				m.logOverlayOffset--
+				if m.logOverlayOffset < 0 {
+					m.logOverlayOffset = 0
+				}
+				return m, nil
+			case "pgup":
+				m.logOverlayOffset += visibleLines
+				if m.logOverlayOffset > maxOffset {
+					m.logOverlayOffset = maxOffset
+				}
+				return m, nil
+			case "pgdown":
+				m.logOverlayOffset -= visibleLines
+				if m.logOverlayOffset < 0 {
+					m.logOverlayOffset = 0
+				}
+				return m, nil
+			case "home", "g":
+				m.logOverlayOffset = maxOffset
+				return m, nil
+			case "end", "G":
+				m.logOverlayOffset = 0
+				return m, nil
+			default:
+				return m, nil
+			}
+		}
+
 		switch msg.String() {
 		case "ctrl+c":
 			return m, tea.Quit
@@ -595,6 +648,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "f":
 			m.showFormula = true
+			return m, nil
+		case "l":
+			m.showLogOverlay = true
+			m.logOverlayOffset = 0
 			return m, nil
 		case ":":
 			ti := textinput.New()
@@ -1453,6 +1510,14 @@ func (m Model) View() string {
 		)
 	}
 
+	if m.showLogOverlay {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderLogOverlay(snap),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+
 	return base
 }
 
@@ -1516,6 +1581,7 @@ func (m Model) renderHelpOverlay() string {
 		key(":", "Enter command mode"),
 		key("?", "Toggle this help"),
 		key("f", "Show chart formula"),
+		key("l", "Expand action log"),
 		key("Ctrl+C", "Quit"),
 		key("Tab/S-Tab", "Select chart / cycle suggestions"),
 		key("Up / Down", "Zoom Y-axis in / out"),
@@ -1930,6 +1996,89 @@ func (m Model) renderLogPanel(snap Snapshot, width int) string {
 		title += " " + statusStyle.Render(fmt.Sprintf("(+%d)", m.logScrollOffset))
 	}
 	return logBorderStyle.Width(width).Render(title + "\n" + content)
+}
+
+// logOverlayVisibleLines returns how many log lines fit in the overlay box.
+func (m Model) logOverlayVisibleLines() int {
+	// height - border(2) - title(1) - blank(1) - hint(1) - outer padding(4)
+	lines := m.height - 9
+	if lines < 3 {
+		lines = 3
+	}
+	return lines
+}
+
+// renderLogOverlay returns a near-fullscreen scrollable action log popup.
+func (m Model) renderLogOverlay(snap Snapshot) string {
+	entries := snap.Log
+	total := len(entries)
+	visibleLines := m.logOverlayVisibleLines()
+
+	end := total - m.logOverlayOffset
+	if end < 0 {
+		end = 0
+	}
+	start := end - visibleLines
+	if start < 0 {
+		start = 0
+	}
+
+	var lines []string
+	for _, entry := range entries[start:end] {
+		ts := logTimeStyle.Render(entry.Time.Format("15:04:05"))
+		msg := entry.Message
+		style := logMsgStyle
+		if strings.Contains(msg, "error") || strings.Contains(msg, "FAILED") || strings.Contains(msg, "STALE") {
+			style = logErrorStyle
+		} else if strings.Contains(msg, "WARNING") || strings.Contains(msg, "SLOW") {
+			style = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", ts, style.Render(msg)))
+	}
+
+	if len(lines) == 0 {
+		lines = append(lines, logTimeStyle.Render("  (no actions yet -- press : to enter a command)"))
+	}
+
+	for len(lines) < visibleLines {
+		lines = append(lines, "")
+	}
+
+	overlayTitle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	titleText := fmt.Sprintf("Action Log [%d entries]", total)
+	if m.logOverlayOffset > 0 {
+		showing := end - start
+		titleText = fmt.Sprintf("Action Log [%d-%d of %d]", start+1, start+showing, total)
+	}
+
+	content := strings.Join([]string{
+		overlayTitle.Render(titleText),
+		"",
+		strings.Join(lines, "\n"),
+		"",
+		hintStyle.Render("j/k: scroll  PgUp/PgDn: page  g/G: top/bottom  l/Esc: close"),
+	}, "\n")
+
+	boxWidth := m.width - 6
+	if boxWidth < 40 {
+		boxWidth = 40
+	}
+
+	box := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Width(boxWidth).
+		Render(content)
+
+	return box
 }
 
 // renderBatcherStatus returns a styled batcher status string for the header.

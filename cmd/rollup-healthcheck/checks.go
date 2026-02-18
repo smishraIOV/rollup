@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
+	"github.com/jurajpiar/rollup/internal/keyderive"
 )
 
 // CheckStatus represents the result status of a health check.
@@ -309,6 +310,9 @@ func checkSyncStatus(ctx context.Context, cfg *HealthConfig) CheckResult {
 	if lag >= 10 {
 		return CheckResult{Name: name, Status: StatusWarn, Message: msg}
 	}
+	if status.FinalizedL2.Number == 0 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg + " (finalized at genesis)"}
+	}
 	return CheckResult{Name: name, Status: StatusPass, Message: msg}
 }
 
@@ -407,6 +411,72 @@ func checkFunding(ctx context.Context, cfg *HealthConfig, l1, l2 *rpcCheckResult
 		}
 	} else {
 		results = append(results, CheckResult{Name: "Account funding (L1)", Status: StatusSkip, Message: "L1 RPC not available"})
+	}
+
+	return results
+}
+
+// checkRoleFunding derives batcher and proposer addresses from the master
+// private key and checks their L1 balances. If rollup.json is available the
+// derived batcher address is cross-checked against the on-chain value.
+func checkRoleFunding(ctx context.Context, cfg *HealthConfig, l1 *rpcCheckResult) []CheckResult {
+	var results []CheckResult
+
+	if cfg.PrivateKey == "" {
+		results = append(results,
+			CheckResult{Name: "Batcher funding (L1)", Status: StatusSkip, Message: "no private key configured"},
+			CheckResult{Name: "Proposer funding (L1)", Status: StatusSkip, Message: "no private key configured"},
+		)
+		return results
+	}
+	if l1 == nil {
+		results = append(results,
+			CheckResult{Name: "Batcher funding (L1)", Status: StatusSkip, Message: "L1 RPC not available"},
+			CheckResult{Name: "Proposer funding (L1)", Status: StatusSkip, Message: "L1 RPC not available"},
+		)
+		return results
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	type role struct {
+		name    string
+		keyRole string
+	}
+	roles := []role{
+		{"Batcher funding (L1)", keyderive.RoleBatcher},
+		{"Proposer funding (L1)", keyderive.RoleProposer},
+	}
+
+	for _, r := range roles {
+		_, addr, err := keyderive.DeriveKey(cfg.PrivateKey, r.keyRole)
+		if err != nil {
+			results = append(results, CheckResult{Name: r.name, Status: StatusFail, Message: fmt.Sprintf("key derivation failed: %v", err)})
+			continue
+		}
+
+		// Cross-check derived batcher address against rollup.json
+		if r.keyRole == keyderive.RoleBatcher && cfg.Rollup != nil {
+			onChain := cfg.Rollup.BatcherAddress()
+			if onChain != (common.Address{}) && onChain != addr {
+				results = append(results, CheckResult{
+					Name:    r.name,
+					Status:  StatusWarn,
+					Message: fmt.Sprintf("derived %s differs from rollup.json %s", addr.Hex()[:10]+"...", onChain.Hex()[:10]+"..."),
+				})
+				continue
+			}
+		}
+
+		bal, err := l1.client.BalanceAt(checkCtx, addr, nil)
+		if err != nil {
+			results = append(results, CheckResult{Name: r.name, Status: StatusFail, Message: fmt.Sprintf("balance query failed: %v", err)})
+			continue
+		}
+		br := balanceResult(r.name, bal)
+		br.Message = fmt.Sprintf("%s (%s)", br.Message, addr.Hex()[:10]+"...")
+		results = append(results, br)
 	}
 
 	return results

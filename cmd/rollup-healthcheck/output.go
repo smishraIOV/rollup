@@ -190,7 +190,14 @@ func runOnce(ctx context.Context, cfg *HealthConfig) (int, []CheckResult) {
 	}
 	results = append(results, fundingResults...)
 
-	// Phase 6: Transaction test
+	// Phase 6: Batcher & proposer role funding (L1)
+	roleFundingResults := checkRoleFunding(ctx, cfg, l1rpc)
+	for _, r := range roleFundingResults {
+		printResult(r)
+	}
+	results = append(results, roleFundingResults...)
+
+	// Phase 7: Transaction test
 	txResult := checkTxTest(ctx, cfg, l2rpc, l2BlocksOK)
 	printResult(txResult)
 	results = append(results, txResult)

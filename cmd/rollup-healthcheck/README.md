@@ -29,11 +29,13 @@ go build -o rollup-healthcheck ./cmd/rollup-healthcheck
 | 3 | **op-node RPC connectivity** | Dials op-node RPC | Connected | -- | Cannot connect | No `--node-rpc` |
 | 4 | **L2 block production** | Queries block number, waits 3x block time, queries again | Block advanced | Blocks advancing slower than expected | Block number unchanged | L2 RPC failed |
 | 5 | **L1 block production** | Queries block number, waits ~35s, queries again | Block advanced | -- | Block number unchanged | L1 RPC failed |
-| 6 | **op-node sync status** | Calls `optimism_syncStatus`, checks safe head lag | Lag < 10 blocks | Lag 10-99 blocks | Lag >= 100 blocks or call fails | No `--node-rpc` |
+| 6 | **op-node sync status** | Calls `optimism_syncStatus`, checks safe head lag | Lag < 10 blocks, finalized > 0 | Lag 10-99 blocks, or finalized=0 | Lag >= 100 blocks or call fails | No `--node-rpc` |
 | 7 | **Batcher health** | Scans last 20 L1 blocks for txs to batch inbox | Batcher tx in last 10 blocks | Batcher tx found but > 10 blocks ago | No batcher txs found | No workdir/rollup.json |
 | 8 | **Account funding (L2)** | Queries L2 balance | >= 0.01 RBTC | < 0.01 RBTC | Zero balance | No private key |
 | 9 | **Account funding (L1)** | Queries L1 balance | >= 0.01 RBTC | < 0.01 RBTC | Zero balance | No private key |
-| 10 | **Transaction test** | Sends a 0-value self-transfer on L2, waits for receipt | Confirmed within 30s | -- | Not included or reverted | No private key / L2 blocks not advancing |
+| 10 | **Batcher funding (L1)** | Derives batcher address from master key, checks L1 balance | >= 0.01 RBTC | < 0.01 RBTC, or address mismatch with rollup.json | Zero balance | No private key / L1 RPC not available |
+| 11 | **Proposer funding (L1)** | Derives proposer address from master key, checks L1 balance | >= 0.01 RBTC | < 0.01 RBTC | Zero balance | No private key / L1 RPC not available |
+| 12 | **Transaction test** | Sends a 0-value self-transfer on L2, waits for receipt | Confirmed within 30s | -- | Not included or reverted | No private key / L2 blocks not advancing |
 
 ## Config
 
@@ -78,17 +80,19 @@ In watch mode, a system notification is sent whenever a check **newly fails** (i
 
 ## Example Output
 
-```
+```text
 [PASS] L2 RPC connectivity          .. http://127.0.0.1:8545 (chain_id=42069, block=202548)
 [PASS] L1 RPC connectivity          .. http://127.0.0.1:7777 (chain_id=33, block=7357904)
 [PASS] op-node RPC connectivity     .. http://127.0.0.1:9545
 [FAIL] L2 block production          .. block 202548 unchanged after 6s (expected 2s block time)
 [PASS] L1 block production          .. 7357904 -> 7357907 (+3 in 35s)
-[WARN] op-node sync status          .. unsafe=202548, safe=202503, finalized=202400, lag=45 blocks
+[WARN] op-node sync status          .. unsafe=202548, safe=202503, finalized=0, lag=45 blocks (finalized at genesis)
 [SKIP] Batcher health               .. no workdir configured (need rollup.json for batcher address)
 [PASS] Account funding (L2)         .. 0.500000 RBTC
 [PASS] Account funding (L1)         .. 1.200000 RBTC
+[PASS] Batcher funding (L1)         .. 0.150000 RBTC (0x92D35a12...)
+[WARN] Proposer funding (L1)        .. 0.005000 RBTC (low) (0x915e202E...)
 [FAIL] Transaction test             .. tx 0x1a2b3c... not included after 30s
 
-7 passed, 1 warning, 2 failed, 1 skipped
+7 passed, 2 warnings, 2 failed, 1 skipped
 ```
