@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"math/rand"
 	"net"
 	"net/http"
 	"strings"
@@ -35,7 +36,7 @@ type trafficAccount struct {
 	paused atomic.Bool // set when account runs out of funds; cleared after re-funding
 }
 
-// TrafficSimulator sends self-transfer L2 transactions at a configurable rate,
+// TrafficSimulator sends L2 transactions at a configurable rate,
 // measuring send-to-receipt latency. Uses a worker pool with multiple funded
 // accounts for realistic high-throughput traffic.
 type TrafficSimulator struct {
@@ -44,12 +45,13 @@ type TrafficSimulator struct {
 	metrics *MetricsStore
 	l2      *ethclient.Client
 
-	mu            sync.Mutex
-	running       bool
-	rate          float64 // txs per second
-	gasMultiplier float64   // multiplier applied to SuggestGasPrice (default 1.0)
-	txValue       *big.Int // per-tx send value (default 0 = self-transfer)
-	stopCh        chan struct{}
+	mu             sync.Mutex
+	running        bool
+	rate           float64  // txs per second
+	gasMultiplier  float64  // multiplier applied to SuggestGasPrice (default 1.0)
+	txValue        *big.Int // per-tx send value (default 0 = self-transfer)
+	onlyMonologues bool     // when true, always send to self; when false, send to random other account
+	stopCh         chan struct{}
 
 	// Underpriced error tracking: auto-pause when txpool is full.
 	consecutiveUnderpriced atomic.Int64
@@ -106,13 +108,14 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 	}
 
 	ts := &TrafficSimulator{
-		ctx:           ctx,
-		cfg:           cfg,
-		metrics:       metrics,
-		l2:            l2,
-		rate:          cfg.TrafficRate,
-		gasMultiplier: 1.0,
-		accounts:      []*trafficAccount{master},
+		ctx:            ctx,
+		cfg:            cfg,
+		metrics:        metrics,
+		l2:             l2,
+		rate:           cfg.TrafficRate,
+		gasMultiplier:  1.0,
+		onlyMonologues: cfg.OnlyMonologues,
+		accounts:       []*trafficAccount{master},
 	}
 	ts.targetAccounts.Store(int32(numAccounts))
 	ts.readyAccounts.Store(1) // master is always ready
@@ -182,6 +185,29 @@ func (ts *TrafficSimulator) SetTxValue(v *big.Int) {
 	} else {
 		ts.txValue = nil
 	}
+}
+
+// SetOnlyMonologues controls whether transactions are self-transfers (true)
+// or sent to random other accounts in the pool (false).
+func (ts *TrafficSimulator) SetOnlyMonologues(v bool) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	ts.onlyMonologues = v
+}
+
+// randomRecipient picks a random funded account address different from sender.
+// Falls back to the sender's own address if only one account is available.
+func (ts *TrafficSimulator) randomRecipient(sender *trafficAccount, accts []*trafficAccount) common.Address {
+	if len(accts) <= 1 {
+		return sender.addr
+	}
+	for attempts := 0; attempts < 3; attempts++ {
+		pick := accts[rand.Intn(len(accts))]
+		if pick.addr != sender.addr {
+			return pick.addr
+		}
+	}
+	return sender.addr
 }
 
 // getTxValue returns the current per-tx value under the lock.
@@ -325,8 +351,13 @@ func (ts *TrafficSimulator) loop() {
 		master.addr.Hex()[:10], master.nonce.Load(), gasPrice.String(), numWorkers,
 		ts.targetAccounts.Load())
 
-	// sendOneTx builds, signs, and sends one self-transfer transaction
-	// using the given account's key and per-account nonce.
+	// activeAcctsSnapshot holds a recent copy of funded accounts for cross-account sends.
+	var activeAcctsMu sync.RWMutex
+	var activeAcctsSnapshot []*trafficAccount
+
+	// sendOneTx builds, signs, and sends one transaction using the given
+	// account's key and per-account nonce. When onlyMonologues is false,
+	// transactions are sent to a random other account in the pool.
 	sendOneTx := func(acc *trafficAccount) {
 		n := acc.nonce.Add(1) - 1
 
@@ -338,7 +369,19 @@ func (ts *TrafficSimulator) loop() {
 		gp = ts.applyGasMultiplier(gp)
 
 		txVal := ts.getTxValue()
-		tx := types.NewTransaction(n, acc.addr, txVal, 21000, gp, nil)
+
+		ts.mu.Lock()
+		monologues := ts.onlyMonologues
+		ts.mu.Unlock()
+
+		recipient := acc.addr
+		if !monologues {
+			activeAcctsMu.RLock()
+			snap := activeAcctsSnapshot
+			activeAcctsMu.RUnlock()
+			recipient = ts.randomRecipient(acc, snap)
+		}
+		tx := types.NewTransaction(n, recipient, txVal, 21000, gp, nil)
 		signed, signErr := types.SignTx(tx, signer, acc.key)
 		if signErr != nil {
 			errCount.Add(1)
@@ -533,6 +576,11 @@ func (ts *TrafficSimulator) loop() {
 			if len(accts) == 0 {
 				continue
 			}
+
+			// Update snapshot for cross-account recipient selection.
+			activeAcctsMu.Lock()
+			activeAcctsSnapshot = accts
+			activeAcctsMu.Unlock()
 
 			accum += rate / ticksPerSec
 			batch := int(accum)

@@ -207,6 +207,8 @@ type MetricsStore struct {
 
 	TPS              *RingBuffer // Transactions per second (per L2 block)
 	L2TxCost         *RingBuffer // Average tx cost in RBTC (per L2 block)
+	L2TxCostMin      *RingBuffer // Min individual tx cost in RBTC (per L2 block)
+	L2TxCostMax      *RingBuffer // Max individual tx cost in RBTC (per L2 block)
 	L2TxSpeed        *RingBuffer // Tx send-to-receipt latency in seconds
 	L2TxCount        *RingBuffer // Number of user txs per L2 block
 	L1TxCount        *RingBuffer // Number of txs per L1 block
@@ -221,6 +223,8 @@ type MetricsStore struct {
 	// Per-metric peak/average summaries
 	sumTPS              MetricSummary
 	sumL2Cost           MetricSummary
+	sumL2CostMin        MetricSummary
+	sumL2CostMax        MetricSummary
 	sumL2Speed          MetricSummary
 	sumL2Count          MetricSummary
 	sumL1Count          MetricSummary
@@ -308,6 +312,8 @@ func NewMetricsStore(historySize int) *MetricsStore {
 	return &MetricsStore{
 		TPS:              NewRingBuffer(historySize),
 		L2TxCost:         NewRingBuffer(historySize),
+		L2TxCostMin:      NewRingBuffer(historySize),
+		L2TxCostMax:      NewRingBuffer(historySize),
 		L2TxSpeed:        NewRingBuffer(historySize),
 		L2TxCount:        NewRingBuffer(historySize),
 		L1TxCount:        NewRingBuffer(historySize),
@@ -599,6 +605,20 @@ func (m *MetricsStore) AddL2TxCost(t time.Time, costRBTC float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.L2TxCost, &m.sumL2Cost, "L2 Tx Cost", t, costRBTC)
+}
+
+// AddL2TxCostMin records the minimum individual tx cost in the latest block.
+func (m *MetricsStore) AddL2TxCostMin(t time.Time, costRBTC float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.L2TxCostMin, &m.sumL2CostMin, "L2 Tx Cost Min", t, costRBTC)
+}
+
+// AddL2TxCostMax records the maximum individual tx cost in the latest block.
+func (m *MetricsStore) AddL2TxCostMax(t time.Time, costRBTC float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.L2TxCostMax, &m.sumL2CostMax, "L2 Tx Cost Max", t, costRBTC)
 }
 
 // AddL2TxSpeed records a tx latency measurement.
@@ -1082,6 +1102,8 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 
 	vals["tps"] = lastVal(m.TPS)
 	vals["l2_tx_cost_rbtc"] = lastVal(m.L2TxCost)
+	vals["l2_tx_cost_min_rbtc"] = lastVal(m.L2TxCostMin)
+	vals["l2_tx_cost_max_rbtc"] = lastVal(m.L2TxCostMax)
 	vals["l2_tx_speed_s"] = lastVal(m.L2TxSpeed)
 	vals["l2_tx_count"] = lastVal(m.L2TxCount)
 	vals["l1_tx_count"] = lastVal(m.L1TxCount)

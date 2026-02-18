@@ -63,11 +63,15 @@ type Config struct {
 	TrafficRate        float64
 	TrafficWorkers     int // Number of concurrent traffic sender goroutines (default 64)
 	TrafficAccounts    int // Number of funded L2 sender accounts (default 1 = master only)
+	OnlyMonologues     bool   // When false, simple txs send to random other accounts instead of self
 	BridgeAmountRBTC   string
 	USDRIFTokenL1      string // L1 USDRIF token address (hex)
 	USDRIFTokenL2      string // L2 USDRIF token address (hex)
 	BridgeAmountUSDRIF string // Amount of USDRIF for bridge operations (e.g. "0.001")
 	BatcherMetricsURL  string // Optional batcher Prometheus metrics URL for compression ratio
+	ERC20TrafficToken  string // L2 ERC20 contract address for transfer traffic (hex)
+	ERC20TrafficRate   float64
+	ERC20TrafficValue  float64 // ERC20 transfer amount (in token units, e.g. 100)
 
 	Rollup  *RollupConfig
 	L1Addrs L1Contracts

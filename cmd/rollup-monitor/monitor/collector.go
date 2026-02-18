@@ -354,6 +354,7 @@ func (c *Collector) processL2Block(blockNum uint64) {
 	var withdrawCount int
 	var totalCost big.Int
 	var costCount int
+	var minCost, maxCost *big.Int
 
 	for _, tx := range block.Transactions() {
 		// Deposit txs (system txs from L1 -> L2)
@@ -380,6 +381,12 @@ func (c *Collector) processL2Block(blockNum uint64) {
 		if cost != nil {
 			totalCost.Add(&totalCost, cost)
 			costCount++
+			if minCost == nil || cost.Cmp(minCost) < 0 {
+				minCost = new(big.Int).Set(cost)
+			}
+			if maxCost == nil || cost.Cmp(maxCost) > 0 {
+				maxCost = new(big.Int).Set(cost)
+			}
 		}
 	}
 
@@ -394,13 +401,15 @@ func (c *Collector) processL2Block(blockNum uint64) {
 	// Tx count
 	c.metrics.AddL2TxCount(blockTime, float64(userTxCount))
 
-	// Tx cost (average for this block). Only push when we have actual cost data;
-	// pushing 0 for "no measurement" creates invisible chart lines since real
-	// costs (~0.00000002 RBTC) get dwarfed by the 0-to-max y-axis range.
+	// Tx cost (average, min, max for this block). Only push when we have actual
+	// cost data; pushing 0 for "no measurement" creates invisible chart lines
+	// since real costs (~0.00000002 RBTC) get dwarfed by the 0-to-max y-axis range.
 	if costCount > 0 {
 		avgCost := new(big.Int).Div(&totalCost, big.NewInt(int64(costCount)))
 		costRBTC := weiToFloat(avgCost)
 		c.metrics.AddL2TxCost(blockTime, costRBTC)
+		c.metrics.AddL2TxCostMin(blockTime, weiToFloat(minCost))
+		c.metrics.AddL2TxCostMax(blockTime, weiToFloat(maxCost))
 	}
 
 	// L2 Tx Speed: actual latency measurements are pushed by the traffic
