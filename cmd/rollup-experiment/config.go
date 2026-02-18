@@ -39,6 +39,8 @@ type SimulationConfig struct {
 	SimpleTx       SimpleTxTOML `toml:"simple_tx"`
 	DepositRBTC    BridgeTxTOML `toml:"deposit_rbtc"`
 	DepositERC20   BridgeTxTOML `toml:"deposit_erc20"`
+	WithdrawRBTC   BridgeTxTOML `toml:"withdraw_rbtc"`
+	WithdrawERC20  BridgeTxTOML `toml:"withdraw_erc20"`
 }
 
 // SimpleTxTOML defines simple transaction traffic parameters.
@@ -48,10 +50,11 @@ type SimpleTxTOML struct {
 	Value CurveValue `toml:"value"`
 }
 
-// BridgeTxTOML defines bridging transaction parameters.
-// Value supports the full curve syntax (constant, array, random, jitter).
+// BridgeTxTOML defines bridging transaction parameters (deposit or withdrawal).
+// Both rate and value support the full curve syntax (constant, array, random, jitter).
+// Rate is in operations/second (higher = more operations). 0 = disabled.
 type BridgeTxTOML struct {
-	Rate            string     `toml:"rate"`
+	Rate            CurveValue `toml:"rate"`
 	Value           CurveValue `toml:"value"`
 	ERC20ContractL1 string     `toml:"erc20_contract_l1"`
 	ERC20ContractL2 string     `toml:"erc20_contract_l2"`
@@ -78,6 +81,7 @@ type MeasurementConfig struct {
 	DepositCost      bool `toml:"deposit_cost"`
 	WithdrawalCost   bool `toml:"withdrawal_cost"`
 	CompressionRatio bool `toml:"compression_ratio"`
+	DataPerTx        bool `toml:"data_per_tx"`
 }
 
 // CurveValue is a TOML value that supports multiple forms:
@@ -270,9 +274,9 @@ type LengthMode int
 
 const (
 	LengthTime       LengthMode = iota // wall-clock duration
-	LengthDataPoints                    // number of CSV rows
-	LengthL1Blocks                      // number of L1 blocks
-	LengthL2Blocks                      // number of L2 blocks
+	LengthDataPoints                   // number of CSV rows
+	LengthL1Blocks                     // number of L1 blocks
+	LengthL2Blocks                     // number of L2 blocks
 )
 
 // ParsedLength is a parsed simulation length specification.
@@ -319,23 +323,6 @@ func ParseLength(s string) (ParsedLength, error) {
 		return ParsedLength{}, fmt.Errorf("length must be positive, got %v", d)
 	}
 	return ParsedLength{Mode: LengthTime, Duration: d}, nil
-}
-
-// ParseBridgeRate parses a bridge rate string.
-// "0" or "" means disabled. "30s" means one event every 30 seconds.
-func ParseBridgeRate(s string) (time.Duration, error) {
-	s = strings.TrimSpace(s)
-	if s == "" || s == "0" {
-		return 0, nil // disabled
-	}
-	d, err := time.ParseDuration(s)
-	if err != nil {
-		return 0, fmt.Errorf("invalid bridge rate %q: %w", s, err)
-	}
-	if d < 0 {
-		return 0, fmt.Errorf("bridge rate must be non-negative, got %v", d)
-	}
-	return d, nil
 }
 
 // BatcherRunConfig holds the resolved batcher knobs for a single experiment run.
@@ -492,14 +479,18 @@ type ResolvedSimConfig struct {
 	OnlyMonologues bool
 	SampleInterval time.Duration
 
-	TxRate               Curve
-	TxValue              Curve
-	DepositRBTCInterval  time.Duration
-	DepositRBTCValue     Curve
-	DepositERC20Interval time.Duration
-	DepositERC20Value    Curve
-	ERC20ContractL1      string
-	ERC20ContractL2      string
+	TxRate             Curve
+	TxValue            Curve
+	DepositRBTCRate    Curve
+	DepositRBTCValue   Curve
+	DepositERC20Rate   Curve
+	DepositERC20Value  Curve
+	WithdrawRBTCRate   Curve
+	WithdrawRBTCValue  Curve
+	WithdrawERC20Rate  Curve
+	WithdrawERC20Value Curve
+	ERC20ContractL1    string
+	ERC20ContractL2    string
 }
 
 // ResolveSimulation parses the simulation config into resolved form.
@@ -517,36 +508,57 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 	txRate := sim.SimpleTx.Rate.ToCurve()
 	txValue := sim.SimpleTx.Value.ToCurve()
 
-	depositRBTCInterval, err := ParseBridgeRate(sim.DepositRBTC.Rate)
-	if err != nil {
-		return nil, fmt.Errorf("simulation.deposit_rbtc.rate: %w", err)
-	}
+	depositRBTCRate := sim.DepositRBTC.Rate.ToCurve()
 	depositRBTCValue := sim.DepositRBTC.Value.ToCurve()
 	if len(sim.DepositRBTC.Value.Values) == 0 && !sim.DepositRBTC.Value.Random {
 		depositRBTCValue = NewConstantCurve(0.001)
 	}
 
-	depositERC20Interval, err := ParseBridgeRate(sim.DepositERC20.Rate)
-	if err != nil {
-		return nil, fmt.Errorf("simulation.deposit_erc20.rate: %w", err)
-	}
+	depositERC20Rate := sim.DepositERC20.Rate.ToCurve()
 	depositERC20Value := sim.DepositERC20.Value.ToCurve()
 	if len(sim.DepositERC20.Value.Values) == 0 && !sim.DepositERC20.Value.Random {
 		depositERC20Value = NewConstantCurve(0.001)
 	}
 
+	withdrawRBTCRate := sim.WithdrawRBTC.Rate.ToCurve()
+	withdrawRBTCValue := sim.WithdrawRBTC.Value.ToCurve()
+	if len(sim.WithdrawRBTC.Value.Values) == 0 && !sim.WithdrawRBTC.Value.Random {
+		withdrawRBTCValue = NewConstantCurve(0.001)
+	}
+
+	withdrawERC20Rate := sim.WithdrawERC20.Rate.ToCurve()
+	withdrawERC20Value := sim.WithdrawERC20.Value.ToCurve()
+	if len(sim.WithdrawERC20.Value.Values) == 0 && !sim.WithdrawERC20.Value.Random {
+		withdrawERC20Value = NewConstantCurve(0.001)
+	}
+
+	// ERC20 contract addresses: withdrawal sections can also specify contracts;
+	// prefer deposit section addresses, fall back to withdrawal section.
+	erc20L1 := sim.DepositERC20.ERC20ContractL1
+	if erc20L1 == "" {
+		erc20L1 = sim.WithdrawERC20.ERC20ContractL1
+	}
+	erc20L2 := sim.DepositERC20.ERC20ContractL2
+	if erc20L2 == "" {
+		erc20L2 = sim.WithdrawERC20.ERC20ContractL2
+	}
+
 	return &ResolvedSimConfig{
-		Length:               length,
-		Accounts:             sim.Accounts,
-		OnlyMonologues:       sim.OnlyMonologues,
-		SampleInterval:       sampleInterval,
-		TxRate:               txRate,
-		TxValue:              txValue,
-		DepositRBTCInterval:  depositRBTCInterval,
-		DepositRBTCValue:     depositRBTCValue,
-		DepositERC20Interval: depositERC20Interval,
-		DepositERC20Value:    depositERC20Value,
-		ERC20ContractL1:      sim.DepositERC20.ERC20ContractL1,
-		ERC20ContractL2:      sim.DepositERC20.ERC20ContractL2,
+		Length:             length,
+		Accounts:           sim.Accounts,
+		OnlyMonologues:     sim.OnlyMonologues,
+		SampleInterval:     sampleInterval,
+		TxRate:             txRate,
+		TxValue:            txValue,
+		DepositRBTCRate:    depositRBTCRate,
+		DepositRBTCValue:   depositRBTCValue,
+		DepositERC20Rate:   depositERC20Rate,
+		DepositERC20Value:  depositERC20Value,
+		WithdrawRBTCRate:   withdrawRBTCRate,
+		WithdrawRBTCValue:  withdrawRBTCValue,
+		WithdrawERC20Rate:  withdrawERC20Rate,
+		WithdrawERC20Value: withdrawERC20Value,
+		ERC20ContractL1:    erc20L1,
+		ERC20ContractL2:    erc20L2,
 	}, nil
 }

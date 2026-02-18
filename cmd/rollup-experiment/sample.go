@@ -9,19 +9,23 @@ import (
 
 // SampleKnobs holds the simulation input values (knobs) for a single CSV sample.
 // These are either fixed per-run (batcher config, accounts) or dynamic per-tick
-// (tx_rate, tx_value, deposit values).
+// (tx_rate, tx_value, deposit/withdraw values).
 type SampleKnobs struct {
-	TxRate                float64
-	TxValue               float64
-	Accounts              int
-	DepositRBTCRateS      float64
-	DepositRBTCValue      float64
-	DepositERC20RateS     float64
-	DepositERC20Value     float64
-	MaxL1TxSize           uint64
-	MaxChannelDuration    uint64
-	MaxBlocksPerSpanBatch uint64
-	MaxPendingTx          uint64
+	TxRate                 float64
+	TxValue                float64
+	Accounts               int
+	DepositRBTCRateS       float64
+	DepositRBTCValue       float64
+	DepositERC20RateS      float64
+	DepositERC20Value      float64
+	WithdrawRBTCRateS      float64
+	WithdrawRBTCValue      float64
+	WithdrawERC20RateS     float64
+	WithdrawERC20Value     float64
+	MaxL1TxSize            uint64
+	MaxChannelDuration     uint64
+	MaxBlocksPerSpanBatch  uint64
+	MaxPendingTx           uint64
 }
 
 // SampleMeasurements holds the observed output values from the metrics store.
@@ -51,6 +55,9 @@ type SampleMeasurements struct {
 type DerivedMetrics struct {
 	AmortizedL1CostPerL2Tx float64
 	TotalTxCostRBTC        float64
+	CompressedDataPerTxKB  float64
+	RawDataPerTxKB         float64
+	NormalizedTPS          float64
 }
 
 // ExperimentSample represents a single row of experiment CSV data,
@@ -78,6 +85,10 @@ func ExperimentSampleCSVHeader() []string {
 		"deposit_rbtc_value",
 		"deposit_erc20_rate_s",
 		"deposit_erc20_value",
+		"withdraw_rbtc_rate_s",
+		"withdraw_rbtc_value",
+		"withdraw_erc20_rate_s",
+		"withdraw_erc20_value",
 		"max_l1_tx_size",
 		"max_channel_duration",
 		"max_blocks_per_span_batch",
@@ -106,6 +117,9 @@ func ExperimentSampleCSVHeader() []string {
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
+		"compressed_data_per_tx_kb",
+		"raw_data_per_tx_kb",
+		"normalized_tps",
 	}
 }
 
@@ -118,10 +132,14 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.2f", s.Knobs.TxRate),
 		rbtcStr(s.Knobs.TxValue),
 		strconv.Itoa(s.Knobs.Accounts),
-		fmt.Sprintf("%.0f", s.Knobs.DepositRBTCRateS),
+		fmt.Sprintf("%.4f", s.Knobs.DepositRBTCRateS),
 		rbtcStr(s.Knobs.DepositRBTCValue),
-		fmt.Sprintf("%.0f", s.Knobs.DepositERC20RateS),
+		fmt.Sprintf("%.4f", s.Knobs.DepositERC20RateS),
 		rbtcStr(s.Knobs.DepositERC20Value),
+		fmt.Sprintf("%.4f", s.Knobs.WithdrawRBTCRateS),
+		rbtcStr(s.Knobs.WithdrawRBTCValue),
+		fmt.Sprintf("%.4f", s.Knobs.WithdrawERC20RateS),
+		rbtcStr(s.Knobs.WithdrawERC20Value),
 		strconv.FormatUint(s.Knobs.MaxL1TxSize, 10),
 		strconv.FormatUint(s.Knobs.MaxChannelDuration, 10),
 		strconv.FormatUint(s.Knobs.MaxBlocksPerSpanBatch, 10),
@@ -150,6 +168,9 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
+		fmt.Sprintf("%.6f", s.Derived.CompressedDataPerTxKB),
+		fmt.Sprintf("%.6f", s.Derived.RawDataPerTxKB),
+		fmt.Sprintf("%.6f", s.Derived.NormalizedTPS),
 	}
 }
 
@@ -217,17 +238,21 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 	}
 
 	s.Knobs = SampleKnobs{
-		TxRate:                getFloat("tx_rate"),
-		TxValue:               getFloat("tx_value"),
-		Accounts:              getInt("accounts"),
-		DepositRBTCRateS:      getFloat("deposit_rbtc_rate_s"),
-		DepositRBTCValue:      getFloat("deposit_rbtc_value"),
-		DepositERC20RateS:     getFloat("deposit_erc20_rate_s"),
-		DepositERC20Value:     getFloat("deposit_erc20_value"),
-		MaxL1TxSize:           getUint("max_l1_tx_size"),
-		MaxChannelDuration:    getUint("max_channel_duration"),
-		MaxBlocksPerSpanBatch: getUint("max_blocks_per_span_batch"),
-		MaxPendingTx:          getUint("max_pending_tx"),
+		TxRate:                 getFloat("tx_rate"),
+		TxValue:                getFloat("tx_value"),
+		Accounts:               getInt("accounts"),
+		DepositRBTCRateS:       getFloat("deposit_rbtc_rate_s"),
+		DepositRBTCValue:       getFloat("deposit_rbtc_value"),
+		DepositERC20RateS:      getFloat("deposit_erc20_rate_s"),
+		DepositERC20Value:      getFloat("deposit_erc20_value"),
+		WithdrawRBTCRateS:      getFloat("withdraw_rbtc_rate_s"),
+		WithdrawRBTCValue:      getFloat("withdraw_rbtc_value"),
+		WithdrawERC20RateS:     getFloat("withdraw_erc20_rate_s"),
+		WithdrawERC20Value:     getFloat("withdraw_erc20_value"),
+		MaxL1TxSize:            getUint("max_l1_tx_size"),
+		MaxChannelDuration:     getUint("max_channel_duration"),
+		MaxBlocksPerSpanBatch:  getUint("max_blocks_per_span_batch"),
+		MaxPendingTx:           getUint("max_pending_tx"),
 	}
 
 	s.Measurements = SampleMeasurements{
@@ -255,6 +280,9 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 	s.Derived = DerivedMetrics{
 		AmortizedL1CostPerL2Tx: getFloat("amortized_l1_cost_per_l2_tx"),
 		TotalTxCostRBTC:        getFloat("total_tx_cost_rbtc"),
+		CompressedDataPerTxKB:  getFloat("compressed_data_per_tx_kb"),
+		RawDataPerTxKB:         getFloat("raw_data_per_tx_kb"),
+		NormalizedTPS:          getFloat("normalized_tps"),
 	}
 
 	return nil
@@ -308,6 +336,12 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return s.Derived.AmortizedL1CostPerL2Tx
 	case "total_tx_cost_rbtc":
 		return s.Derived.TotalTxCostRBTC
+	case "compressed_data_per_tx_kb":
+		return s.Derived.CompressedDataPerTxKB
+	case "raw_data_per_tx_kb":
+		return s.Derived.RawDataPerTxKB
+	case "normalized_tps":
+		return s.Derived.NormalizedTPS
 	default:
 		return 0
 	}

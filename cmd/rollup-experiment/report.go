@@ -99,7 +99,7 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 	fmt.Fprintf(w, "\n")
 
 	metricKeys := []string{
-		"tps", "l2_tx_cost_rbtc", "l2_tx_count",
+		"tps", "normalized_tps", "l2_tx_cost_rbtc", "l2_tx_count",
 		"batcher_post_cost_rbtc", "batcher_data_size_bytes", "compression_ratio",
 		"total_l2_txs", "total_deposits", "total_withdrawals",
 		"safe_head_lag",
@@ -168,9 +168,10 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 	data := records[1:]
 
 	metricsOfInterest := []string{
-		"tps", "l2_tx_cost_rbtc", "l2_tx_speed_s", "l2_tx_count",
+		"tps", "normalized_tps", "l2_tx_cost_rbtc", "l2_tx_speed_s", "l2_tx_count",
 		"posting_freq_s", "batcher_post_cost_rbtc", "batcher_data_size_bytes",
 		"compression_ratio", "amortized_l1_cost_per_l2_tx", "total_tx_cost_rbtc",
+		"compressed_data_per_tx_kb", "raw_data_per_tx_kb",
 	}
 
 	// Aggregate stats

@@ -121,9 +121,13 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 
-	// Initialize L1 sender for bridging operations
+	// Initialize L1 sender for bridging operations (deposits and withdrawals).
 	var l1Sender *monitor.L1Sender
-	if monCfg.PrivateKey != "" && (r.sim.DepositRBTCInterval > 0 || r.sim.DepositERC20Interval > 0) {
+	needsBridge := func(c Curve) bool {
+		return c.Start() > 0 || c.IsRandom() || !c.IsConstant()
+	}
+	if monCfg.PrivateKey != "" && (needsBridge(r.sim.DepositRBTCRate) || needsBridge(r.sim.DepositERC20Rate) ||
+		needsBridge(r.sim.WithdrawRBTCRate) || needsBridge(r.sim.WithdrawERC20Rate)) {
 		ls, err := monitor.NewL1Sender(ctx, monCfg, metrics)
 		if err != nil {
 			r.logger.Warn("L1 sender init failed, bridging will be disabled", "err", err)
@@ -132,10 +136,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 
-	// Amortized L1 cost tracking
+	// Data-per-tx tracking
 	var (
-		cumulBatcherCost float64
-		cumulL2Txs       float64
+		cumulBatcherDataBytes float64
+		lastBatcherDataSize   float64 // deduplicate repeated last-value reads
 	)
 
 	// Start timing
@@ -143,16 +147,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	sampleTicker := time.NewTicker(r.sim.SampleInterval)
 	defer sampleTicker.Stop()
 
-	// Bridge deposit tickers (nil if disabled)
-	var depositRBTCTicker, depositERC20Ticker *time.Ticker
-	if r.sim.DepositRBTCInterval > 0 {
-		depositRBTCTicker = time.NewTicker(r.sim.DepositRBTCInterval)
-		defer depositRBTCTicker.Stop()
-	}
-	if r.sim.DepositERC20Interval > 0 {
-		depositERC20Ticker = time.NewTicker(r.sim.DepositERC20Interval)
-		defer depositERC20Ticker.Stop()
-	}
+	// Accumulators for dynamic bridge scheduling.
+	// Each tick, we accumulate rate * tickDuration and fire an operation when >= 1.0.
+	var depositRBTCAccum, depositERC20Accum float64
+	var withdrawRBTCAccum, withdrawERC20Accum float64
 
 	// Start initial traffic rate
 	initialRate := r.sim.TxRate.Start()
@@ -203,13 +201,69 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				traffic.SetTxValue(rbtcToWei(currentTxValue))
 			}
 
-			// Evaluate bridge value curves and apply to L1 sender
+			// Evaluate bridge rate and value curves (deposits)
+			currentDepositRBTCRate := r.sim.DepositRBTCRate.AtTime(elapsed, effectiveDuration)
+			currentDepositERC20Rate := r.sim.DepositERC20Rate.AtTime(elapsed, effectiveDuration)
 			currentDepositRBTCValue := r.sim.DepositRBTCValue.AtTime(elapsed, effectiveDuration)
 			currentDepositERC20Value := r.sim.DepositERC20Value.AtTime(elapsed, effectiveDuration)
-			if l1Sender != nil {
+
+			// Evaluate bridge rate and value curves (withdrawals)
+			currentWithdrawRBTCRate := r.sim.WithdrawRBTCRate.AtTime(elapsed, effectiveDuration)
+			currentWithdrawERC20Rate := r.sim.WithdrawERC20Rate.AtTime(elapsed, effectiveDuration)
+			currentWithdrawRBTCValue := r.sim.WithdrawRBTCValue.AtTime(elapsed, effectiveDuration)
+			currentWithdrawERC20Value := r.sim.WithdrawERC20Value.AtTime(elapsed, effectiveDuration)
+
+			// Dynamic deposit scheduling via accumulator.
+			// Each tick accumulates rate * tickDuration; fire operation when >= 1.0.
+			tickSeconds := r.sim.SampleInterval.Seconds()
+			if l1Sender != nil && currentDepositRBTCRate > 0 {
 				l1Sender.SetBridgeAmountRBTC(rbtcStr(currentDepositRBTCValue))
+				depositRBTCAccum += currentDepositRBTCRate * tickSeconds
+				for depositRBTCAccum >= 1.0 {
+					depositRBTCAccum -= 1.0
+					go func() {
+						r.logger.Info("Triggering RBTC deposit", "rate", currentDepositRBTCRate)
+						l1Sender.Deposit()
+					}()
+				}
+			}
+			if l1Sender != nil && currentDepositERC20Rate > 0 {
 				if currentDepositERC20Value > 0 {
 					l1Sender.SetBridgeAmountUSDRIF(rbtcStr(currentDepositERC20Value))
+				}
+				depositERC20Accum += currentDepositERC20Rate * tickSeconds
+				for depositERC20Accum >= 1.0 {
+					depositERC20Accum -= 1.0
+					go func() {
+						r.logger.Info("Triggering ERC20 deposit", "rate", currentDepositERC20Rate)
+						l1Sender.DepositUSDRIF()
+					}()
+				}
+			}
+
+			// Dynamic withdrawal scheduling via accumulator.
+			if l1Sender != nil && currentWithdrawRBTCRate > 0 {
+				l1Sender.SetBridgeAmountRBTC(rbtcStr(currentWithdrawRBTCValue))
+				withdrawRBTCAccum += currentWithdrawRBTCRate * tickSeconds
+				for withdrawRBTCAccum >= 1.0 {
+					withdrawRBTCAccum -= 1.0
+					go func() {
+						r.logger.Info("Triggering RBTC withdrawal", "rate", currentWithdrawRBTCRate)
+						l1Sender.Withdraw()
+					}()
+				}
+			}
+			if l1Sender != nil && currentWithdrawERC20Rate > 0 {
+				if currentWithdrawERC20Value > 0 {
+					l1Sender.SetBridgeAmountUSDRIF(rbtcStr(currentWithdrawERC20Value))
+				}
+				withdrawERC20Accum += currentWithdrawERC20Rate * tickSeconds
+				for withdrawERC20Accum >= 1.0 {
+					withdrawERC20Accum -= 1.0
+					go func() {
+						r.logger.Info("Triggering ERC20 withdrawal", "rate", currentWithdrawERC20Rate)
+						l1Sender.WithdrawUSDRIF()
+					}()
 				}
 			}
 
@@ -224,18 +278,40 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				startL2Block = uint64(mv["latest_l2_block"])
 			}
 
-			// Compute amortized L1 cost per L2 tx
-			batcherCost := mv["batcher_post_cost_rbtc"]
-			l2TxCount := mv["l2_tx_count"]
-			if batcherCost > 0 {
-				cumulBatcherCost += batcherCost
-			}
-			if l2TxCount > 0 {
-				cumulL2Txs += l2TxCount
-			}
+			// Compute amortized L1 cost per L2 tx using cumulative counters
+			// maintained by the MetricsStore (incremented exactly once per
+			// batcher post / L2 block, avoiding the double-counting that
+			// occurs when sampling "last known" values every tick).
+			totalBatcherCost := mv["total_batcher_cost_rbtc"]
+			totalL2Txs := mv["total_l2_txs"]
 			amortizedL1Cost := float64(0)
-			if cumulL2Txs > 0 {
-				amortizedL1Cost = cumulBatcherCost / cumulL2Txs
+			if totalL2Txs > 0 && totalBatcherCost > 0 {
+				amortizedL1Cost = totalBatcherCost / totalL2Txs
+			}
+
+			// Track cumulative batcher data bytes (compressed L1 calldata).
+			// batcher_data_size_bytes reports the last batcher post size;
+			// only accumulate when it changes to avoid double-counting.
+			batcherDataSize := mv["batcher_data_size_bytes"]
+			if batcherDataSize > 0 && batcherDataSize != lastBatcherDataSize {
+				cumulBatcherDataBytes += batcherDataSize
+				lastBatcherDataSize = batcherDataSize
+			}
+
+			// Compute amortized compressed/raw data per L2 tx in KB
+			compressionRatio := mv["compression_ratio"]
+			var compressedPerTxKB, rawPerTxKB float64
+			if totalL2Txs > 0 && cumulBatcherDataBytes > 0 {
+				compressedPerTxKB = (cumulBatcherDataBytes / totalL2Txs) / 1024.0
+				if compressionRatio > 0 {
+					rawPerTxKB = compressedPerTxKB / compressionRatio
+				}
+			}
+
+			// Compute normalized TPS (throughput efficiency ratio)
+			normalizedTPS := 0.0
+			if currentRate > 0 {
+				normalizedTPS = mv["tps"] / currentRate
 			}
 
 			// Build experiment sample
@@ -247,10 +323,14 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					TxRate:                currentRate,
 					TxValue:               currentTxValue,
 					Accounts:              r.sim.Accounts,
-					DepositRBTCRateS:      r.sim.DepositRBTCInterval.Seconds(),
+					DepositRBTCRateS:      currentDepositRBTCRate,
 					DepositRBTCValue:      currentDepositRBTCValue,
-					DepositERC20RateS:     r.sim.DepositERC20Interval.Seconds(),
+					DepositERC20RateS:     currentDepositERC20Rate,
 					DepositERC20Value:     currentDepositERC20Value,
+					WithdrawRBTCRateS:     currentWithdrawRBTCRate,
+					WithdrawRBTCValue:     currentWithdrawRBTCValue,
+					WithdrawERC20RateS:    currentWithdrawERC20Rate,
+					WithdrawERC20Value:    currentWithdrawERC20Value,
 					MaxL1TxSize:           r.batcher.MaxL1TxSize,
 					MaxChannelDuration:    r.batcher.MaxChannelDuration,
 					MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
@@ -259,6 +339,9 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				Derived: DerivedMetrics{
 					AmortizedL1CostPerL2Tx: amortizedL1Cost,
 					TotalTxCostRBTC:        mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
+					CompressedDataPerTxKB:  compressedPerTxKB,
+					RawDataPerTxKB:         rawPerTxKB,
+					NormalizedTPS:          normalizedTPS,
 				},
 			}
 			sample.FromMetricValues(mv)
@@ -292,27 +375,6 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 		}
 
-		// Handle bridge deposit tickers (non-blocking)
-		if depositRBTCTicker != nil && l1Sender != nil {
-			select {
-			case <-depositRBTCTicker.C:
-				go func() {
-					r.logger.Info("Triggering RBTC deposit")
-					l1Sender.Deposit()
-				}()
-			default:
-			}
-		}
-		if depositERC20Ticker != nil && l1Sender != nil {
-			select {
-			case <-depositERC20Ticker.C:
-				go func() {
-					r.logger.Info("Triggering ERC20 deposit")
-					l1Sender.DepositUSDRIF()
-				}()
-			default:
-			}
-		}
 	}
 
 done:
@@ -363,15 +425,15 @@ func (r *Runner) buildMonitorConfig() *monitor.Config {
 	pk := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(r.target.PrivateKey), "0x"))
 
 	cfg := &monitor.Config{
-		L1RPC:            r.target.L1RPC,
-		L2RPC:            r.target.L2RPC,
-		NodeRPC:          r.target.NodeRPC,
-		WorkDir:          r.target.WorkDir,
-		PrivateKey:       pk,
-		PollInterval:     r.sim.SampleInterval,
-		HistorySize:      10000,
-		TrafficWorkers:   64,
-		TrafficAccounts:  r.sim.Accounts,
+		L1RPC:             r.target.L1RPC,
+		L2RPC:             r.target.L2RPC,
+		NodeRPC:           r.target.NodeRPC,
+		WorkDir:           r.target.WorkDir,
+		PrivateKey:        pk,
+		PollInterval:      r.sim.SampleInterval,
+		HistorySize:       10000,
+		TrafficWorkers:    64,
+		TrafficAccounts:   r.sim.Accounts,
 		BridgeAmountRBTC:  rbtcStr(r.sim.DepositRBTCValue.Start()),
 		BatcherMetricsURL: "http://127.0.0.1:7300/metrics",
 	}
