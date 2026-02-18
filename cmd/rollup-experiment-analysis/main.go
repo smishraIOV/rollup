@@ -218,6 +218,50 @@ func saDataYRange(data []monitor.TimeValue) (float64, float64) {
 	return mn, mx
 }
 
+func saDataRange(data []monitor.TimeValue) (minY, maxY float64, earliest, latest time.Time) {
+	if len(data) == 0 {
+		return
+	}
+	minY, maxY = data[0].Value, data[0].Value
+	earliest, latest = data[0].Time, data[0].Time
+	for _, tv := range data[1:] {
+		if tv.Value < minY {
+			minY = tv.Value
+		}
+		if tv.Value > maxY {
+			maxY = tv.Value
+		}
+		if tv.Time.Before(earliest) {
+			earliest = tv.Time
+		}
+		if tv.Time.After(latest) {
+			latest = tv.Time
+		}
+	}
+	return
+}
+
+// saAnalysisEpoch is the fixed reference origin for elapsed-time charts.
+var saAnalysisEpoch = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func saElapsedTimeFormatter() func(int, float64) string {
+	return func(_ int, v float64) string {
+		t := time.Unix(int64(v), 0).UTC()
+		elapsed := t.Sub(saAnalysisEpoch)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		totalSecs := int(elapsed.Seconds())
+		h := totalSecs / 3600
+		m := (totalSecs % 3600) / 60
+		s := totalSecs % 60
+		if h > 0 {
+			return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+		}
+		return fmt.Sprintf("%d:%02d", m, s)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // CSV Watcher (standalone -- reads experiment CSVs directly)
 // ---------------------------------------------------------------------------
@@ -381,15 +425,10 @@ func (w *standaloneWatcher) readNewRows(path string) {
 			continue
 		}
 
-		// Parse timestamp
-		var t time.Time
-		if tsIdx, ok := colIdx["timestamp"]; ok && tsIdx < len(rowCopy) {
-			ts := strings.TrimSpace(rowCopy[tsIdx])
-			t, _ = time.ParseInLocation("2006-01-02T15:04:05.000Z", ts, time.Local)
-		}
-		if t.IsZero() {
-			t = time.Now()
-		}
+		// Remap timestamp to elapsed time from run start so multiple
+		// runs overlay on the same time axis for visual comparison.
+		tSeconds := getFloat(rowCopy, "t_seconds")
+		t := saAnalysisEpoch.Add(time.Duration(tSeconds * float64(time.Second)))
 
 		values := map[string]float64{
 			"tps":                     getFloat(rowCopy, "tps"),
@@ -511,12 +550,11 @@ func newStandaloneModel(w *standaloneWatcher, dir string, poll time.Duration) st
 
 func (m *standaloneModel) initCharts(w, h int) {
 	cw, ch := m.chartSize(w, h)
-	now := time.Now()
 
 	for i, def := range saChartDefs {
 		opts := []timeserieslinechart.Option{
-			timeserieslinechart.WithXLabelFormatter(timeserieslinechart.HourTimeLabelFormatter()),
-			timeserieslinechart.WithTimeRange(now.Add(-5*time.Minute), now),
+			timeserieslinechart.WithXLabelFormatter(saElapsedTimeFormatter()),
+			timeserieslinechart.WithTimeRange(saAnalysisEpoch, saAnalysisEpoch.Add(saDefaultTimeWin)),
 			timeserieslinechart.WithXYSteps(3, 2),
 		}
 		if def.unit != "" {
@@ -724,15 +762,19 @@ func (m *standaloneModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, 
 }
 
 func (m *standaloneModel) applyChartZoom(chart *timeserieslinechart.Model, scale saChartScale, data []monitor.TimeValue) {
-	now := time.Now()
-	earliest := now.Add(-scale.timeWin)
-	if len(data) > 0 && data[0].Time.Before(earliest) {
-		earliest = data[0].Time
-	}
-	chart.SetTimeRange(earliest, now)
-	chart.SetViewTimeRange(now.Add(-scale.timeWin), now)
+	minY, maxY, dataEarliest, dataLatest := saDataRange(data)
 
-	minY, maxY := saDataYRange(data)
+	latest := dataLatest
+	if latest.IsZero() {
+		latest = saAnalysisEpoch.Add(scale.timeWin)
+	}
+	earliest := latest.Add(-scale.timeWin)
+	if !dataEarliest.IsZero() && dataEarliest.Before(earliest) {
+		earliest = dataEarliest
+	}
+	chart.SetTimeRange(earliest, latest)
+	chart.SetViewTimeRange(latest.Add(-scale.timeWin), latest)
+
 	if len(data) == 0 {
 		return
 	}

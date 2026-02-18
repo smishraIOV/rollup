@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/csv"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,7 +44,111 @@ var (
 				Foreground(lipgloss.Color("99"))
 	anAvgStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	anPeakStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("220"))
+
+	anLogBorderStyle = lipgloss.NewStyle().
+				Border(lipgloss.RoundedBorder()).
+				BorderForeground(lipgloss.Color("240")).
+				Padding(0, 1)
+	anLogLabelStyle = lipgloss.NewStyle().
+			Bold(true).
+			Foreground(lipgloss.Color("214"))
+	anLogTimeStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("241"))
+	anLogMsgStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("252"))
+	anLogErrorStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("196"))
 )
+
+// anLogLines is the number of visible log entries in the Action Log panel.
+const anLogLines = 3
+
+// ---------------------------------------------------------------------------
+// experimentLog -- concurrent-safe log buffer for the TUI action log
+// ---------------------------------------------------------------------------
+
+type experimentLog struct {
+	mu      sync.RWMutex
+	entries []monitor.LogEntry
+	cap     int
+}
+
+func newExperimentLog(cap int) *experimentLog {
+	return &experimentLog{cap: cap}
+}
+
+func (l *experimentLog) Add(msg string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = append(l.entries, monitor.LogEntry{Time: time.Now(), Message: msg})
+	if len(l.entries) > l.cap {
+		l.entries = l.entries[len(l.entries)-l.cap:]
+	}
+}
+
+func (l *experimentLog) Entries() []monitor.LogEntry {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := make([]monitor.LogEntry, len(l.entries))
+	copy(out, l.entries)
+	return out
+}
+
+// tuiLogHandler implements slog.Handler, routing log records to the TUI action log.
+type tuiLogHandler struct {
+	log   *experimentLog
+	level slog.Level
+}
+
+func newTUILogHandler(log *experimentLog, level slog.Level) *tuiLogHandler {
+	return &tuiLogHandler{log: log, level: level}
+}
+
+func (h *tuiLogHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level >= h.level
+}
+
+func (h *tuiLogHandler) Handle(_ context.Context, r slog.Record) error {
+	var sb strings.Builder
+	sb.WriteString(r.Message)
+	r.Attrs(func(a slog.Attr) bool {
+		sb.WriteString(" ")
+		sb.WriteString(a.Key)
+		sb.WriteString("=")
+		sb.WriteString(a.Value.String())
+		return true
+	})
+	h.log.Add(sb.String())
+	return nil
+}
+
+func (h *tuiLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *tuiLogHandler) WithGroup(_ string) slog.Handler      { return h }
+
+// analysisEpoch is a fixed reference time used as the origin for elapsed-time
+// charts. All runs' timestamps are remapped so that t=0 corresponds to this
+// epoch, allowing multiple runs to overlay on the same time axis.
+var analysisEpoch = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// anElapsedTimeFormatter returns an X-axis label formatter that displays
+// elapsed time (M:SS or H:MM:SS) relative to analysisEpoch.
+func anElapsedTimeFormatter() func(int, float64) string {
+	return func(_ int, v float64) string {
+		t := time.Unix(int64(v), 0).UTC()
+		elapsed := t.Sub(analysisEpoch)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		totalSecs := int(elapsed.Seconds())
+		h := totalSecs / 3600
+		m := (totalSecs % 3600) / 60
+		s := totalSecs % 60
+		if h > 0 {
+			return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+		}
+		return fmt.Sprintf("%d:%02d", m, s)
+	}
+}
 
 // Per-run colors for chart datasets.
 var runColors = []lipgloss.Style{
@@ -166,6 +272,30 @@ func anDataYRange(data []monitor.TimeValue) (float64, float64) {
 		}
 	}
 	return minY, maxY
+}
+
+// anDataRange returns the Y-value range and the time range across all data points.
+func anDataRange(data []monitor.TimeValue) (minY, maxY float64, earliest, latest time.Time) {
+	if len(data) == 0 {
+		return
+	}
+	minY, maxY = data[0].Value, data[0].Value
+	earliest, latest = data[0].Time, data[0].Time
+	for _, tv := range data[1:] {
+		if tv.Value < minY {
+			minY = tv.Value
+		}
+		if tv.Value > maxY {
+			maxY = tv.Value
+		}
+		if tv.Time.Before(earliest) {
+			earliest = tv.Time
+		}
+		if tv.Time.After(latest) {
+			latest = tv.Time
+		}
+	}
+	return
 }
 
 // ---------------------------------------------------------------------------
@@ -364,8 +494,12 @@ func (w *CSVWatcher) ingestSample(sample ExperimentSample) {
 		sort.Ints(w.runIDs)
 	}
 
+	// Remap timestamp to elapsed time from run start so multiple runs
+	// overlay on the same time axis, making differences easy to spot.
+	remappedTime := analysisEpoch.Add(time.Duration(sample.TSeconds * float64(time.Second)))
+
 	values := sampleToMetricMap(sample)
-	store.IngestExperimentSample(sample.Timestamp, values)
+	store.IngestExperimentSample(remappedTime, values)
 	w.totalRows++
 }
 
@@ -478,10 +612,19 @@ type AnalysisModel struct {
 
 	// Start time for elapsed display
 	startTime time.Time
+
+	// Action log
+	actionLog       *experimentLog
+	logScrollOffset int
+
+	// Overlay state
+	showLogOverlay   bool
+	logOverlayOffset int
+	showHelp         bool
 }
 
 // NewAnalysisModel creates the analysis TUI model.
-func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duration) AnalysisModel {
+func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog) AnalysisModel {
 	m := AnalysisModel{
 		watcher:      watcher,
 		dir:          dir,
@@ -489,6 +632,7 @@ func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duratio
 		height:       40,
 		pollInterval: pollInterval,
 		startTime:    time.Now(),
+		actionLog:    actionLog,
 	}
 	for i := range m.chartScales {
 		m.chartScales[i] = anChartScale{yZoom: 1.0, timeWin: anDefaultTimeWindow}
@@ -499,12 +643,11 @@ func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duratio
 
 func (m *AnalysisModel) initCharts(w, h int) {
 	cw, ch := m.chartSize(w, h)
-	now := time.Now()
 
 	for i, panel := range analysisPanels {
 		opts := []timeserieslinechart.Option{
-			timeserieslinechart.WithXLabelFormatter(timeserieslinechart.HourTimeLabelFormatter()),
-			timeserieslinechart.WithTimeRange(now.Add(-5*time.Minute), now),
+			timeserieslinechart.WithXLabelFormatter(anElapsedTimeFormatter()),
+			timeserieslinechart.WithTimeRange(analysisEpoch, analysisEpoch.Add(anDefaultTimeWindow)),
 			timeserieslinechart.WithXYSteps(3, 2),
 		}
 		if panel.unit != "" {
@@ -525,8 +668,8 @@ func (m *AnalysisModel) chartSize(termW, termH int) (int, int) {
 		chartW = 20
 	}
 
-	// header (2) + chartRows*(chartH+3) + summary (3) + footer (1)
-	overhead := chartRows*3 + 9
+	// header (2) + chartRows*(chartH + 3 border/title) + log panel (anLogLines+3) + footer (1)
+	overhead := chartRows*3 + anLogLines + 6
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -554,38 +697,109 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tea.KeyMsg:
+		// Overlay-specific key handling
+		if m.showHelp {
+			switch msg.String() {
+			case "?", "esc", "q":
+				m.showHelp = false
+			}
+			return m, nil
+		}
+		if m.showLogOverlay {
+			switch msg.String() {
+			case "l", "esc", "q":
+				m.showLogOverlay = false
+			case "j", "down":
+				if m.logOverlayOffset > 0 {
+					m.logOverlayOffset--
+				}
+			case "k", "up":
+				m.logOverlayOffset++
+			case "pgdown":
+				m.logOverlayOffset -= 10
+				if m.logOverlayOffset < 0 {
+					m.logOverlayOffset = 0
+				}
+			case "pgup":
+				m.logOverlayOffset += 10
+			case "g":
+				if m.actionLog != nil {
+					m.logOverlayOffset = len(m.actionLog.Entries()) - 1
+				}
+			case "G":
+				m.logOverlayOffset = 0
+			}
+			return m, nil
+		}
+
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.watcher.Stop()
 			return m, tea.Quit
+
+		// Overlays
+		case "?":
+			m.showHelp = true
+			return m, nil
+		case "l":
+			m.showLogOverlay = true
+			m.logOverlayOffset = 0
+			return m, nil
+
+		// Chart selection
 		case "tab":
 			m.selectedChart = (m.selectedChart + 1) % anNumCharts
 			return m, nil
 		case "shift+tab":
 			m.selectedChart = (m.selectedChart - 1 + anNumCharts) % anNumCharts
 			return m, nil
-		case "+", "=":
+
+		// Y-axis zoom
+		case "+", "=", "up":
 			m.chartScales[m.selectedChart].yZoom *= 1.5
 			return m, nil
-		case "-":
+		case "-", "down":
 			z := m.chartScales[m.selectedChart].yZoom / 1.5
 			if z < 0.1 {
 				z = 0.1
 			}
 			m.chartScales[m.selectedChart].yZoom = z
 			return m, nil
-		case "[":
+
+		// Time-axis zoom
+		case "[", "left":
 			tw := m.chartScales[m.selectedChart].timeWin / 2
 			if tw < 10*time.Second {
 				tw = 10 * time.Second
 			}
 			m.chartScales[m.selectedChart].timeWin = tw
 			return m, nil
-		case "]":
+		case "]", "right":
 			m.chartScales[m.selectedChart].timeWin *= 2
 			return m, nil
+
 		case "0":
 			m.chartScales[m.selectedChart] = anChartScale{yZoom: 1.0, timeWin: anDefaultTimeWindow}
+			return m, nil
+
+		// Action log scrolling
+		case "pgup":
+			if m.actionLog != nil {
+				maxOff := len(m.actionLog.Entries()) - anLogLines
+				if maxOff < 0 {
+					maxOff = 0
+				}
+				m.logScrollOffset += anLogLines
+				if m.logScrollOffset > maxOff {
+					m.logScrollOffset = maxOff
+				}
+			}
+			return m, nil
+		case "pgdown":
+			m.logScrollOffset -= anLogLines
+			if m.logScrollOffset < 0 {
+				m.logScrollOffset = 0
+			}
 			return m, nil
 		}
 
@@ -741,15 +955,21 @@ func (m *AnalysisModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, ru
 }
 
 func (m *AnalysisModel) applyChartZoom(chart *timeserieslinechart.Model, scale anChartScale, data []monitor.TimeValue) {
-	now := time.Now()
-	earliest := now.Add(-scale.timeWin)
-	if len(data) > 0 && data[0].Time.Before(earliest) {
-		earliest = data[0].Time
-	}
-	chart.SetTimeRange(earliest, now)
-	chart.SetViewTimeRange(now.Add(-scale.timeWin), now)
+	minY, maxY, dataEarliest, dataLatest := anDataRange(data)
 
-	minY, maxY := anDataYRange(data)
+	// Use the latest data timestamp as the right edge (timestamps are
+	// remapped to elapsed time, so time.Now() is not meaningful here).
+	latest := dataLatest
+	if latest.IsZero() {
+		latest = analysisEpoch.Add(scale.timeWin)
+	}
+	earliest := latest.Add(-scale.timeWin)
+	if !dataEarliest.IsZero() && dataEarliest.Before(earliest) {
+		earliest = dataEarliest
+	}
+	chart.SetTimeRange(earliest, latest)
+	chart.SetViewTimeRange(latest.Add(-scale.timeWin), latest)
+
 	if len(data) == 0 {
 		return
 	}
@@ -877,21 +1097,186 @@ func (m AnalysisModel) View() string {
 	}
 	depPanel := depBorderStyle.Width(cw*2 + 6).Render(depTitle + "\n" + depContent)
 
-	// Summary stats row
-	summary := m.renderSummary(snapshots, runIDs)
+	// Action Log panel
+	logPanel := m.renderLogPanel(cw*2 + 6)
 
 	// Footer
 	footer := anStatusStyle.Render(
-		"q: quit   Tab: cycle chart   +/-: Y-zoom   [/]: time zoom   0: reset zoom",
+		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  l: log  ?: help",
 	)
 
-	parts := []string{header, row1, row2, row3, depPanel}
-	if summary != "" {
-		parts = append(parts, summary)
-	}
-	parts = append(parts, footer)
+	parts := []string{header, row1, row2, row3, depPanel, logPanel, footer}
+	base := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
+	if m.showHelp {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderHelpOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+	if m.showLogOverlay {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderLogOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+
+	return base
+}
+
+func (m AnalysisModel) renderLogPanel(width int) string {
+	if m.actionLog == nil {
+		return ""
+	}
+	entries := m.actionLog.Entries()
+	total := len(entries)
+
+	end := total - m.logScrollOffset
+	if end < 0 {
+		end = 0
+	}
+	start := end - anLogLines
+	if start < 0 {
+		start = 0
+	}
+
+	var lines []string
+	for _, entry := range entries[start:end] {
+		ts := anLogTimeStyle.Render(entry.Time.Format("15:04:05"))
+		msg := entry.Message
+		style := anLogMsgStyle
+		if strings.Contains(msg, "error") || strings.Contains(msg, "FAILED") {
+			style = anLogErrorStyle
+		} else if strings.Contains(msg, "WARNING") || strings.Contains(msg, "SLOW") {
+			style = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", ts, style.Render(msg)))
+	}
+
+	if len(lines) == 0 {
+		lines = append(lines, anLogTimeStyle.Render("  (waiting for experiment output...)"))
+	}
+	for len(lines) < anLogLines {
+		lines = append(lines, "")
+	}
+
+	content := strings.Join(lines, "\n")
+	title := anLogLabelStyle.Render(" Action Log")
+	if m.logScrollOffset > 0 {
+		title += " " + anStatusStyle.Render(fmt.Sprintf("(+%d)", m.logScrollOffset))
+	}
+	return anLogBorderStyle.Width(width).Render(title + "\n" + content)
+}
+
+func (m AnalysisModel) renderHelpOverlay() string {
+	help := []struct{ key, desc string }{
+		{"q / Ctrl+C", "Quit"},
+		{"Tab / Shift+Tab", "Cycle selected chart"},
+		{"↑ / ↓  or  + / -", "Y-axis zoom (selected chart)"},
+		{"← / →  or  [ / ]", "Time-axis zoom (selected chart)"},
+		{"0", "Reset zoom on selected chart"},
+		{"PgUp / PgDn", "Scroll action log"},
+		{"l", "Full-screen action log"},
+		{"?", "Toggle this help"},
+	}
+
+	var lines []string
+	for _, h := range help {
+		keyStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
+		lines = append(lines, fmt.Sprintf("  %s  %s", keyStyle.Render(fmt.Sprintf("%-20s", h.key)), h.desc))
+	}
+
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).Align(lipgloss.Center)
+	hintStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	content := strings.Join([]string{
+		titleStyle.Render("Experiment Analysis — Help"),
+		"",
+		strings.Join(lines, "\n"),
+		"",
+		hintStyle.Render("Press ? or Esc to close"),
+	}, "\n")
+
+	boxWidth := 60
+	if m.width-6 < boxWidth {
+		boxWidth = m.width - 6
+	}
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Width(boxWidth).
+		Render(content)
+}
+
+func (m AnalysisModel) renderLogOverlay() string {
+	if m.actionLog == nil {
+		return ""
+	}
+	entries := m.actionLog.Entries()
+	total := len(entries)
+
+	visibleLines := m.height - 9
+	if visibleLines < 3 {
+		visibleLines = 3
+	}
+
+	end := total - m.logOverlayOffset
+	if end < 0 {
+		end = 0
+	}
+	start := end - visibleLines
+	if start < 0 {
+		start = 0
+	}
+
+	var lines []string
+	for _, entry := range entries[start:end] {
+		ts := anLogTimeStyle.Render(entry.Time.Format("15:04:05"))
+		msg := entry.Message
+		style := anLogMsgStyle
+		if strings.Contains(msg, "error") || strings.Contains(msg, "FAILED") {
+			style = anLogErrorStyle
+		} else if strings.Contains(msg, "WARNING") || strings.Contains(msg, "SLOW") {
+			style = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+		}
+		lines = append(lines, fmt.Sprintf("%s %s", ts, style.Render(msg)))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, anLogTimeStyle.Render("  (no log entries yet)"))
+	}
+	for len(lines) < visibleLines {
+		lines = append(lines, "")
+	}
+
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205")).Align(lipgloss.Center)
+	hintStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+	titleText := fmt.Sprintf("Action Log [%d entries]", total)
+	if m.logOverlayOffset > 0 {
+		showing := end - start
+		titleText = fmt.Sprintf("Action Log [%d-%d of %d]", start+1, start+showing, total)
+	}
+
+	content := strings.Join([]string{
+		titleStyle.Render(titleText),
+		"",
+		strings.Join(lines, "\n"),
+		"",
+		hintStyle.Render("j/k: scroll  PgUp/PgDn: page  l/Esc: close"),
+	}, "\n")
+
+	boxWidth := m.width - 6
+	if boxWidth < 40 {
+		boxWidth = 40
+	}
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Width(boxWidth).
+		Render(content)
 }
 
 func (m AnalysisModel) renderSummary(snapshots map[int]monitor.Snapshot, runIDs []int) string {
@@ -956,8 +1341,8 @@ func (m AnalysisModel) renderSummary(snapshots map[int]monitor.Snapshot, runIDs 
 
 // RunAnalysisTUI starts the analysis TUI and blocks until it exits.
 // Returns the final Bubble Tea model.
-func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration) error {
-	model := NewAnalysisModel(watcher, dir, pollInterval)
+func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog) error {
+	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog)
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	_, err := p.Run()
 	return err
@@ -965,8 +1350,8 @@ func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration)
 
 // RunAnalysisTUIAsync starts the analysis TUI in the background and returns
 // a function that blocks until the TUI exits.
-func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration) (wait func() error) {
-	model := NewAnalysisModel(watcher, dir, pollInterval)
+func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog) (wait func() error) {
+	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog)
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
 
 	errCh := make(chan error, 1)
