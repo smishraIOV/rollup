@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
 )
 
@@ -125,6 +126,25 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 
+	// Initialize ERC20 traffic simulator for L2 ERC20 transfer() calls.
+	var erc20Traffic *monitor.ERC20TrafficSimulator
+	if monCfg.PrivateKey != "" && (r.sim.ERC20TxRate.Start() > 0 || r.sim.ERC20TxRate.IsRandom() || !r.sim.ERC20TxRate.IsConstant()) {
+		tokenAddr := monCfg.ERC20TrafficToken
+		if tokenAddr == "" {
+			tokenAddr = monCfg.USDRIFTokenL2
+		}
+		if tokenAddr != "" {
+			ets, err := monitor.NewERC20TrafficSimulator(ctx, monCfg, metrics, common.HexToAddress(tokenAddr))
+			if err != nil {
+				r.logger.Warn("ERC20 traffic simulator init failed", "err", err)
+			} else {
+				erc20Traffic = ets
+			}
+		} else {
+			r.logger.Warn("ERC20 traffic enabled but no L2 token address configured (set usdrif_token_l2 or erc20_traffic_token)")
+		}
+	}
+
 	// Initialize L1 sender for bridging operations (deposits and withdrawals).
 	var l1Sender *monitor.L1Sender
 	needsBridge := func(c Curve) bool {
@@ -164,8 +184,17 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		r.logger.Info("Traffic started", "rate", initialRate, "accounts", r.sim.Accounts)
 	}
 
+	// Start ERC20 traffic
+	initialERC20Rate := r.sim.ERC20TxRate.Start()
+	if erc20Traffic != nil && initialERC20Rate > 0 {
+		erc20Traffic.SetNumAccounts(r.sim.Accounts)
+		erc20Traffic.Start(initialERC20Rate)
+		r.logger.Info("ERC20 traffic started", "rate", initialERC20Rate, "accounts", r.sim.Accounts)
+	}
+
 	rowCount := 0
 	var lastRate float64
+	var lastERC20Rate float64
 
 	// Determine effective duration for time-based simulation
 	effectiveDuration := r.sim.Length.Duration
@@ -203,6 +232,23 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			currentTxValue := r.sim.TxValue.AtTime(elapsed, effectiveDuration)
 			if traffic != nil {
 				traffic.SetTxValue(rbtcToWei(currentTxValue))
+			}
+
+			// Evaluate ERC20 traffic rate and value curves
+			currentERC20Rate := r.sim.ERC20TxRate.AtTime(elapsed, effectiveDuration)
+			if erc20Traffic != nil && currentERC20Rate != lastERC20Rate {
+				if currentERC20Rate > 0 && lastERC20Rate == 0 {
+					erc20Traffic.Start(currentERC20Rate)
+				} else if currentERC20Rate == 0 && lastERC20Rate > 0 {
+					erc20Traffic.Stop()
+				} else if currentERC20Rate > 0 {
+					erc20Traffic.SetRate(currentERC20Rate)
+				}
+				lastERC20Rate = currentERC20Rate
+			}
+			currentERC20TxValue := r.sim.ERC20TxValue.AtTime(elapsed, effectiveDuration)
+			if erc20Traffic != nil {
+				erc20Traffic.SetTxValue(big.NewInt(int64(currentERC20TxValue)))
 			}
 
 			// Evaluate bridge rate and value curves (deposits)
@@ -343,6 +389,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				Derived: DerivedMetrics{
 					AmortizedL1CostPerL2Tx: amortizedL1Cost,
 					TotalTxCostRBTC:        mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
+					TotalTxCostMinRBTC:     mv["l2_tx_cost_min_rbtc"] + amortizedL1Cost,
+					TotalTxCostMaxRBTC:     mv["l2_tx_cost_max_rbtc"] + amortizedL1Cost,
 					CompressedDataPerTxKB:  compressedPerTxKB,
 					RawDataPerTxKB:         rawPerTxKB,
 					NormalizedTPS:          normalizedTPS,
@@ -393,6 +441,9 @@ done:
 	// Stop traffic
 	if traffic != nil {
 		traffic.Stop()
+	}
+	if erc20Traffic != nil {
+		erc20Traffic.Stop()
 	}
 
 	finalMetrics := metrics.MetricValues()
@@ -446,6 +497,7 @@ func (r *Runner) buildMonitorConfig() *monitor.Config {
 		HistorySize:       10000,
 		TrafficWorkers:    64,
 		TrafficAccounts:   r.sim.Accounts,
+		OnlyMonologues:    r.sim.OnlyMonologues,
 		BridgeAmountRBTC:  rbtcStr(r.sim.DepositRBTCValue.Start()),
 		BatcherMetricsURL: "http://127.0.0.1:7300/metrics",
 	}

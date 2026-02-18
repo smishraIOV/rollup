@@ -37,6 +37,7 @@ type SimulationConfig struct {
 	OnlyMonologues bool         `toml:"only_monologues"`
 	SampleInterval string       `toml:"sample_interval"`
 	SimpleTx       SimpleTxTOML `toml:"simple_tx"`
+	ERC20Tx        ERC20TxTOML  `toml:"erc20_tx"`
 	DepositRBTC    BridgeTxTOML `toml:"deposit_rbtc"`
 	DepositERC20   BridgeTxTOML `toml:"deposit_erc20"`
 	WithdrawRBTC   BridgeTxTOML `toml:"withdraw_rbtc"`
@@ -46,6 +47,13 @@ type SimulationConfig struct {
 // SimpleTxTOML defines simple transaction traffic parameters.
 // Both rate and value support the full curve syntax (constant, array, random, jitter).
 type SimpleTxTOML struct {
+	Rate  CurveValue `toml:"rate"`
+	Value CurveValue `toml:"value"`
+}
+
+// ERC20TxTOML defines L2 ERC20 transfer traffic parameters.
+// Rate and value support the full curve syntax. Value is in token smallest units.
+type ERC20TxTOML struct {
 	Rate  CurveValue `toml:"rate"`
 	Value CurveValue `toml:"value"`
 }
@@ -481,6 +489,8 @@ type ResolvedSimConfig struct {
 
 	TxRate             Curve
 	TxValue            Curve
+	ERC20TxRate        Curve
+	ERC20TxValue       Curve
 	DepositRBTCRate    Curve
 	DepositRBTCValue   Curve
 	DepositERC20Rate   Curve
@@ -507,6 +517,12 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 
 	txRate := sim.SimpleTx.Rate.ToCurve()
 	txValue := sim.SimpleTx.Value.ToCurve()
+
+	erc20TxRate := sim.ERC20Tx.Rate.ToCurve()
+	erc20TxValue := sim.ERC20Tx.Value.ToCurve()
+	if len(sim.ERC20Tx.Value.Values) == 0 && !sim.ERC20Tx.Value.Random {
+		erc20TxValue = NewConstantCurve(1)
+	}
 
 	depositRBTCRate := sim.DepositRBTC.Rate.ToCurve()
 	depositRBTCValue := sim.DepositRBTC.Value.ToCurve()
@@ -550,6 +566,8 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 		SampleInterval:     sampleInterval,
 		TxRate:             txRate,
 		TxValue:            txValue,
+		ERC20TxRate:        erc20TxRate,
+		ERC20TxValue:       erc20TxValue,
 		DepositRBTCRate:    depositRBTCRate,
 		DepositRBTCValue:   depositRBTCValue,
 		DepositERC20Rate:   depositERC20Rate,

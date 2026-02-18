@@ -83,7 +83,16 @@ func runExperiment(cliCtx *cli.Context) error {
 	case "error":
 		logLevel = slog.LevelError
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	// In live mode, route logs to the TUI action log panel instead of
+	// stdout/stderr to avoid display corruption on the altscreen.
+	var actionLog *experimentLog
+	var logger *slog.Logger
+	if cliCtx.Bool("live") {
+		actionLog = newExperimentLog(200)
+		logger = slog.New(newTUILogHandler(actionLog, logLevel))
+	} else {
+		logger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	}
 
 	// Load experiment config
 	configPath := cliCtx.String("config")
@@ -197,7 +206,7 @@ func runExperiment(cliCtx *cli.Context) error {
 		sampleCh = make(chan ExperimentSample, 256)
 		watcher := NewCSVWatcherWithChannel(sampleCh)
 		go watcher.Run()
-		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval)
+		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog)
 		logger.Info("Live analysis TUI started")
 	}
 

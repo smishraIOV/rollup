@@ -77,10 +77,10 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 		}
 
 		fmt.Fprintf(w, "### Metrics Summary\n\n")
-		fmt.Fprintf(w, "| Metric | Peak | Average (non-zero) | Samples |\n")
-		fmt.Fprintf(w, "|--------|------|--------------------|---------|\n")
+		fmt.Fprintf(w, "| Metric | Min (non-zero) | Average (non-zero) | Peak | Samples |\n")
+		fmt.Fprintf(w, "|--------|----------------|--------------------|---------|---------|\n")
 		for _, m := range stats {
-			fmt.Fprintf(w, "| %s | %s | %s | %d |\n", m.Name, m.PeakStr, m.AvgStr, m.NonZeroCount)
+			fmt.Fprintf(w, "| %s | %s | %s | %s | %d |\n", m.Name, m.MinStr, m.AvgStr, m.PeakStr, m.NonZeroCount)
 		}
 		fmt.Fprintf(w, "\n")
 	}
@@ -140,6 +140,8 @@ type metricStat struct {
 	Name         string
 	Peak         float64
 	PeakStr      string
+	Min          float64
+	MinStr       string
 	Sum          float64
 	NonZeroSum   float64
 	Count        int
@@ -168,16 +170,19 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 	data := records[1:]
 
 	metricsOfInterest := []string{
-		"tps", "normalized_tps", "l2_tx_cost_rbtc", "l2_tx_speed_s", "l2_tx_count",
+		"tps", "normalized_tps",
+		"l2_tx_cost_rbtc", "l2_tx_cost_min_rbtc", "l2_tx_cost_max_rbtc",
+		"l2_tx_speed_s", "l2_tx_count",
 		"posting_freq_s", "batcher_post_cost_rbtc", "batcher_data_size_bytes",
-		"compression_ratio", "amortized_l1_cost_per_l2_tx", "total_tx_cost_rbtc",
+		"compression_ratio", "amortized_l1_cost_per_l2_tx",
+		"total_tx_cost_rbtc", "total_tx_cost_min_rbtc", "total_tx_cost_max_rbtc",
 		"compressed_data_per_tx_kb", "raw_data_per_tx_kb",
 	}
 
 	// Aggregate stats
 	stats := make(map[string]*metricStat)
 	for _, name := range metricsOfInterest {
-		stats[name] = &metricStat{Name: name}
+		stats[name] = &metricStat{Name: name, Min: math.MaxFloat64}
 	}
 
 	for _, row := range data {
@@ -197,6 +202,9 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 			if v != 0 {
 				s.NonZeroSum += v
 				s.NonZeroCount++
+				if v < s.Min {
+					s.Min = v
+				}
 			}
 		}
 	}
@@ -208,8 +216,10 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 		s.PeakStr = formatMetricValue(name, s.Peak)
 		if s.NonZeroCount > 0 {
 			s.AvgStr = formatMetricValue(name, s.NonZeroSum/float64(s.NonZeroCount))
+			s.MinStr = formatMetricValue(name, s.Min)
 		} else {
 			s.AvgStr = "N/A"
+			s.MinStr = "N/A"
 		}
 		result = append(result, *s)
 	}

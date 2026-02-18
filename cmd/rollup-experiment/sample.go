@@ -34,6 +34,8 @@ type SampleMeasurements struct {
 	L1Block              uint64
 	TPS                  float64
 	L2TxCostRBTC         float64
+	L2TxCostMinRBTC      float64
+	L2TxCostMaxRBTC      float64
 	L2TxSpeedS           float64
 	L2TxCount            uint64
 	L1TxCount            uint64
@@ -55,6 +57,8 @@ type SampleMeasurements struct {
 type DerivedMetrics struct {
 	AmortizedL1CostPerL2Tx float64
 	TotalTxCostRBTC        float64
+	TotalTxCostMinRBTC     float64
+	TotalTxCostMaxRBTC     float64
 	CompressedDataPerTxKB  float64
 	RawDataPerTxKB         float64
 	NormalizedTPS          float64
@@ -99,6 +103,8 @@ func ExperimentSampleCSVHeader() []string {
 		"l1_block",
 		"tps",
 		"l2_tx_cost_rbtc",
+		"l2_tx_cost_min_rbtc",
+		"l2_tx_cost_max_rbtc",
 		"l2_tx_speed_s",
 		"l2_tx_count",
 		"l1_tx_count",
@@ -117,6 +123,8 @@ func ExperimentSampleCSVHeader() []string {
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
+		"total_tx_cost_min_rbtc",
+		"total_tx_cost_max_rbtc",
 		"compressed_data_per_tx_kb",
 		"raw_data_per_tx_kb",
 		"normalized_tps",
@@ -150,6 +158,8 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.0f", float64(s.Measurements.L1Block)),
 		fmt.Sprintf("%.4f", s.Measurements.TPS),
 		fmt.Sprintf("%.12f", s.Measurements.L2TxCostRBTC),
+		fmt.Sprintf("%.12f", s.Measurements.L2TxCostMinRBTC),
+		fmt.Sprintf("%.12f", s.Measurements.L2TxCostMaxRBTC),
 		fmt.Sprintf("%.4f", s.Measurements.L2TxSpeedS),
 		fmt.Sprintf("%.0f", float64(s.Measurements.L2TxCount)),
 		fmt.Sprintf("%.0f", float64(s.Measurements.L1TxCount)),
@@ -168,6 +178,8 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
+		fmt.Sprintf("%.12f", s.Derived.TotalTxCostMinRBTC),
+		fmt.Sprintf("%.12f", s.Derived.TotalTxCostMaxRBTC),
 		fmt.Sprintf("%.6f", s.Derived.CompressedDataPerTxKB),
 		fmt.Sprintf("%.6f", s.Derived.RawDataPerTxKB),
 		fmt.Sprintf("%.6f", s.Derived.NormalizedTPS),
@@ -182,6 +194,8 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		L1Block:              uint64(mv["latest_l1_block"]),
 		TPS:                  mv["tps"],
 		L2TxCostRBTC:         mv["l2_tx_cost_rbtc"],
+		L2TxCostMinRBTC:      mv["l2_tx_cost_min_rbtc"],
+		L2TxCostMaxRBTC:      mv["l2_tx_cost_max_rbtc"],
 		L2TxSpeedS:           mv["l2_tx_speed_s"],
 		L2TxCount:            uint64(mv["l2_tx_count"]),
 		L1TxCount:            uint64(mv["l1_tx_count"]),
@@ -260,6 +274,8 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		L1Block:              uint64(getFloat("l1_block")),
 		TPS:                  getFloat("tps"),
 		L2TxCostRBTC:         getFloat("l2_tx_cost_rbtc"),
+		L2TxCostMinRBTC:      getFloat("l2_tx_cost_min_rbtc"),
+		L2TxCostMaxRBTC:      getFloat("l2_tx_cost_max_rbtc"),
 		L2TxSpeedS:           getFloat("l2_tx_speed_s"),
 		L2TxCount:            uint64(getFloat("l2_tx_count")),
 		L1TxCount:            uint64(getFloat("l1_tx_count")),
@@ -280,6 +296,8 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 	s.Derived = DerivedMetrics{
 		AmortizedL1CostPerL2Tx: getFloat("amortized_l1_cost_per_l2_tx"),
 		TotalTxCostRBTC:        getFloat("total_tx_cost_rbtc"),
+		TotalTxCostMinRBTC:     getFloat("total_tx_cost_min_rbtc"),
+		TotalTxCostMaxRBTC:     getFloat("total_tx_cost_max_rbtc"),
 		CompressedDataPerTxKB:  getFloat("compressed_data_per_tx_kb"),
 		RawDataPerTxKB:         getFloat("raw_data_per_tx_kb"),
 		NormalizedTPS:          getFloat("normalized_tps"),
@@ -297,6 +315,10 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return s.Measurements.TPS
 	case "l2_tx_cost_rbtc":
 		return s.Measurements.L2TxCostRBTC
+	case "l2_tx_cost_min_rbtc":
+		return s.Measurements.L2TxCostMinRBTC
+	case "l2_tx_cost_max_rbtc":
+		return s.Measurements.L2TxCostMaxRBTC
 	case "l2_tx_speed_s":
 		return s.Measurements.L2TxSpeedS
 	case "l2_tx_count":
@@ -336,6 +358,10 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return s.Derived.AmortizedL1CostPerL2Tx
 	case "total_tx_cost_rbtc":
 		return s.Derived.TotalTxCostRBTC
+	case "total_tx_cost_min_rbtc":
+		return s.Derived.TotalTxCostMinRBTC
+	case "total_tx_cost_max_rbtc":
+		return s.Derived.TotalTxCostMaxRBTC
 	case "compressed_data_per_tx_kb":
 		return s.Derived.CompressedDataPerTxKB
 	case "raw_data_per_tx_kb":
