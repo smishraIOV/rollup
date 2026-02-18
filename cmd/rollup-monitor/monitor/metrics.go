@@ -236,9 +236,10 @@ type MetricsStore struct {
 	trafficCtx string
 
 	// Cumulative counters
-	TotalDeposits    int64
-	TotalWithdrawals int64
-	TotalL2Txs       int64
+	TotalDeposits        int64
+	TotalWithdrawals     int64
+	TotalL2Txs           int64
+	TotalBatcherCostRBTC float64 // cumulative batcher L1 posting cost
 
 	// Latest block numbers
 	LatestL2Block uint64
@@ -256,29 +257,29 @@ type MetricsStore struct {
 	LastBatcherPost  time.Time // time of last detected batcher tx (zero = never)
 
 	// Pending txs and balances
-	L1PendingTxs uint64
-	L2PendingTxs uint64
-	L1Balance    float64 // in RBTC
-	L2Balance    float64 // in RBTC
+	L1PendingTxs    uint64
+	L2PendingTxs    uint64
+	L1Balance       float64 // in RBTC
+	L2Balance       float64 // in RBTC
 	L1USDRIFBalance float64 // USDRIF balance on L1 (in token units)
 	L2USDRIFBalance float64 // USDRIF balance on L2
 
 	// Bridge and exit cost tracking (set by l1sender after operations)
-	LastDepositCostRBTC        float64 // gas cost of last RBTC deposit on L1
-	LastWithdrawCostRBTC       float64 // total gas cost of last RBTC withdrawal (L2 init + prove + finalize)
-	LastWithdrawL2InitCostRBTC float64 // gas cost of L2 initiation step
-	LastProveCostRBTC          float64 // gas cost of prove step
-	LastFinalizeCostRBTC       float64 // gas cost of finalize step
-	LastUSDRIFDepositCostRBTC  float64 // gas cost of last USDRIF deposit (approve + bridge)
-	LastUSDRIFWithdrawCostRBTC float64 // total gas cost of last USDRIF withdrawal (L2 init + prove + finalize)
-	LastUSDRIFWithdrawL2InitCostRBTC float64 // USDRIF withdrawal L2 initiation gas cost
-	LastUSDRIFWithdrawProveCostRBTC  float64 // USDRIF withdrawal prove gas cost
+	LastDepositCostRBTC                float64 // gas cost of last RBTC deposit on L1
+	LastWithdrawCostRBTC               float64 // total gas cost of last RBTC withdrawal (L2 init + prove + finalize)
+	LastWithdrawL2InitCostRBTC         float64 // gas cost of L2 initiation step
+	LastProveCostRBTC                  float64 // gas cost of prove step
+	LastFinalizeCostRBTC               float64 // gas cost of finalize step
+	LastUSDRIFDepositCostRBTC          float64 // gas cost of last USDRIF deposit (approve + bridge)
+	LastUSDRIFWithdrawCostRBTC         float64 // total gas cost of last USDRIF withdrawal (L2 init + prove + finalize)
+	LastUSDRIFWithdrawL2InitCostRBTC   float64 // USDRIF withdrawal L2 initiation gas cost
+	LastUSDRIFWithdrawProveCostRBTC    float64 // USDRIF withdrawal prove gas cost
 	LastUSDRIFWithdrawFinalizeCostRBTC float64 // USDRIF withdrawal finalize gas cost
-	ExitCostRBTC               float64 // exit cost without dispute = L2 init + prove + finalize
+	ExitCostRBTC                       float64 // exit cost without dispute = L2 init + prove + finalize
 
 	// Bridge operation counters (incremented by l1sender on each operation)
-	RBTCDepositsTriggered    int64
-	RBTCWithdrawalsTriggered int64
+	RBTCDepositsTriggered      int64
+	RBTCWithdrawalsTriggered   int64
 	USDRIFDepositsTriggered    int64
 	USDRIFWithdrawalsTriggered int64
 
@@ -468,6 +469,89 @@ func (m *MetricsStore) LoadFromCSV(r io.Reader) (lastL2Block uint64, lastL1Block
 	return lastL2Block, lastL1Block, rowCount, nil
 }
 
+// IngestExperimentSample pushes a single experiment data point into the store.
+// The values map uses experiment CSV column names as keys (e.g. "tps",
+// "l2_tx_cost_rbtc"). This enables the analysis TUI to reuse MetricsStore as
+// the per-run data layer when visualising experiment CSV output.
+func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	ctx := "experiment"
+
+	if v, ok := values["tps"]; ok {
+		m.TPS.Add(TimeValue{Time: t, Value: v})
+		m.sumTPS.record(v, t, ctx)
+	}
+	if v, ok := values["l2_tx_cost_rbtc"]; ok {
+		m.L2TxCost.Add(TimeValue{Time: t, Value: v})
+		m.sumL2Cost.record(v, t, ctx)
+	}
+	if v, ok := values["l2_tx_speed_s"]; ok {
+		m.L2TxSpeed.Add(TimeValue{Time: t, Value: v})
+		m.sumL2Speed.record(v, t, ctx)
+	}
+	if v, ok := values["l2_tx_count"]; ok {
+		m.L2TxCount.Add(TimeValue{Time: t, Value: v})
+		m.sumL2Count.record(v, t, ctx)
+	}
+	if v, ok := values["l1_tx_count"]; ok {
+		m.L1TxCount.Add(TimeValue{Time: t, Value: v})
+		m.sumL1Count.record(v, t, ctx)
+	}
+	if v, ok := values["posting_freq_s"]; ok {
+		m.PostingFreq.Add(TimeValue{Time: t, Value: v})
+		m.sumPostFreq.record(v, t, ctx)
+	}
+	if v, ok := values["deposits"]; ok {
+		m.Deposits.Add(TimeValue{Time: t, Value: v})
+		m.sumDeposits.record(v, t, ctx)
+	}
+	if v, ok := values["withdrawals"]; ok {
+		m.Withdrawals.Add(TimeValue{Time: t, Value: v})
+		m.sumWithdraw.record(v, t, ctx)
+	}
+	if v, ok := values["safe_head_lag"]; ok {
+		m.SafeHeadLag.Add(TimeValue{Time: t, Value: v})
+		m.sumSafeHeadLag.record(v, t, ctx)
+	}
+	if v, ok := values["batcher_post_cost_rbtc"]; ok && v > 0 {
+		m.BatcherPostCost.Add(TimeValue{Time: t, Value: v})
+		m.sumBatcherPostCost.record(v, t, ctx)
+	}
+	if v, ok := values["batcher_data_size_bytes"]; ok && v > 0 {
+		m.BatcherDataSize.Add(TimeValue{Time: t, Value: v})
+		m.sumBatcherDataSize.record(v, t, ctx)
+	}
+	if v, ok := values["compression_ratio"]; ok && v > 0 {
+		m.CompressionRatio.Add(TimeValue{Time: t, Value: v})
+		m.sumCompressionRatio.record(v, t, ctx)
+	}
+
+	// Update block numbers and cumulative counters.
+	if v, ok := values["l2_block"]; ok && uint64(v) > m.LatestL2Block {
+		m.LatestL2Block = uint64(v)
+	}
+	if v, ok := values["l1_block"]; ok && uint64(v) > m.LatestL1Block {
+		m.LatestL1Block = uint64(v)
+	}
+	if v, ok := values["total_l2_txs"]; ok {
+		m.TotalL2Txs = int64(v)
+	}
+	if v, ok := values["total_deposits"]; ok {
+		m.TotalDeposits = int64(v)
+	}
+	if v, ok := values["total_withdrawals"]; ok {
+		m.TotalWithdrawals = int64(v)
+	}
+	if v, ok := values["unsafe_l2"]; ok {
+		m.UnsafeL2 = uint64(v)
+	}
+	if v, ok := values["safe_l2"]; ok {
+		m.SafeL2 = uint64(v)
+	}
+}
+
 // parseFloat64 parses a string to float64, returning 0 on error.
 func parseFloat64(s string) float64 {
 	v, _ := strconv.ParseFloat(s, 64)
@@ -574,6 +658,7 @@ func (m *MetricsStore) AddBatcherPostCost(t time.Time, costRBTC float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.BatcherPostCost, &m.sumBatcherPostCost, "Batcher Post Cost", t, costRBTC)
+	m.TotalBatcherCostRBTC += costRBTC
 }
 
 // AddBatcherDataSize records the calldata size of a batcher L1 post in bytes.
@@ -913,9 +998,10 @@ type Snapshot struct {
 	SumBatcherDataSize  SummarySnapshot
 	SumCompressionRatio SummarySnapshot
 
-	TotalDeposits    int64
-	TotalWithdrawals int64
-	TotalL2Txs       int64
+	TotalDeposits        int64
+	TotalWithdrawals     int64
+	TotalL2Txs           int64
+	TotalBatcherCostRBTC float64
 
 	LatestL1Block uint64
 	LatestL2Block uint64
@@ -929,25 +1015,25 @@ type Snapshot struct {
 	BatcherStaleness float64
 	LastBatcherPost  time.Time
 
-	L1PendingTxs uint64
-	L2PendingTxs uint64
-	L1Balance    float64
-	L2Balance    float64
+	L1PendingTxs    uint64
+	L2PendingTxs    uint64
+	L1Balance       float64
+	L2Balance       float64
 	L1USDRIFBalance float64
 	L2USDRIFBalance float64
 
 	// Bridge and exit costs
-	LastDepositCostRBTC        float64
-	LastWithdrawCostRBTC       float64
-	LastWithdrawL2InitCostRBTC float64
-	LastProveCostRBTC          float64
-	LastFinalizeCostRBTC       float64
-	LastUSDRIFDepositCostRBTC  float64
-	LastUSDRIFWithdrawCostRBTC float64
-	LastUSDRIFWithdrawL2InitCostRBTC    float64
-	LastUSDRIFWithdrawProveCostRBTC     float64
-	LastUSDRIFWithdrawFinalizeCostRBTC  float64
-	ExitCostRBTC               float64
+	LastDepositCostRBTC                float64
+	LastWithdrawCostRBTC               float64
+	LastWithdrawL2InitCostRBTC         float64
+	LastProveCostRBTC                  float64
+	LastFinalizeCostRBTC               float64
+	LastUSDRIFDepositCostRBTC          float64
+	LastUSDRIFWithdrawCostRBTC         float64
+	LastUSDRIFWithdrawL2InitCostRBTC   float64
+	LastUSDRIFWithdrawProveCostRBTC    float64
+	LastUSDRIFWithdrawFinalizeCostRBTC float64
+	ExitCostRBTC                       float64
 
 	// Bridge operation counters
 	RBTCDepositsTriggered      int64
@@ -1007,6 +1093,7 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["batcher_data_size_bytes"] = lastVal(m.BatcherDataSize)
 	vals["compression_ratio"] = lastVal(m.CompressionRatio)
 	vals["total_l2_txs"] = float64(m.TotalL2Txs)
+	vals["total_batcher_cost_rbtc"] = m.TotalBatcherCostRBTC
 	vals["total_deposits"] = float64(m.TotalDeposits)
 	vals["total_withdrawals"] = float64(m.TotalWithdrawals)
 	vals["unsafe_l2"] = float64(m.UnsafeL2)
@@ -1026,64 +1113,65 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return Snapshot{
-		TPS:                       m.TPS.Entries(),
-		L2TxCost:                  m.L2TxCost.Entries(),
-		L2TxSpeed:                 m.L2TxSpeed.Entries(),
-		L2TxCount:                 m.L2TxCount.Entries(),
-		L1TxCount:                 m.L1TxCount.Entries(),
-		PostingFreq:               m.PostingFreq.Entries(),
-		Deposits:                  m.Deposits.Entries(),
-		Withdrawals:               m.Withdrawals.Entries(),
-		SafeHeadLag:               m.SafeHeadLag.Entries(),
-		BatcherPostCost:           m.BatcherPostCost.Entries(),
-		BatcherDataSize:           m.BatcherDataSize.Entries(),
-		CompressionRatio:          m.CompressionRatio.Entries(),
-		SumTPS:                    summarySnap(&m.sumTPS, false),
-		SumL2Cost:                 summarySnap(&m.sumL2Cost, true),
-		SumL2Speed:                summarySnap(&m.sumL2Speed, true),
-		SumL2Count:                summarySnap(&m.sumL2Count, false),
-		SumL1Count:                summarySnap(&m.sumL1Count, false),
-		SumPostFreq:               summarySnap(&m.sumPostFreq, true),
-		SumDeposits:               summarySnap(&m.sumDeposits, false),
-		SumWithdraw:               summarySnap(&m.sumWithdraw, false),
-		SumSafeHeadLag:            summarySnap(&m.sumSafeHeadLag, false),
-		SumBatcherPostCost:        summarySnap(&m.sumBatcherPostCost, true),
-		SumBatcherDataSize:        summarySnap(&m.sumBatcherDataSize, true),
-		SumCompressionRatio:       summarySnap(&m.sumCompressionRatio, true),
-		TotalDeposits:             m.TotalDeposits,
-		TotalWithdrawals:          m.TotalWithdrawals,
-		TotalL2Txs:                m.TotalL2Txs,
-		LatestL1Block:             m.LatestL1Block,
-		LatestL2Block:             m.LatestL2Block,
-		UnsafeL2:                  m.UnsafeL2,
-		SafeL2:                    m.SafeL2,
-		SafeHeadVel:               m.SafeHeadVel,
-		BatcherStaleness:          m.BatcherStaleness,
-		LastBatcherPost:           m.LastBatcherPost,
-		L1PendingTxs:              m.L1PendingTxs,
-		L2PendingTxs:              m.L2PendingTxs,
-		L1Balance:                 m.L1Balance,
-		L2Balance:                 m.L2Balance,
-		L1USDRIFBalance:           m.L1USDRIFBalance,
-		L2USDRIFBalance:           m.L2USDRIFBalance,
-		LastDepositCostRBTC:        m.LastDepositCostRBTC,
-		LastWithdrawCostRBTC:       m.LastWithdrawCostRBTC,
-		LastWithdrawL2InitCostRBTC: m.LastWithdrawL2InitCostRBTC,
-		LastProveCostRBTC:          m.LastProveCostRBTC,
-		LastFinalizeCostRBTC:       m.LastFinalizeCostRBTC,
-		LastUSDRIFDepositCostRBTC:  m.LastUSDRIFDepositCostRBTC,
-		LastUSDRIFWithdrawCostRBTC: m.LastUSDRIFWithdrawCostRBTC,
+		TPS:                                m.TPS.Entries(),
+		L2TxCost:                           m.L2TxCost.Entries(),
+		L2TxSpeed:                          m.L2TxSpeed.Entries(),
+		L2TxCount:                          m.L2TxCount.Entries(),
+		L1TxCount:                          m.L1TxCount.Entries(),
+		PostingFreq:                        m.PostingFreq.Entries(),
+		Deposits:                           m.Deposits.Entries(),
+		Withdrawals:                        m.Withdrawals.Entries(),
+		SafeHeadLag:                        m.SafeHeadLag.Entries(),
+		BatcherPostCost:                    m.BatcherPostCost.Entries(),
+		BatcherDataSize:                    m.BatcherDataSize.Entries(),
+		CompressionRatio:                   m.CompressionRatio.Entries(),
+		SumTPS:                             summarySnap(&m.sumTPS, false),
+		SumL2Cost:                          summarySnap(&m.sumL2Cost, true),
+		SumL2Speed:                         summarySnap(&m.sumL2Speed, true),
+		SumL2Count:                         summarySnap(&m.sumL2Count, false),
+		SumL1Count:                         summarySnap(&m.sumL1Count, false),
+		SumPostFreq:                        summarySnap(&m.sumPostFreq, true),
+		SumDeposits:                        summarySnap(&m.sumDeposits, false),
+		SumWithdraw:                        summarySnap(&m.sumWithdraw, false),
+		SumSafeHeadLag:                     summarySnap(&m.sumSafeHeadLag, false),
+		SumBatcherPostCost:                 summarySnap(&m.sumBatcherPostCost, true),
+		SumBatcherDataSize:                 summarySnap(&m.sumBatcherDataSize, true),
+		SumCompressionRatio:                summarySnap(&m.sumCompressionRatio, true),
+		TotalDeposits:                      m.TotalDeposits,
+		TotalWithdrawals:                   m.TotalWithdrawals,
+		TotalL2Txs:                         m.TotalL2Txs,
+		TotalBatcherCostRBTC:               m.TotalBatcherCostRBTC,
+		LatestL1Block:                      m.LatestL1Block,
+		LatestL2Block:                      m.LatestL2Block,
+		UnsafeL2:                           m.UnsafeL2,
+		SafeL2:                             m.SafeL2,
+		SafeHeadVel:                        m.SafeHeadVel,
+		BatcherStaleness:                   m.BatcherStaleness,
+		LastBatcherPost:                    m.LastBatcherPost,
+		L1PendingTxs:                       m.L1PendingTxs,
+		L2PendingTxs:                       m.L2PendingTxs,
+		L1Balance:                          m.L1Balance,
+		L2Balance:                          m.L2Balance,
+		L1USDRIFBalance:                    m.L1USDRIFBalance,
+		L2USDRIFBalance:                    m.L2USDRIFBalance,
+		LastDepositCostRBTC:                m.LastDepositCostRBTC,
+		LastWithdrawCostRBTC:               m.LastWithdrawCostRBTC,
+		LastWithdrawL2InitCostRBTC:         m.LastWithdrawL2InitCostRBTC,
+		LastProveCostRBTC:                  m.LastProveCostRBTC,
+		LastFinalizeCostRBTC:               m.LastFinalizeCostRBTC,
+		LastUSDRIFDepositCostRBTC:          m.LastUSDRIFDepositCostRBTC,
+		LastUSDRIFWithdrawCostRBTC:         m.LastUSDRIFWithdrawCostRBTC,
 		LastUSDRIFWithdrawL2InitCostRBTC:   m.LastUSDRIFWithdrawL2InitCostRBTC,
 		LastUSDRIFWithdrawProveCostRBTC:    m.LastUSDRIFWithdrawProveCostRBTC,
 		LastUSDRIFWithdrawFinalizeCostRBTC: m.LastUSDRIFWithdrawFinalizeCostRBTC,
-		ExitCostRBTC:               m.ExitCostRBTC,
-		RBTCDepositsTriggered:      m.RBTCDepositsTriggered,
-		RBTCWithdrawalsTriggered:   m.RBTCWithdrawalsTriggered,
-		USDRIFDepositsTriggered:    m.USDRIFDepositsTriggered,
-		USDRIFWithdrawalsTriggered: m.USDRIFWithdrawalsTriggered,
-		TheoreticalMaxTPS:         m.TheoreticalMaxTPS,
-		Status:                    m.Status,
-		Log:                       m.Log.Entries(),
-		PendingEvents:             append([]PendingEvent(nil), m.pendingEvents...),
+		ExitCostRBTC:                       m.ExitCostRBTC,
+		RBTCDepositsTriggered:              m.RBTCDepositsTriggered,
+		RBTCWithdrawalsTriggered:           m.RBTCWithdrawalsTriggered,
+		USDRIFDepositsTriggered:            m.USDRIFDepositsTriggered,
+		USDRIFWithdrawalsTriggered:         m.USDRIFWithdrawalsTriggered,
+		TheoreticalMaxTPS:                  m.TheoreticalMaxTPS,
+		Status:                             m.Status,
+		Log:                                m.Log.Entries(),
+		PendingEvents:                      append([]PendingEvent(nil), m.pendingEvents...),
 	}
 }
