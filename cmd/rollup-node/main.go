@@ -32,10 +32,11 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/urfave/cli/v2"
 
+	"github.com/jurajpiar/rollup/internal/keyderive"
+
 	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
 	batcherconfig "github.com/ethereum-optimism/optimism/op-batcher/config"
 	"github.com/ethereum-optimism/optimism/op-batcher/flags"
-	ps "github.com/ethereum-optimism/optimism/op-proposer/proposer"
 	"github.com/ethereum-optimism/optimism/op-node/config"
 	"github.com/ethereum-optimism/optimism/op-node/metrics"
 	opnode "github.com/ethereum-optimism/optimism/op-node/node"
@@ -44,6 +45,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/interop"
 	opsync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
+	ps "github.com/ethereum-optimism/optimism/op-proposer/proposer"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	opeth "github.com/ethereum-optimism/optimism/op-service/eth"
 	oplog "github.com/ethereum-optimism/optimism/op-service/log"
@@ -216,15 +218,21 @@ func main() {
 				Value:   1,
 				EnvVars: []string{"PROPOSER_GAME_TYPE"},
 			},
-		// Config file
-		&cli.StringFlag{
-			Name:    "config",
-			Usage:   "Path to TOML config file for overriding subsystem defaults (batcher, proposer, op-node)",
-			EnvVars: []string{"ROLLUP_NODE_CONFIG"},
-		},
-		// Consensus health watchdog flags
-		&cli.DurationFlag{
-			Name:    "consensus-monitor-window",
+			// Master key for deriving batcher/proposer keys
+			&cli.StringFlag{
+				Name:    "master-private-key",
+				Usage:   "Master private key from which batcher and proposer keys are derived (used when individual keys are not set)",
+				EnvVars: []string{"MASTER_PRIVATE_KEY"},
+			},
+			// Config file
+			&cli.StringFlag{
+				Name:    "config",
+				Usage:   "Path to TOML config file for overriding subsystem defaults (batcher, proposer, op-node)",
+				EnvVars: []string{"ROLLUP_NODE_CONFIG"},
+			},
+			// Consensus health watchdog flags
+			&cli.DurationFlag{
+				Name:    "consensus-monitor-window",
 				Usage:   "Time window for counting consensus engine errors before triggering a restart",
 				Value:   2 * time.Minute,
 				EnvVars: []string{"CONSENSUS_MONITOR_WINDOW"},
@@ -421,6 +429,34 @@ func runRollupNode(cliCtx *cli.Context) error {
 			return nil
 		}(), "")
 
+	// Derive batcher/proposer keys from master key when not explicitly set
+	masterPrivateKey := CoreSetting(cliCtx.IsSet("master-private-key"), cliCtx.String("master-private-key"),
+		func() *string {
+			if tomlCfg != nil {
+				return tomlCfg.MasterPrivateKey
+			}
+			return nil
+		}(), "")
+
+	if masterPrivateKey != "" {
+		if batcherPrivateKey == "" && withBatcher {
+			derivedKey, derivedAddr, err := keyderive.DeriveKey(masterPrivateKey, keyderive.RoleBatcher)
+			if err != nil {
+				return fmt.Errorf("failed to derive batcher key from master key: %w", err)
+			}
+			batcherPrivateKey = derivedKey
+			log.Info("Derived batcher private key from master key", "address", derivedAddr.Hex())
+		}
+		if proposerPrivateKey == "" && withProposer {
+			derivedKey, derivedAddr, err := keyderive.DeriveKey(masterPrivateKey, keyderive.RoleProposer)
+			if err != nil {
+				return fmt.Errorf("failed to derive proposer key from master key: %w", err)
+			}
+			proposerPrivateKey = derivedKey
+			log.Info("Derived proposer private key from master key", "address", derivedAddr.Hex())
+		}
+	}
+
 	// Ensure JWT secret exists
 	if err := ensureJWTSecret(resolvedJWTSecret); err != nil {
 		return fmt.Errorf("failed to ensure JWT secret: %w", err)
@@ -434,14 +470,24 @@ func runRollupNode(cliCtx *cli.Context) error {
 
 	// Validate batcher/proposer settings early
 	if withBatcher && batcherPrivateKey == "" {
-		return fmt.Errorf("batcher private key is required when batcher is enabled (set via --batcher-private-key or [batcher] private_key in config)")
+		return fmt.Errorf("batcher private key is required when batcher is enabled (set via --batcher-private-key, [batcher] private_key, or --master-private-key)")
 	}
 	if withProposer {
 		if proposerPrivateKey == "" {
-			return fmt.Errorf("proposer private key is required when proposer is enabled (set via --proposer-private-key or [proposer] private_key in config)")
+			return fmt.Errorf("proposer private key is required when proposer is enabled (set via --proposer-private-key, [proposer] private_key, or --master-private-key)")
 		}
 		if proposerDGFAddress == "" {
 			return fmt.Errorf("dispute-game-factory-address is required when proposer is enabled (set via --dispute-game-factory-address, [proposer] dgf_address in config, or workdir auto-discovery)")
+		}
+	}
+
+	// Warn if batcher and proposer ended up with the same key (nonce contention)
+	if withBatcher && withProposer && batcherPrivateKey != "" && proposerPrivateKey != "" {
+		bk := strings.TrimPrefix(batcherPrivateKey, "0x")
+		pk := strings.TrimPrefix(proposerPrivateKey, "0x")
+		if strings.EqualFold(bk, pk) {
+			log.Warn("Batcher and proposer are using the same private key -- this causes L1 nonce contention. " +
+				"Use --master-private-key to auto-derive separate keys, or set distinct --batcher-private-key and --proposer-private-key.")
 		}
 	}
 
@@ -1100,8 +1146,8 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 	nodeCfg := &config.Config{
 		L1: &config.L1EndpointConfig{
 			L1NodeAddr:       l1RPC,
-			L1TrustRPC:       true,                  // RSK default: trust L1 RPC for PoW chains
-			L1RPCKind:        sources.RPCKindBasic,   // RSK default: doesn't support eth_getBlockReceipts
+			L1TrustRPC:       true,                 // RSK default: trust L1 RPC for PoW chains
+			L1RPCKind:        sources.RPCKindBasic, // RSK default: doesn't support eth_getBlockReceipts
 			RateLimit:        0,
 			BatchSize:        20,
 			HttpPollInterval: time.Millisecond * 100,
@@ -1129,7 +1175,7 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			SyncMode:           opsync.CLSync,
 			SkipSyncStartCheck: true, // RSK default: skip L1-origin sanity checks
 		},
-		L1EpochPollInterval: 0,                                    // RSK default: disabled
+		L1EpochPollInterval: 0, // RSK default: disabled
 		SafeDBPath:          filepath.Join(datadir, "safedb"),
 		InteropConfig:       &interop.Config{},
 		Cancel: func(err error) {
@@ -1347,8 +1393,8 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			SafeAbortNonceTooLowCount: 3,
 			FeeLimitMultiplier:        5,
 			FeeLimitThresholdGwei:     100.0,
-			MinTipCapGwei:             0,     // RSK uses legacy gas pricing; tip is not meaningful
-			MinBaseFeeGwei:            0,     // Let RSK's eth_gasPrice drive the fee (currently ~0.0076 gwei)
+			MinTipCapGwei:             0, // RSK uses legacy gas pricing; tip is not meaningful
+			MinBaseFeeGwei:            0, // Let RSK's eth_gasPrice drive the fee (currently ~0.0076 gwei)
 			RebroadcastInterval:       12 * time.Second,
 			ResubmissionTimeout:       48 * time.Second,
 			NetworkTimeout:            10 * time.Second,
@@ -1358,7 +1404,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			TxNotInMempoolTimeout:     2 * time.Minute,
 			ReceiptQueryInterval:      1 * time.Second,
 			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
-			UseLegacyTx:              true,                  // RSK doesn't support EIP-1559 tx type
+			UseLegacyTx:               true,                 // RSK doesn't support EIP-1559 tx type
 		},
 
 		LogConfig: oplog.CLIConfig{
@@ -1469,8 +1515,8 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 			SafeAbortNonceTooLowCount: 3,
 			FeeLimitMultiplier:        5,
 			FeeLimitThresholdGwei:     100.0,
-			MinTipCapGwei:             0,     // RSK uses legacy gas pricing
-			MinBaseFeeGwei:            0,     // Let RSK's eth_gasPrice drive the fee
+			MinTipCapGwei:             0, // RSK uses legacy gas pricing
+			MinBaseFeeGwei:            0, // Let RSK's eth_gasPrice drive the fee
 			RebroadcastInterval:       12 * time.Second,
 			ResubmissionTimeout:       48 * time.Second,
 			NetworkTimeout:            10 * time.Second,
@@ -1480,7 +1526,7 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 			TxNotInMempoolTimeout:     2 * time.Minute,
 			ReceiptQueryInterval:      1 * time.Second,
 			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
-			UseLegacyTx:              true,                  // RSK doesn't support EIP-1559 tx type
+			UseLegacyTx:               true,                 // RSK doesn't support EIP-1559 tx type
 		},
 
 		LogConfig: oplog.CLIConfig{

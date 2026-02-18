@@ -61,6 +61,11 @@ type RollupNodeConfig struct {
 	// Relative paths are resolved from the config file's directory.
 	Workdir *string `toml:"workdir"`
 
+	// Master private key used to derive batcher/proposer keys when they are
+	// not explicitly set. Uses the same keccak256-based derivation as
+	// deploy-rollup so operators only need to manage a single secret.
+	MasterPrivateKey *string `toml:"master_private_key"`
+
 	Batcher  *BatcherTOML  `toml:"batcher"`
 	Proposer *ProposerTOML `toml:"proposer"`
 	Node     *NodeTOML     `toml:"node"`
@@ -248,6 +253,9 @@ func loadConfig(path string) (*RollupNodeConfig, error) {
 	}
 
 	// Log warnings for private keys in config
+	if cfg.MasterPrivateKey != nil {
+		log.Warn("Master private key loaded from config file -- ensure this file is not committed to version control")
+	}
 	if cfg.Batcher != nil && cfg.Batcher.PrivateKey != nil {
 		log.Warn("Batcher private key loaded from config file -- ensure this file is not committed to version control")
 	}

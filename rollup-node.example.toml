@@ -64,6 +64,16 @@
 # Requires workdir to be set.
 # log_to_file = false
 
+# Master private key for deriving batcher and proposer signing keys.
+# When set, rollup-node will derive role-specific keys using
+# keccak256(masterKeyBytes || role) — the same scheme deploy-rollup uses.
+# This avoids L1 nonce contention between batcher and proposer.
+# Individual [batcher] private_key / [proposer] private_key take precedence.
+#
+# WARNING: storing private keys in config files risks secret leaks.
+# Ensure this file has restricted permissions and is NOT committed to version control.
+# master_private_key = ""
+
 # ==============================================================================
 # Batcher (batch submitter) configuration
 # Enable with enabled = true (replaces --with-batcher CLI flag).
@@ -73,6 +83,7 @@
 
 # WARNING: storing private keys in config files risks secret leaks.
 # Ensure this file has restricted permissions and is NOT committed to version control.
+# Alternatively, set master_private_key above to auto-derive this key.
 # private_key = ""
 # How often the batcher polls L2 for new blocks.
 # poll_interval = "2s"
@@ -184,7 +195,9 @@
 
 # WARNING: storing private keys in config files risks secret leaks.
 # Ensure this file has restricted permissions and is NOT committed to version control.
+# Alternatively, set master_private_key above to auto-derive this key.
 # private_key = ""
+
 # How often to check whether it's time to propose an output root.
 # poll_interval = "2s"
 
