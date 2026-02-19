@@ -777,6 +777,26 @@ func (m *AnalysisModel) chartLayoutRows() int {
 	return pairedRows + fullWidth
 }
 
+// headerHeight returns the number of terminal lines the header occupies.
+// When the run legend is too wide to fit alongside the status text, it wraps
+// to a third line.
+func (m *AnalysisModel) headerHeight(termW int) int {
+	runIDs := m.watcher.RunIDs()
+	nRuns := len(runIDs)
+	if nRuns == 0 || termW <= 0 {
+		return 2
+	}
+	statusWidth := 45 // approximate "Runs: N   Rows: NNNNN   Elapsed: XXmXXs"
+	legendWidth := 3  // "   " prefix
+	for _, id := range runIDs {
+		legendWidth += len(fmt.Sprintf("Run %d ", id))
+	}
+	if statusWidth+legendWidth <= termW {
+		return 2
+	}
+	return 3
+}
+
 func (m *AnalysisModel) chartSize(termW, termH int) (int, int) {
 	cols := 2
 	chartRows := m.chartLayoutRows()
@@ -793,8 +813,9 @@ func (m *AnalysisModel) chartSize(termW, termH int) (int, int) {
 	if m.showLog {
 		logOverhead = m.logLines + 3
 	}
-	// header (2) + chartRows*(chartH + 3 border/title) + log panel + footer (1)
-	overhead := chartRows*3 + logOverhead + 3
+	headerH := m.headerHeight(termW)
+	// headerH + chartRows*(chartH + 3 border/title) + log panel + footer (1)
+	overhead := chartRows*3 + logOverhead + headerH + 1
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -1173,14 +1194,20 @@ func (m AnalysisModel) View() string {
 		len(runIDs), totalRows, elapsed,
 	))
 
-	// Run legend
+	// Run legend — place on a separate line when it would overflow terminal width.
 	var legendParts []string
 	for _, id := range runIDs {
 		style := runColor(id)
 		legendParts = append(legendParts, style.Render(fmt.Sprintf("Run %d", id)))
 	}
 	if len(legendParts) > 0 {
-		headerLine2 += "   " + strings.Join(legendParts, " ")
+		legendStr := strings.Join(legendParts, " ")
+		combined := headerLine2 + "   " + legendStr
+		if lipgloss.Width(combined) <= m.width {
+			headerLine2 = combined
+		} else {
+			headerLine2 += "\n" + legendStr
+		}
 	}
 
 	header := headerLine1 + "\n" + headerLine2

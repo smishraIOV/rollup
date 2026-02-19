@@ -566,6 +566,23 @@ func (m *standaloneModel) initCharts(w, h int) {
 	}
 }
 
+func (m *standaloneModel) headerHeight(termW int) int {
+	runIDs := m.watcher.getRunIDs()
+	nRuns := len(runIDs)
+	if nRuns == 0 || termW <= 0 {
+		return 2
+	}
+	statusWidth := 45 // approximate "Runs: N   Rows: NNNNN   Elapsed: XXmXXs"
+	legendWidth := 3  // "   " prefix
+	for _, id := range runIDs {
+		legendWidth += len(fmt.Sprintf("Run %d ", id))
+	}
+	if statusWidth+legendWidth <= termW {
+		return 2
+	}
+	return 3
+}
+
 func (m *standaloneModel) chartSize(termW, termH int) (int, int) {
 	cols := 2
 	chartRows := 4
@@ -575,7 +592,9 @@ func (m *standaloneModel) chartSize(termW, termH int) (int, int) {
 		chartW = 20
 	}
 
-	overhead := chartRows*3 + 9
+	headerH := m.headerHeight(termW)
+	// headerH + chartRows*(chartH + 3 border/title) + log(6) + footer(1)
+	overhead := chartRows*3 + headerH + 7
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -809,7 +828,13 @@ func (m standaloneModel) View() string {
 	}
 	headerLine2 := saStatusStyle.Render(fmt.Sprintf("Runs: %d   Rows: %d   Elapsed: %s", len(runIDs), totalRows, elapsed))
 	if len(legendParts) > 0 {
-		headerLine2 += "   " + strings.Join(legendParts, " ")
+		legendStr := strings.Join(legendParts, " ")
+		combined := headerLine2 + "   " + legendStr
+		if lipgloss.Width(combined) <= m.width {
+			headerLine2 = combined
+		} else {
+			headerLine2 += "\n" + legendStr
+		}
 	}
 	header := headerLine1 + "\n" + headerLine2
 
