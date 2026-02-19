@@ -335,3 +335,45 @@ enable_all = true
 # Raw = compressed / compression_ratio. Useful for measuring compression
 # efficiency at different data volumes (tx rates).
 # data_per_tx = true
+
+# ==============================================================================
+# Live: configuration for the real-time analysis TUI (--live mode)
+#
+# Controls which chart panels and overlays are displayed, log buffer sizing,
+# and the default chart time window.
+# ==============================================================================
+[live]
+# Which chart panels to display, in order. Comment out or remove entries to
+# hide panels you don't need. Available panels:
+#
+#   "tps"                   — Transactions per second
+#   "l2_tx_cost"            — L2 transaction cost in RBTC
+#   "l2_tx_speed"           — L2 transaction confirmation speed in seconds
+#   "txs_per_block"         — Number of transactions per L2 block
+#   "batcher_post_cost"     — Cost of batcher L1 posts in RBTC
+#   "compression_ratio"     — Batcher channel compression ratio
+#   "deposits_withdrawals"  — Deposit and withdrawal counts (full-width)
+#
+# Default: all panels.
+# panels = ["tps", "l2_tx_cost", "l2_tx_speed", "txs_per_block", "batcher_post_cost", "compression_ratio", "deposits_withdrawals"]
+
+# Show the action log panel below the charts.
+# The action log displays experiment progress, warnings, and errors.
+# Default: true
+# show_log = true
+
+# Number of visible log lines in the compact action log panel.
+# The full log is always accessible via the 'l' key overlay.
+# Default: 3
+# log_lines = 3
+
+# Maximum number of log entries kept in the ring buffer.
+# Older entries are discarded when the buffer is full.
+# Default: 200
+# log_buffer_size = 200
+
+# Default time window for chart X-axis (Go duration syntax).
+# Charts auto-fit to data on first load, but this sets the initial window
+# and the baseline for zoom reset (0 key).
+# Default: "5m"
+# time_window = "5m"

@@ -43,8 +43,18 @@ The experiment is configured via a TOML file that defines:
 			},
 			&cli.StringFlag{
 				Name:    "batcher-bin",
-				Usage:   "Path to compiled batcher binary (if omitted, the experiment runs without batcher management)",
+				Usage:   "Path to compiled batcher binary (overrides TOML target.batcher_bin)",
 				EnvVars: []string{"BATCHER_BIN"},
+			},
+			&cli.StringFlag{
+				Name:    "rollup-node-bin",
+				Usage:   "Path to compiled rollup-node binary (overrides TOML target.rollup_node_bin)",
+				EnvVars: []string{"ROLLUP_NODE_BIN"},
+			},
+			&cli.StringFlag{
+				Name:    "rollup-node-config",
+				Usage:   "Path to rollup-node TOML config (overrides TOML target.rollup_node_config)",
+				EnvVars: []string{"ROLLUP_NODE_CONFIG"},
 			},
 			&cli.BoolFlag{
 				Name:  "no-batcher",
@@ -83,22 +93,25 @@ func runExperiment(cliCtx *cli.Context) error {
 	case "error":
 		logLevel = slog.LevelError
 	}
-	// In live mode, route logs to the TUI action log panel instead of
-	// stdout/stderr to avoid display corruption on the altscreen.
-	var actionLog *experimentLog
-	var logger *slog.Logger
-	if cliCtx.Bool("live") {
-		actionLog = newExperimentLog(200)
-		logger = slog.New(newTUILogHandler(actionLog, logLevel))
-	} else {
-		logger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
-	}
-
 	// Load experiment config
 	configPath := cliCtx.String("config")
 	cfg, err := LoadExperimentConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
+	}
+
+	// Resolve live TUI config (needed before logger setup for log buffer size).
+	liveCfg := ResolveLiveConfig(cfg.Live)
+
+	// In live mode, route logs to the TUI action log panel instead of
+	// stdout/stderr to avoid display corruption on the altscreen.
+	var actionLog *experimentLog
+	var logger *slog.Logger
+	if cliCtx.Bool("live") {
+		actionLog = newExperimentLog(liveCfg.LogBufferSize)
+		logger = slog.New(newTUILogHandler(actionLog, logLevel))
+	} else {
+		logger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	}
 	logger.Info("Loaded experiment config", "path", configPath)
 
@@ -117,9 +130,9 @@ func runExperiment(cliCtx *cli.Context) error {
 		"deposit_erc20_value", simCfg.DepositERC20Value.Describe(),
 	)
 
-	// Expand batcher sweep
-	batcherRuns := ExpandBatcherSweep(cfg.Batcher)
-	logger.Info("Batcher sweep expanded", "runs", len(batcherRuns))
+	// Expand full sweep (batcher + chain knobs)
+	batcherRuns := ExpandSweep(cfg.Batcher, cfg.Chain)
+	logger.Info("Sweep expanded", "runs", len(batcherRuns))
 	for i, run := range batcherRuns {
 		logger.Info("  Run config",
 			"run", i+1,
@@ -127,8 +140,14 @@ func runExperiment(cliCtx *cli.Context) error {
 			"max_channel_duration", run.MaxChannelDuration,
 			"max_blocks_per_span_batch", run.MaxBlocksPerSpanBatch,
 			"max_pending_tx", run.MaxPendingTx,
+			"gas_limit", run.GasLimit,
+			"block_time", run.BlockTime,
 		)
 	}
+
+	// Check if block_time sweep requires rollup-node management
+	hasBlockTimeSweep := cfg.Chain.BlockTime.IsSweep()
+	hasGasLimitSweep := cfg.Chain.GasLimit.IsSweep() || (len(cfg.Chain.GasLimit.Values) == 1 && cfg.Chain.GasLimit.Values[0] > 0)
 
 	// Validate batcher runs against rollup fork schedule
 	if cfg.Target.WorkDir != "" {
@@ -168,11 +187,39 @@ func runExperiment(cliCtx *cli.Context) error {
 		os.WriteFile(filepath.Join(outputDir, "experiment.toml"), cfgData, 0644)
 	}
 
+	// Resolve binary paths: CLI flags override TOML values
+	batcherBin := cliCtx.String("batcher-bin")
+	if batcherBin == "" {
+		batcherBin = cfg.Target.BatcherBin
+	}
+	rollupNodeBin := cliCtx.String("rollup-node-bin")
+	if rollupNodeBin == "" {
+		rollupNodeBin = cfg.Target.RollupNodeBin
+	}
+	rollupNodeConfig := cliCtx.String("rollup-node-config")
+	if rollupNodeConfig == "" {
+		rollupNodeConfig = cfg.Target.RollupNodeConfig
+	}
+
+	// Validate that rollup-node binary/config are available when block_time is swept
+	if hasBlockTimeSweep {
+		if rollupNodeBin == "" {
+			return fmt.Errorf("block_time sweep requires --rollup-node-bin or target.rollup_node_bin in TOML")
+		}
+		if rollupNodeConfig == "" {
+			return fmt.Errorf("block_time sweep requires --rollup-node-config or target.rollup_node_config in TOML")
+		}
+	}
+
+	// Validate that workdir is set when gas_limit sweep is active
+	if hasGasLimitSweep && cfg.Target.WorkDir == "" {
+		return fmt.Errorf("gas_limit sweep requires target.workdir to be set (for SystemConfig contract address)")
+	}
+
 	// Setup batcher process manager
 	noBatcher := cliCtx.Bool("no-batcher")
 	var batcherProc *BatcherProcess
 	if !noBatcher {
-		batcherBin := cliCtx.String("batcher-bin")
 		if batcherBin != "" {
 			resolved, err := ResolveBatcherBinary(batcherBin)
 			if err != nil {
@@ -181,9 +228,31 @@ func runExperiment(cliCtx *cli.Context) error {
 			batcherProc = NewBatcherProcess(logger, resolved)
 			logger.Info("Batcher process manager initialized", "binary", resolved)
 		} else {
-			logger.Info("No batcher binary specified; batcher management disabled (use --batcher-bin or --no-batcher)")
+			logger.Info("No batcher binary specified; batcher management disabled (use --batcher-bin, target.batcher_bin, or --no-batcher)")
 			noBatcher = true
 		}
+	}
+
+	// Setup rollup-node process manager for block_time sweep
+	var nodeProc *NodeProcess
+	if hasBlockTimeSweep {
+		resolved, err := ResolveNodeBinary(rollupNodeBin)
+		if err != nil {
+			return fmt.Errorf("resolve rollup-node binary: %w", err)
+		}
+		nodeProc = NewNodeProcess(logger, resolved, rollupNodeConfig)
+		logger.Info("Rollup-node process manager initialized", "binary", resolved, "config", rollupNodeConfig)
+	}
+
+	// Setup gas limit changer for gas_limit sweep
+	var gasChanger *GasLimitChanger
+	if hasGasLimitSweep {
+		gc, err := NewGasLimitChanger(logger, cfg.Target)
+		if err != nil {
+			return fmt.Errorf("init gas limit changer: %w", err)
+		}
+		gasChanger = gc
+		logger.Info("Gas limit changer initialized")
 	}
 
 	// Setup signal handling
@@ -206,12 +275,13 @@ func runExperiment(cliCtx *cli.Context) error {
 		sampleCh = make(chan ExperimentSample, 256)
 		watcher := NewCSVWatcherWithChannel(sampleCh)
 		go watcher.Run()
-		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog)
+		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog, &liveCfg)
 		logger.Info("Live analysis TUI started")
 	}
 
 	// Run experiments
 	var results []*RunResult
+	var lastBlockTime, lastGasLimit uint64
 	for i, batcherCfg := range batcherRuns {
 		runID := i + 1
 		logger.Info("=== Starting experiment run ===",
@@ -219,13 +289,42 @@ func runExperiment(cliCtx *cli.Context) error {
 			"total_runs", len(batcherRuns),
 		)
 
+		// Handle block_time change (requires rollup-node restart)
+		if nodeProc != nil && batcherCfg.BlockTime > 0 && batcherCfg.BlockTime != lastBlockTime {
+			logger.Info("Block time changed, restarting rollup-node",
+				"old", lastBlockTime,
+				"new", batcherCfg.BlockTime,
+			)
+			if err := nodeProc.Stop(); err != nil {
+				logger.Warn("Error stopping rollup-node", "err", err)
+			}
+			if err := nodeProc.Start(ctx, cfg.Target.WorkDir, batcherCfg.BlockTime); err != nil {
+				return fmt.Errorf("restart rollup-node for block_time=%d: %w", batcherCfg.BlockTime, err)
+			}
+			if err := nodeProc.WaitHealthy(ctx, cfg.Target); err != nil {
+				return fmt.Errorf("rollup-node not healthy after restart: %w", err)
+			}
+			lastBlockTime = batcherCfg.BlockTime
+		}
+
+		// Handle gas_limit change (runtime via SystemConfig)
+		if gasChanger != nil && batcherCfg.GasLimit > 0 && batcherCfg.GasLimit != lastGasLimit {
+			logger.Info("Gas limit changed, calling SystemConfig.setGasLimit",
+				"old", lastGasLimit,
+				"new", batcherCfg.GasLimit,
+			)
+			if err := gasChanger.SetGasLimit(ctx, batcherCfg.GasLimit); err != nil {
+				return fmt.Errorf("set gas limit to %d for run %d: %w", batcherCfg.GasLimit, runID, err)
+			}
+			lastGasLimit = batcherCfg.GasLimit
+		}
+
 		// Start batcher with this run's config
 		if batcherProc != nil {
 			if err := batcherProc.Start(ctx, cfg.Target, batcherCfg); err != nil {
 				logger.Error("Failed to start batcher", "err", err)
 				return fmt.Errorf("start batcher for run %d: %w", runID, err)
 			}
-			// Wait for batcher to initialize
 			time.Sleep(3 * time.Second)
 		}
 
@@ -252,7 +351,6 @@ func runExperiment(cliCtx *cli.Context) error {
 			if err := batcherProc.Stop(); err != nil {
 				logger.Warn("Error stopping batcher", "err", err)
 			}
-			// Cool down between runs
 			if i < len(batcherRuns)-1 {
 				logger.Info("Cooling down between runs...", "cooldown", "5s")
 				time.Sleep(5 * time.Second)
@@ -265,6 +363,13 @@ func runExperiment(cliCtx *cli.Context) error {
 			logger.Info("Experiment cancelled, stopping after run", "run", runID)
 			goto generateReport
 		default:
+		}
+	}
+
+	// Stop rollup-node if we were managing it
+	if nodeProc != nil {
+		if err := nodeProc.Stop(); err != nil {
+			logger.Warn("Error stopping rollup-node", "err", err)
 		}
 	}
 

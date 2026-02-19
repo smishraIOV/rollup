@@ -18,7 +18,66 @@ type ExperimentConfig struct {
 	Target      TargetConfig      `toml:"target"`
 	Simulation  SimulationConfig  `toml:"simulation"`
 	Batcher     BatcherKnobs      `toml:"batcher"`
+	Chain       ChainKnobs        `toml:"chain"`
 	Measurement MeasurementConfig `toml:"measurements"`
+	Live        LiveConfig        `toml:"live"`
+}
+
+// LiveConfig configures the analysis TUI shown in --live mode.
+type LiveConfig struct {
+	Panels        []string `toml:"panels"`
+	ShowLog       *bool    `toml:"show_log"`
+	LogLines      int      `toml:"log_lines"`
+	LogBufferSize int      `toml:"log_buffer_size"`
+	TimeWindow    string   `toml:"time_window"`
+}
+
+// AllPanelNames returns the full ordered list of available TUI panel keys.
+func AllPanelNames() []string {
+	return []string{
+		"tps", "l2_tx_cost", "l2_tx_speed", "txs_per_block",
+		"batcher_post_cost", "compression_ratio", "deposits_withdrawals",
+	}
+}
+
+// ResolvedLiveConfig holds the parsed, defaults-applied live TUI configuration.
+type ResolvedLiveConfig struct {
+	Panels        []string
+	ShowLog       bool
+	LogLines      int
+	LogBufferSize int
+	TimeWindow    time.Duration
+}
+
+// ResolveLiveConfig applies defaults and parses the LiveConfig.
+func ResolveLiveConfig(lc LiveConfig) ResolvedLiveConfig {
+	r := ResolvedLiveConfig{
+		Panels:        lc.Panels,
+		ShowLog:       true,
+		LogLines:      lc.LogLines,
+		LogBufferSize: lc.LogBufferSize,
+	}
+	if len(r.Panels) == 0 {
+		r.Panels = AllPanelNames()
+	}
+	if lc.ShowLog != nil {
+		r.ShowLog = *lc.ShowLog
+	}
+	if r.LogLines <= 0 {
+		r.LogLines = 3
+	}
+	if r.LogBufferSize <= 0 {
+		r.LogBufferSize = 200
+	}
+	if lc.TimeWindow != "" {
+		if d, err := time.ParseDuration(lc.TimeWindow); err == nil && d > 0 {
+			r.TimeWindow = d
+		}
+	}
+	if r.TimeWindow <= 0 {
+		r.TimeWindow = 5 * time.Minute
+	}
+	return r
 }
 
 // TargetConfig specifies the running L2 infrastructure to connect to.
@@ -28,6 +87,18 @@ type TargetConfig struct {
 	NodeRPC    string `toml:"node_rpc"`
 	PrivateKey string `toml:"private_key"`
 	WorkDir    string `toml:"workdir"`
+
+	BatcherBin       string `toml:"batcher_bin"`
+	RollupNodeBin    string `toml:"rollup_node_bin"`
+	RollupNodeConfig string `toml:"rollup_node_config"`
+}
+
+// ChainKnobs defines L2 chain-level parameters that can be swept.
+// gas_limit is changed at runtime via SystemConfig.setGasLimit() on L1.
+// block_time requires editing rollup.json and restarting rollup-node.
+type ChainKnobs struct {
+	GasLimit  SweepValue `toml:"gas_limit"`
+	BlockTime SweepValue `toml:"block_time"`
 }
 
 // SimulationConfig defines the dynamic simulation parameters.
@@ -333,7 +404,8 @@ func ParseLength(s string) (ParsedLength, error) {
 	return ParsedLength{Mode: LengthTime, Duration: d}, nil
 }
 
-// BatcherRunConfig holds the resolved batcher knobs for a single experiment run.
+// BatcherRunConfig holds the resolved knobs for a single experiment run,
+// including both batcher configuration and chain-level parameters.
 type BatcherRunConfig struct {
 	MaxL1TxSize           uint64
 	MaxChannelDuration    uint64
@@ -342,11 +414,15 @@ type BatcherRunConfig struct {
 	BatchType             uint
 	CompressionAlgo       string
 	SubSafetyMargin       uint64
+
+	GasLimit  uint64
+	BlockTime uint64
 }
 
-// ExpandBatcherSweep computes the cartesian product of all batcher sweep values,
-// producing one BatcherRunConfig per experiment run.
-func ExpandBatcherSweep(b BatcherKnobs) []BatcherRunConfig {
+// ExpandSweep computes the cartesian product of all batcher and chain sweep
+// values, producing one BatcherRunConfig per experiment run. Runs are sorted
+// with block_time as the outermost dimension to minimise rollup-node restarts.
+func ExpandSweep(b BatcherKnobs, c ChainKnobs) []BatcherRunConfig {
 	batchType := uint(0) // SingularBatch default
 	if b.BatchType != nil {
 		batchType = *b.BatchType
@@ -364,26 +440,40 @@ func ExpandBatcherSweep(b BatcherKnobs) []BatcherRunConfig {
 	chanDurs := ensureValues(b.MaxChannelDuration.Values, 0)
 	spanBatch := ensureValues(b.MaxBlocksPerSpanBatch.Values, 0)
 	pendTx := ensureValues(b.MaxPendingTx.Values, 1)
+	gasLimits := ensureValues(c.GasLimit.Values, 0)
+	blockTimes := ensureValues(c.BlockTime.Values, 0)
 
 	var runs []BatcherRunConfig
-	for _, ts := range txSizes {
-		for _, cd := range chanDurs {
-			for _, sb := range spanBatch {
-				for _, pt := range pendTx {
-					runs = append(runs, BatcherRunConfig{
-						MaxL1TxSize:           ts,
-						MaxChannelDuration:    cd,
-						MaxBlocksPerSpanBatch: sb,
-						MaxPendingTx:          pt,
-						BatchType:             batchType,
-						CompressionAlgo:       comprAlgo,
-						SubSafetyMargin:       subSafety,
-					})
+	for _, bt := range blockTimes {
+		for _, gl := range gasLimits {
+			for _, ts := range txSizes {
+				for _, cd := range chanDurs {
+					for _, sb := range spanBatch {
+						for _, pt := range pendTx {
+							runs = append(runs, BatcherRunConfig{
+								MaxL1TxSize:           ts,
+								MaxChannelDuration:    cd,
+								MaxBlocksPerSpanBatch: sb,
+								MaxPendingTx:          pt,
+								BatchType:             batchType,
+								CompressionAlgo:       comprAlgo,
+								SubSafetyMargin:       subSafety,
+								GasLimit:              gl,
+								BlockTime:             bt,
+							})
+						}
+					}
 				}
 			}
 		}
 	}
 	return runs
+}
+
+// ExpandBatcherSweep is a backward-compatible wrapper that expands only batcher
+// knobs (no chain-level sweep). Use ExpandSweep for the full cartesian product.
+func ExpandBatcherSweep(b BatcherKnobs) []BatcherRunConfig {
+	return ExpandSweep(b, ChainKnobs{})
 }
 
 // ensureValues returns values if non-empty, otherwise a slice with the default.

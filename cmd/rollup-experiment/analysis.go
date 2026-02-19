@@ -60,9 +60,6 @@ var (
 			Foreground(lipgloss.Color("196"))
 )
 
-// anLogLines is the number of visible log entries in the Action Log panel.
-const anLogLines = 3
-
 // ---------------------------------------------------------------------------
 // experimentLog -- concurrent-safe log buffer for the TUI action log
 // ---------------------------------------------------------------------------
@@ -178,11 +175,6 @@ func runLabel(runID int) string {
 // Chart helpers (adapted from monitor TUI)
 // ---------------------------------------------------------------------------
 
-const (
-	anNumCharts         = 7
-	anDefaultTimeWindow = 5 * time.Minute
-)
-
 type anChartScale struct {
 	yZoom   float64
 	timeWin time.Duration
@@ -227,9 +219,9 @@ func anFmtSummaryVal(v float64, format string) string {
 	return fmt.Sprintf(format, v)
 }
 
-func anZoomIndicator(s anChartScale) string {
+func anZoomIndicator(s anChartScale, defaultTimeWin time.Duration) string {
 	yDefault := s.yZoom == 1.0
-	tDefault := s.timeWin == anDefaultTimeWindow
+	tDefault := s.timeWin == defaultTimeWin
 	if yDefault && tDefault {
 		return ""
 	}
@@ -535,11 +527,13 @@ func sampleToMetricMap(s ExperimentSample) map[string]float64 {
 
 type analysisTickMsg time.Time
 
-// chartPanel describes one of the 7 chart panels.
+// chartPanel describes one chart panel in the analysis TUI.
 type chartPanel struct {
-	label  string
-	unit   string
-	format string
+	key       string // config key (e.g. "tps", "l2_tx_cost")
+	label     string
+	unit      string
+	format    string
+	fullWidth bool // rendered full-width instead of in a 2-column pair
 	// extractFn returns the time series for a given metric from a snapshot.
 	extractFn func(snap monitor.Snapshot) []monitor.TimeValue
 	// summaryFn returns the summary snapshot for this metric.
@@ -547,27 +541,27 @@ type chartPanel struct {
 }
 
 var analysisPanels = []chartPanel{
-	{label: "TPS", unit: "tx/s", format: "%.2f",
+	{key: "tps", label: "TPS", unit: "tx/s", format: "%.2f",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.TPS },
 		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS },
 	},
-	{label: "L2 Tx Cost (RBTC)", unit: "RBTC", format: "%.8f",
+	{key: "l2_tx_cost", label: "L2 Tx Cost (RBTC)", unit: "RBTC", format: "%.8f",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCost },
 		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost },
 	},
-	{label: "L2 Tx Speed (s)", unit: "s", format: "%.2f",
+	{key: "l2_tx_speed", label: "L2 Tx Speed (s)", unit: "s", format: "%.2f",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxSpeed },
 		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Speed },
 	},
-	{label: "Txs / L2 Block", unit: "tx", format: "%.0f",
+	{key: "txs_per_block", label: "Txs / L2 Block", unit: "tx", format: "%.0f",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCount },
 		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Count },
 	},
-	{label: "Batcher Post Cost (RBTC)", unit: "RBTC", format: "%.8f",
+	{key: "batcher_post_cost", label: "Batcher Post Cost (RBTC)", unit: "RBTC", format: "%.8f",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.BatcherPostCost },
 		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherPostCost },
 	},
-	{label: "Compression Ratio", unit: "", format: "%.3f",
+	{key: "compression_ratio", label: "Compression Ratio", unit: "", format: "%.3f",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
 			if len(s.CompressionRatio) > 0 {
 				return s.CompressionRatio
@@ -581,7 +575,7 @@ var analysisPanels = []chartPanel{
 			return s.SumBatcherDataSize
 		},
 	},
-	{label: "Deposits & Withdrawals", unit: "", format: "%.0f",
+	{key: "deposits_withdrawals", label: "Deposits & Withdrawals", unit: "", format: "%.0f", fullWidth: true,
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
 			return append(s.Deposits, s.Withdrawals...)
 		},
@@ -589,20 +583,48 @@ var analysisPanels = []chartPanel{
 	},
 }
 
+// panelsByKey indexes analysisPanels by their config key.
+var panelsByKey = func() map[string]chartPanel {
+	m := make(map[string]chartPanel, len(analysisPanels))
+	for _, p := range analysisPanels {
+		m[p.key] = p
+	}
+	return m
+}()
+
+// filterPanels returns the subset of analysisPanels whose keys appear in names,
+// preserving the order from names. Unrecognised keys are silently ignored.
+func filterPanels(names []string) []chartPanel {
+	var out []chartPanel
+	for _, name := range names {
+		if p, ok := panelsByKey[name]; ok {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return analysisPanels
+	}
+	return out
+}
+
 // AnalysisModel is the Bubble Tea model for experiment analysis.
 type AnalysisModel struct {
 	watcher *CSVWatcher
 	dir     string
 
-	// Charts (7 panels, same as monitor)
-	charts [anNumCharts]timeserieslinechart.Model
+	// Active panels (filtered from analysisPanels by config).
+	activePanels []chartPanel
+	charts       []timeserieslinechart.Model
 
 	// Terminal dimensions
 	width, height int
 
 	// Chart zoom state
 	selectedChart int
-	chartScales   [anNumCharts]anChartScale
+	chartScales   []anChartScale
+
+	// Default time window from config
+	defaultTimeWindow time.Duration
 
 	// Refresh rate
 	pollInterval time.Duration
@@ -615,6 +637,8 @@ type AnalysisModel struct {
 
 	// Action log
 	actionLog       *experimentLog
+	showLog         bool
+	logLines        int
 	logScrollOffset int
 
 	// Overlay state
@@ -624,18 +648,33 @@ type AnalysisModel struct {
 }
 
 // NewAnalysisModel creates the analysis TUI model.
-func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog) AnalysisModel {
+func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig) AnalysisModel {
+	var cfg ResolvedLiveConfig
+	if liveCfg != nil {
+		cfg = *liveCfg
+	} else {
+		cfg = ResolveLiveConfig(LiveConfig{})
+	}
+
+	panels := filterPanels(cfg.Panels)
+
 	m := AnalysisModel{
-		watcher:      watcher,
-		dir:          dir,
-		width:        80,
-		height:       40,
-		pollInterval: pollInterval,
-		startTime:    time.Now(),
-		actionLog:    actionLog,
+		watcher:           watcher,
+		dir:               dir,
+		activePanels:      panels,
+		charts:            make([]timeserieslinechart.Model, len(panels)),
+		chartScales:       make([]anChartScale, len(panels)),
+		defaultTimeWindow: cfg.TimeWindow,
+		width:             80,
+		height:            40,
+		pollInterval:      pollInterval,
+		startTime:         time.Now(),
+		actionLog:         actionLog,
+		showLog:           cfg.ShowLog,
+		logLines:          cfg.LogLines,
 	}
 	for i := range m.chartScales {
-		m.chartScales[i] = anChartScale{yZoom: 1.0, timeWin: anDefaultTimeWindow}
+		m.chartScales[i] = anChartScale{yZoom: 1.0, timeWin: cfg.TimeWindow}
 	}
 	m.initCharts(80, 40)
 	return m
@@ -644,10 +683,10 @@ func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duratio
 func (m *AnalysisModel) initCharts(w, h int) {
 	cw, ch := m.chartSize(w, h)
 
-	for i, panel := range analysisPanels {
+	for i, panel := range m.activePanels {
 		opts := []timeserieslinechart.Option{
 			timeserieslinechart.WithXLabelFormatter(anElapsedTimeFormatter()),
-			timeserieslinechart.WithTimeRange(analysisEpoch, analysisEpoch.Add(anDefaultTimeWindow)),
+			timeserieslinechart.WithTimeRange(analysisEpoch, analysisEpoch.Add(m.defaultTimeWindow)),
 			timeserieslinechart.WithXYSteps(3, 2),
 		}
 		if panel.unit != "" {
@@ -659,17 +698,38 @@ func (m *AnalysisModel) initCharts(w, h int) {
 	}
 }
 
+// chartLayoutRows returns the number of visual rows the chart grid occupies.
+func (m *AnalysisModel) chartLayoutRows() int {
+	var regular, fullWidth int
+	for _, p := range m.activePanels {
+		if p.fullWidth {
+			fullWidth++
+		} else {
+			regular++
+		}
+	}
+	pairedRows := (regular + 1) / 2
+	return pairedRows + fullWidth
+}
+
 func (m *AnalysisModel) chartSize(termW, termH int) (int, int) {
 	cols := 2
-	chartRows := 4 // 3 paired rows + 1 full-width deposits row
+	chartRows := m.chartLayoutRows()
+	if chartRows < 1 {
+		chartRows = 1
+	}
 
 	chartW := (termW - 8) / cols
 	if chartW < 20 {
 		chartW = 20
 	}
 
-	// header (2) + chartRows*(chartH + 3 border/title) + log panel (anLogLines+3) + footer (1)
-	overhead := chartRows*3 + anLogLines + 6
+	logOverhead := 0
+	if m.showLog {
+		logOverhead = m.logLines + 3
+	}
+	// header (2) + chartRows*(chartH + 3 border/title) + log panel + footer (1)
+	overhead := chartRows*3 + logOverhead + 3
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -748,10 +808,10 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		// Chart selection
 		case "tab":
-			m.selectedChart = (m.selectedChart + 1) % anNumCharts
+			m.selectedChart = (m.selectedChart + 1) % len(m.activePanels)
 			return m, nil
 		case "shift+tab":
-			m.selectedChart = (m.selectedChart - 1 + anNumCharts) % anNumCharts
+			m.selectedChart = (m.selectedChart - 1 + len(m.activePanels)) % len(m.activePanels)
 			return m, nil
 
 		// Y-axis zoom
@@ -779,24 +839,24 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "0":
-			m.chartScales[m.selectedChart] = anChartScale{yZoom: 1.0, timeWin: anDefaultTimeWindow}
+			m.chartScales[m.selectedChart] = anChartScale{yZoom: 1.0, timeWin: m.defaultTimeWindow}
 			return m, nil
 
 		// Action log scrolling
 		case "pgup":
 			if m.actionLog != nil {
-				maxOff := len(m.actionLog.Entries()) - anLogLines
+				maxOff := len(m.actionLog.Entries()) - m.logLines
 				if maxOff < 0 {
 					maxOff = 0
 				}
-				m.logScrollOffset += anLogLines
+				m.logScrollOffset += m.logLines
 				if m.logScrollOffset > maxOff {
 					m.logScrollOffset = maxOff
 				}
 			}
 			return m, nil
 		case "pgdown":
-			m.logScrollOffset -= anLogLines
+			m.logScrollOffset -= m.logLines
 			if m.logScrollOffset < 0 {
 				m.logScrollOffset = 0
 			}
@@ -844,17 +904,15 @@ func (m *AnalysisModel) refreshCharts() {
 	}
 
 	// Push data into charts.
-	for panelIdx := range m.charts {
+	for panelIdx, panel := range m.activePanels {
 		m.charts[panelIdx].ClearAllData()
 
-		// For the deposits/withdrawals panel, handle multi-series specially.
-		if panelIdx == 6 {
+		if panel.key == "deposits_withdrawals" {
 			for _, id := range runIDs {
 				snap := snapshots[id]
 				depLabel := fmt.Sprintf("Run %d Dep", id)
 				wdlLabel := fmt.Sprintf("Run %d Wdl", id)
 				m.charts[panelIdx].SetDataSetStyle(depLabel, runColor(id))
-				// Use a dimmer version for withdrawals.
 				wdlColor := lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
 				if id > 1 {
 					wdlColor = lipgloss.NewStyle().Foreground(lipgloss.Color("208"))
@@ -872,7 +930,6 @@ func (m *AnalysisModel) refreshCharts() {
 				}
 			}
 		} else {
-			panel := analysisPanels[panelIdx]
 			for _, id := range runIDs {
 				snap := snapshots[id]
 				label := runLabel(id)
@@ -892,15 +949,15 @@ func (m *AnalysisModel) refreshCharts() {
 	}
 
 	// Apply zoom to all charts.
-	for i := range m.charts {
+	for i, panel := range m.activePanels {
 		var allData []monitor.TimeValue
 		for _, id := range runIDs {
 			snap := snapshots[id]
-			if i == 6 {
+			if panel.key == "deposits_withdrawals" {
 				allData = append(allData, snap.Deposits...)
 				allData = append(allData, snap.Withdrawals...)
 			} else {
-				allData = append(allData, analysisPanels[i].extractFn(snap)...)
+				allData = append(allData, panel.extractFn(snap)...)
 			}
 		}
 		m.applyChartZoom(&m.charts[i], m.chartScales[i], allData)
@@ -941,13 +998,13 @@ func (m *AnalysisModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, ru
 	m.initialZoomApplied = true
 
 	span := latest.Sub(earliest)
-	if span <= anDefaultTimeWindow {
+	if span <= m.defaultTimeWindow {
 		return
 	}
 
 	fitWindow := span + span/10
-	if fitWindow < anDefaultTimeWindow {
-		fitWindow = anDefaultTimeWindow
+	if fitWindow < m.defaultTimeWindow {
+		fitWindow = m.defaultTimeWindow
 	}
 	for i := range m.chartScales {
 		m.chartScales[i].timeWin = fitWindow
@@ -957,8 +1014,6 @@ func (m *AnalysisModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, ru
 func (m *AnalysisModel) applyChartZoom(chart *timeserieslinechart.Model, scale anChartScale, data []monitor.TimeValue) {
 	minY, maxY, dataEarliest, dataLatest := anDataRange(data)
 
-	// Use the latest data timestamp as the right edge (timestamps are
-	// remapped to elapsed time, so time.Now() is not meaningful here).
 	latest := dataLatest
 	if latest.IsZero() {
 		latest = analysisEpoch.Add(scale.timeWin)
@@ -1031,13 +1086,12 @@ func (m AnalysisModel) View() string {
 		}
 	}
 
-	// Render chart panels.
+	// Render a single chart panel (normal width).
 	renderPanel := func(chartIdx int) string {
-		panel := analysisPanels[chartIdx]
+		panel := m.activePanels[chartIdx]
 		chart := &m.charts[chartIdx]
 		chart.DrawAll()
 
-		// Build title with per-run last values.
 		var lastVals []string
 		for _, id := range runIDs {
 			snap := snapshots[id]
@@ -1053,7 +1107,6 @@ func (m AnalysisModel) View() string {
 			title += strings.Join(lastVals, " ")
 		}
 
-		// Append overall peak/avg across all runs.
 		var allData []monitor.TimeValue
 		for _, id := range runIDs {
 			snap := snapshots[id]
@@ -1064,7 +1117,7 @@ func (m AnalysisModel) View() string {
 			title += " " + anPeakStyle.Render(fmt.Sprintf("peak:%s", anFmtSummaryVal(maxY, panel.format)))
 		}
 
-		if zi := anZoomIndicator(m.chartScales[chartIdx]); zi != "" {
+		if zi := anZoomIndicator(m.chartScales[chartIdx], m.defaultTimeWindow); zi != "" {
 			title += " " + anStatusStyle.Render(zi)
 		}
 
@@ -1076,36 +1129,65 @@ func (m AnalysisModel) View() string {
 		return borderStyle.Width(cw + 2).Render(title + "\n" + content)
 	}
 
-	// Row 1: TPS | L2 Tx Cost
-	row1 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(0), renderPanel(1))
-	// Row 2: L2 Tx Speed | Txs/Block
-	row2 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(2), renderPanel(3))
-	// Row 3: Batcher Post Cost | Compression Ratio
-	row3 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(4), renderPanel(5))
+	// Render a full-width chart panel.
+	renderFullWidthPanel := func(chartIdx int) string {
+		panel := m.activePanels[chartIdx]
+		chart := &m.charts[chartIdx]
+		chart.DrawAll()
 
-	// Row 4: Deposits & Withdrawals (full width)
-	depChart := &m.charts[6]
-	depChart.DrawAll()
-	depTitle := anChartLabelStyle.Render(" Deposits & Withdrawals ")
-	if zi := anZoomIndicator(m.chartScales[6]); zi != "" {
-		depTitle += " " + anStatusStyle.Render(zi)
+		title := anChartLabelStyle.Render(fmt.Sprintf(" %s ", panel.label))
+		if zi := anZoomIndicator(m.chartScales[chartIdx], m.defaultTimeWindow); zi != "" {
+			title += " " + anStatusStyle.Render(zi)
+		}
+
+		content := chart.View()
+		borderStyle := anChartBorderStyle
+		if chartIdx == m.selectedChart {
+			borderStyle = anSelectedChartBorderStyle
+		}
+		return borderStyle.Width(cw*2 + 6).Render(title + "\n" + content)
 	}
-	depContent := depChart.View()
-	depBorderStyle := anChartBorderStyle
-	if m.selectedChart == 6 {
-		depBorderStyle = anSelectedChartBorderStyle
+
+	// Separate panels into regular (2-column) and full-width.
+	var regularIdx, fullWidthIdx []int
+	for i, p := range m.activePanels {
+		if p.fullWidth {
+			fullWidthIdx = append(fullWidthIdx, i)
+		} else {
+			regularIdx = append(regularIdx, i)
+		}
 	}
-	depPanel := depBorderStyle.Width(cw*2 + 6).Render(depTitle + "\n" + depContent)
+
+	parts := []string{header}
+
+	// Render regular panels in 2-column rows.
+	for i := 0; i < len(regularIdx); i += 2 {
+		if i+1 < len(regularIdx) {
+			row := lipgloss.JoinHorizontal(lipgloss.Top,
+				renderPanel(regularIdx[i]), renderPanel(regularIdx[i+1]))
+			parts = append(parts, row)
+		} else {
+			parts = append(parts, renderFullWidthPanel(regularIdx[i]))
+		}
+	}
+
+	// Render full-width panels.
+	for _, idx := range fullWidthIdx {
+		parts = append(parts, renderFullWidthPanel(idx))
+	}
 
 	// Action Log panel
-	logPanel := m.renderLogPanel(cw*2 + 6)
+	if m.showLog {
+		logPanel := m.renderLogPanel(cw*2 + 6)
+		parts = append(parts, logPanel)
+	}
 
 	// Footer
 	footer := anStatusStyle.Render(
 		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  l: log  ?: help",
 	)
+	parts = append(parts, footer)
 
-	parts := []string{header, row1, row2, row3, depPanel, logPanel, footer}
 	base := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
 	if m.showHelp {
@@ -1132,12 +1214,13 @@ func (m AnalysisModel) renderLogPanel(width int) string {
 	}
 	entries := m.actionLog.Entries()
 	total := len(entries)
+	visLines := m.logLines
 
 	end := total - m.logScrollOffset
 	if end < 0 {
 		end = 0
 	}
-	start := end - anLogLines
+	start := end - visLines
 	if start < 0 {
 		start = 0
 	}
@@ -1158,7 +1241,7 @@ func (m AnalysisModel) renderLogPanel(width int) string {
 	if len(lines) == 0 {
 		lines = append(lines, anLogTimeStyle.Render("  (waiting for experiment output...)"))
 	}
-	for len(lines) < anLogLines {
+	for len(lines) < visLines {
 		lines = append(lines, "")
 	}
 
@@ -1340,9 +1423,8 @@ func (m AnalysisModel) renderSummary(snapshots map[int]monitor.Snapshot, runIDs 
 }
 
 // RunAnalysisTUI starts the analysis TUI and blocks until it exits.
-// Returns the final Bubble Tea model.
-func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog) error {
-	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog)
+func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig) error {
+	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog, liveCfg)
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	_, err := p.Run()
 	return err
@@ -1350,8 +1432,8 @@ func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration,
 
 // RunAnalysisTUIAsync starts the analysis TUI in the background and returns
 // a function that blocks until the TUI exits.
-func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog) (wait func() error) {
-	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog)
+func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig) (wait func() error) {
+	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog, liveCfg)
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
 
 	errCh := make(chan error, 1)
