@@ -53,6 +53,8 @@ type SampleMeasurements struct {
 	BatcherPostCostRBTC  float64
 	BatcherDataSizeBytes uint64
 	CompressionRatio     float64
+	TxPoolPending        uint64
+	TxPoolQueued         uint64
 }
 
 // DerivedMetrics holds values computed from cumulative measurements.
@@ -124,6 +126,8 @@ func ExperimentSampleCSVHeader() []string {
 		"batcher_post_cost_rbtc",
 		"batcher_data_size_bytes",
 		"compression_ratio",
+		"txpool_pending",
+		"txpool_queued",
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
@@ -181,6 +185,8 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.12f", s.Measurements.BatcherPostCostRBTC),
 		fmt.Sprintf("%.0f", float64(s.Measurements.BatcherDataSizeBytes)),
 		fmt.Sprintf("%.4f", s.Measurements.CompressionRatio),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TxPoolPending)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TxPoolQueued)),
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
@@ -217,6 +223,8 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		BatcherPostCostRBTC:  mv["batcher_post_cost_rbtc"],
 		BatcherDataSizeBytes: uint64(mv["batcher_data_size_bytes"]),
 		CompressionRatio:     mv["compression_ratio"],
+		TxPoolPending:        uint64(mv["txpool_pending"]),
+		TxPoolQueued:         uint64(mv["txpool_queued"]),
 	}
 }
 
@@ -299,6 +307,8 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		BatcherPostCostRBTC:  getFloat("batcher_post_cost_rbtc"),
 		BatcherDataSizeBytes: uint64(getFloat("batcher_data_size_bytes")),
 		CompressionRatio:     getFloat("compression_ratio"),
+		TxPoolPending:        uint64(getFloat("txpool_pending")),
+		TxPoolQueued:         uint64(getFloat("txpool_queued")),
 	}
 
 	s.Derived = DerivedMetrics{
@@ -357,6 +367,10 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return float64(s.Measurements.BatcherDataSizeBytes)
 	case "compression_ratio":
 		return s.Measurements.CompressionRatio
+	case "txpool_pending":
+		return float64(s.Measurements.TxPoolPending)
+	case "txpool_queued":
+		return float64(s.Measurements.TxPoolQueued)
 	case "l2_block":
 		return float64(s.Measurements.L2Block)
 	case "l1_block":

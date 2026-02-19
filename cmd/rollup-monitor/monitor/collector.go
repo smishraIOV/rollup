@@ -333,6 +333,9 @@ func (c *Collector) pollL2() {
 	// Fetch pending txs and balances (best-effort, don't block on errors)
 	c.fetchPendingAndBalances()
 
+	// Poll L2 txpool depth (pending + queued counts)
+	c.pollTxPoolStatus()
+
 	statusL1 := ""
 	if c.lastL1Block > 0 {
 		statusL1 = fmt.Sprintf("  L1: #%d", c.lastL1Block)
@@ -727,6 +730,48 @@ func (c *Collector) fetchPendingAndBalances() {
 
 		c.metrics.SetUSDRIFBalances(l1USDRIFBal, l2USDRIFBal)
 	}
+}
+
+// txPoolStatusResult holds the parsed response from txpool_status RPC.
+type txPoolStatusResult struct {
+	Pending uint64
+	Queued  uint64
+}
+
+// UnmarshalJSON handles the hex-encoded integers returned by txpool_status.
+func (t *txPoolStatusResult) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Pending string `json:"pending"`
+		Queued  string `json:"queued"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Pending != "" {
+		v, err := strconv.ParseUint(strings.TrimPrefix(raw.Pending, "0x"), 16, 64)
+		if err != nil {
+			return fmt.Errorf("parse pending %q: %w", raw.Pending, err)
+		}
+		t.Pending = v
+	}
+	if raw.Queued != "" {
+		v, err := strconv.ParseUint(strings.TrimPrefix(raw.Queued, "0x"), 16, 64)
+		if err != nil {
+			return fmt.Errorf("parse queued %q: %w", raw.Queued, err)
+		}
+		t.Queued = v
+	}
+	return nil
+}
+
+// pollTxPoolStatus queries the L2 txpool_status RPC for pending and queued counts.
+func (c *Collector) pollTxPoolStatus() {
+	var status txPoolStatusResult
+	err := c.l2.Client().CallContext(c.ctx, &status, "txpool_status")
+	if err != nil {
+		return
+	}
+	c.metrics.AddTxPoolStatus(time.Now(), float64(status.Pending), float64(status.Queued))
 }
 
 // pollBatcherMetrics scrapes the op-batcher Prometheus endpoint for compression ratio.

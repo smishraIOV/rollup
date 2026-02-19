@@ -219,6 +219,8 @@ type MetricsStore struct {
 	BatcherPostCost  *RingBuffer // Cost of each batcher L1 post in RBTC
 	BatcherDataSize  *RingBuffer // Calldata size of each batcher L1 post in bytes
 	CompressionRatio *RingBuffer // Compression ratio from batcher metrics
+	TxPoolPending    *RingBuffer // L2 txpool pending (executable) transaction count
+	TxPoolQueued     *RingBuffer // L2 txpool queued (non-executable) transaction count
 
 	// Per-metric peak/average summaries
 	sumTPS              MetricSummary
@@ -235,6 +237,8 @@ type MetricsStore struct {
 	sumBatcherPostCost  MetricSummary
 	sumBatcherDataSize  MetricSummary
 	sumCompressionRatio MetricSummary
+	sumTxPoolPending    MetricSummary
+	sumTxPoolQueued     MetricSummary
 
 	// Current traffic context (set by TUI when traffic state changes)
 	trafficCtx string
@@ -326,6 +330,8 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		BatcherPostCost:  NewRingBuffer(historySize),
 		BatcherDataSize:  NewRingBuffer(historySize),
 		CompressionRatio: NewRingBuffer(historySize),
+		TxPoolPending:    NewRingBuffer(historySize),
+		TxPoolQueued:     NewRingBuffer(historySize),
 		BatcherStaleness: -1, // -1 = never seen
 		Status:           "Initializing...",
 		Log:              NewLogBuffer(50),
@@ -535,6 +541,14 @@ func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]flo
 		m.CompressionRatio.Add(TimeValue{Time: t, Value: v})
 		m.sumCompressionRatio.record(v, t, ctx)
 	}
+	if v, ok := values["txpool_pending"]; ok {
+		m.TxPoolPending.Add(TimeValue{Time: t, Value: v})
+		m.sumTxPoolPending.record(v, t, ctx)
+	}
+	if v, ok := values["txpool_queued"]; ok {
+		m.TxPoolQueued.Add(TimeValue{Time: t, Value: v})
+		m.sumTxPoolQueued.record(v, t, ctx)
+	}
 
 	// Update block numbers and cumulative counters.
 	if v, ok := values["l2_block"]; ok && uint64(v) > m.LatestL2Block {
@@ -703,6 +717,14 @@ func (m *MetricsStore) AddCompressionRatio(t time.Time, ratio float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.CompressionRatio, &m.sumCompressionRatio, "Compression Ratio", t, ratio)
+}
+
+// AddTxPoolStatus records the current L2 txpool pending and queued counts.
+func (m *MetricsStore) AddTxPoolStatus(t time.Time, pending, queued float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.TxPoolPending, &m.sumTxPoolPending, "TxPool Pending", t, pending)
+	m.addAndTrack(m.TxPoolQueued, &m.sumTxPoolQueued, "TxPool Queued", t, queued)
 }
 
 // SetDepositCost records the gas cost of a deposit operation.
@@ -1013,6 +1035,8 @@ type Snapshot struct {
 	BatcherPostCost  []TimeValue
 	BatcherDataSize  []TimeValue
 	CompressionRatio []TimeValue
+	TxPoolPending    []TimeValue
+	TxPoolQueued     []TimeValue
 
 	// Per-metric summaries (peak + avg)
 	SumTPS              SummarySnapshot
@@ -1027,6 +1051,8 @@ type Snapshot struct {
 	SumBatcherPostCost  SummarySnapshot
 	SumBatcherDataSize  SummarySnapshot
 	SumCompressionRatio SummarySnapshot
+	SumTxPoolPending    SummarySnapshot
+	SumTxPoolQueued     SummarySnapshot
 
 	TotalDeposits        int64
 	TotalWithdrawals     int64
@@ -1141,6 +1167,8 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["theoretical_max_tps"] = m.TheoreticalMaxTPS
 	vals["last_deposit_cost_rbtc"] = m.LastDepositCostRBTC
 	vals["exit_cost_rbtc"] = m.ExitCostRBTC
+	vals["txpool_pending"] = lastVal(m.TxPoolPending)
+	vals["txpool_queued"] = lastVal(m.TxPoolQueued)
 	return vals
 }
 
@@ -1161,6 +1189,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		BatcherPostCost:                    m.BatcherPostCost.Entries(),
 		BatcherDataSize:                    m.BatcherDataSize.Entries(),
 		CompressionRatio:                   m.CompressionRatio.Entries(),
+		TxPoolPending:                      m.TxPoolPending.Entries(),
+		TxPoolQueued:                       m.TxPoolQueued.Entries(),
 		SumTPS:                             summarySnap(&m.sumTPS, false),
 		SumL2Cost:                          summarySnap(&m.sumL2Cost, true),
 		SumL2Speed:                         summarySnap(&m.sumL2Speed, true),
@@ -1173,6 +1203,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		SumBatcherPostCost:                 summarySnap(&m.sumBatcherPostCost, true),
 		SumBatcherDataSize:                 summarySnap(&m.sumBatcherDataSize, true),
 		SumCompressionRatio:                summarySnap(&m.sumCompressionRatio, true),
+		SumTxPoolPending:                   summarySnap(&m.sumTxPoolPending, false),
+		SumTxPoolQueued:                    summarySnap(&m.sumTxPoolQueued, false),
 		TotalDeposits:                      m.TotalDeposits,
 		TotalWithdrawals:                   m.TotalWithdrawals,
 		TotalL2Txs:                         m.TotalL2Txs,

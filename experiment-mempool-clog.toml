@@ -1,0 +1,77 @@
+# experiment-mempool-clog.toml — Mempool clogging threshold measurement
+#
+# Ramps TPS from well below to well above the theoretical maximum to find the
+# exact point at which the L2 mempool starts clogging.
+#
+# Theoretical max TPS (simple transfers) = gas_limit / 21000 / block_time
+# With gas_limit=30M, block_time=2s: theoretical max = 714 TPS
+#
+# The rate ramp crosses this threshold gradually so the analysis can identify
+# the inflection point in txpool_pending growth and normalized_tps drop.
+#
+# Run:
+#   rollup-experiment --config experiment-mempool-clog.toml
+#
+# With live TUI:
+#   rollup-experiment --config experiment-mempool-clog.toml --live
+
+[target]
+l1_rpc = "http://127.0.0.1:7777"
+l2_rpc = "http://127.0.0.1:8545"
+node_rpc = "http://127.0.0.1:9545"
+private_key = "d10f0f2609f060955fe5d38edf88010abd4b983374ce4f898caf3bb7485db1e7"
+workdir = "31_18_02_2026_93126"
+batcher_bin = "./bin/batcher"
+
+# ==============================================================================
+# Simulation: slow linear ramp crossing the theoretical max TPS
+# ==============================================================================
+[simulation]
+length = "10m"
+accounts = 50
+only_monologues = true
+sample_interval = "1s"
+
+# Simple L2 transfers only — 21000 gas each for clean measurement.
+# Ramp: 10 -> 400 -> 714 -> 900 -> 1200 TPS over the 10-minute run.
+# The 714 point is exactly the theoretical max for 30M gas / 2s blocks.
+[simulation.simple_tx]
+rate = [10.0, 400.0, 714.0, 900.0, 1200.0]
+value = 0.000015
+
+# No deposits or withdrawals — isolate L2 mempool behavior.
+[simulation.deposit_rbtc]
+rate = 0
+
+[simulation.deposit_erc20]
+rate = 0
+
+[simulation.withdraw_rbtc]
+rate = 0
+
+[simulation.withdraw_erc20]
+rate = 0
+
+# ==============================================================================
+# Batcher: fixed config (no sweep — isolate mempool effect)
+# Bedrock only: batch_type=0 (SingularBatch), compression_algo="zlib"
+# ==============================================================================
+[batcher]
+max_l1_tx_size = 120000
+max_channel_duration = 0
+max_pending_tx = 1
+batch_type = 0
+compression_algo = "zlib"
+
+# ==============================================================================
+# Chain: fixed parameters (no sweep)
+# gas_limit=30M gives theoretical max TPS of 714 at block_time=2
+# ==============================================================================
+[chain]
+gas_limit = 30000000
+
+# ==============================================================================
+# Measurements: collect all metrics (includes txpool_pending, txpool_queued)
+# ==============================================================================
+[measurements]
+enable_all = true

@@ -518,6 +518,8 @@ func sampleToMetricMap(s ExperimentSample) map[string]float64 {
 		"total_withdrawals":       float64(s.Measurements.TotalWithdrawals),
 		"unsafe_l2":               float64(s.Measurements.UnsafeL2),
 		"safe_l2":                 float64(s.Measurements.SafeL2),
+		"txpool_pending":          float64(s.Measurements.TxPoolPending),
+		"txpool_queued":           float64(s.Measurements.TxPoolQueued),
 	}
 }
 
