@@ -547,3 +547,7 @@ func fundRoleAccountsIfNeeded(ctx context.Context, cfg *Config) error {
 		}
 
 		cfg.LogToMaster("Funded %s account %s with %s", role.name, role.address, cfg.FundAmount)
+	}
+
+	return nil
+}

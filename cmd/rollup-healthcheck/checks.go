@@ -55,6 +55,7 @@ type HealthConfig struct {
 	NodeRPC    string
 	PrivateKey string
 	WorkDir    string
+	SkipTxTest bool
 	Rollup     *monitor.RollupConfig
 	L1Addrs    monitor.L1Contracts
 }

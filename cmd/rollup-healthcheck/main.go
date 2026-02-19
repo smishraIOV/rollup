@@ -72,6 +72,11 @@ config formats, plus standalone CLI flags.`,
 				Value:   "info",
 				EnvVars: []string{"LOG_LEVEL"},
 			},
+			&cli.BoolFlag{
+				Name:  "skip-tx-test",
+				Usage: "Skip transaction test",
+				Value: false,
+			},
 		},
 		Action: runHealthcheck,
 	}
@@ -85,7 +90,6 @@ config formats, plus standalone CLI flags.`,
 // resolveConfig builds a HealthConfig by merging TOML config with CLI flags.
 func resolveConfig(cliCtx *cli.Context) (*HealthConfig, error) {
 	cfg := &HealthConfig{}
-
 	// Load TOML config if provided
 	configPath := cliCtx.String("config")
 	if configPath != "" {
@@ -151,6 +155,9 @@ func resolveConfig(cliCtx *cli.Context) (*HealthConfig, error) {
 	if v := cliCtx.String("workdir"); v != "" {
 		cfg.WorkDir = v
 	}
+	if v := cliCtx.Bool("skip-tx-test"); v {
+		cfg.SkipTxTest = v
+	}
 
 	// Normalize private key
 	cfg.PrivateKey = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cfg.PrivateKey), "0x"))
@@ -193,7 +200,7 @@ func runHealthcheck(cliCtx *cli.Context) error {
 
 	watch := cliCtx.Bool("watch")
 	if !watch {
-		exitCode, _ := runOnce(ctx, cfg)
+		exitCode, _, _ := runOnce(ctx, cfg, os.Stdout, false)
 		os.Exit(exitCode)
 	}
 
@@ -207,13 +214,22 @@ func runHealthcheck(cliCtx *cli.Context) error {
 	// Track previously-failing checks so we only notify on new failures.
 	prevFailing := make(map[string]bool)
 
-	for {
-		// Clear screen
-		fmt.Print("\033[2J\033[H")
-		fmt.Printf("rollup-healthcheck (watch mode, interval=%s)\n", interval)
-		fmt.Printf("Time: %s\n\n", time.Now().Format("2006-01-02 15:04:05"))
+	// prevLines is the total number of terminal lines printed by the previous
+	// cycle (header + results + summary). Zero on the first iteration so that
+	// no cursor movement is attempted and output is written normally.
+	prevLines := 0
 
-		_, results := runOnce(ctx, cfg)
+	for {
+		overwrite := prevLines > 0
+		if overwrite {
+			// Move cursor back to the top of the previous cycle's output so
+			// that new results overwrite stale ones line-by-line.
+			fmt.Printf("\033[%dA", prevLines)
+		}
+
+		headerLines := printWatchHeader(interval, overwrite)
+		_, results, resultLines := runOnce(ctx, cfg, os.Stdout, overwrite)
+		prevLines = headerLines + resultLines
 
 		// Detect newly-failed checks and send a notification.
 		var newFailures []CheckResult
@@ -237,4 +253,21 @@ func runHealthcheck(cliCtx *cli.Context) error {
 		case <-time.After(interval):
 		}
 	}
+}
+
+// printWatchHeader prints the 3-line watch-mode header (title, timestamp, blank
+// line). When overwrite is true each line is cleared before printing so it
+// overwrites the corresponding line from the previous cycle. Returns 3 (the
+// number of lines written).
+func printWatchHeader(interval time.Duration, overwrite bool) int {
+	if overwrite {
+		fmt.Printf("\r\033[2Krollup-healthcheck (watch mode, interval=%s)\n", interval)
+		fmt.Printf("\r\033[2KTime: %s\n", time.Now().Format("2006-01-02 15:04:05"))
+		fmt.Printf("\r\033[2K\n")
+	} else {
+		fmt.Printf("rollup-healthcheck (watch mode, interval=%s)\n", interval)
+		fmt.Printf("Time: %s\n", time.Now().Format("2006-01-02 15:04:05"))
+		fmt.Printf("\n")
+	}
+	return 3
 }
