@@ -662,6 +662,11 @@ type AnalysisModel struct {
 	logOverlayOffset int
 	showHelp         bool
 	showFormula      bool
+
+	// Panel config overlay (toggle panel visibility at runtime)
+	panelVisible      []bool // indexed by analysisPanels position
+	showPanelConfig   bool
+	panelConfigCursor int
 }
 
 // NewAnalysisModel creates the analysis TUI model.
@@ -674,6 +679,16 @@ func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duratio
 	}
 
 	panels := filterPanels(cfg.Panels)
+
+	// Build panelVisible from the initial panel selection.
+	panelSet := make(map[string]bool, len(panels))
+	for _, p := range panels {
+		panelSet[p.key] = true
+	}
+	panelVisible := make([]bool, len(analysisPanels))
+	for i, p := range analysisPanels {
+		panelVisible[i] = panelSet[p.key]
+	}
 
 	m := AnalysisModel{
 		watcher:           watcher,
@@ -689,12 +704,43 @@ func NewAnalysisModel(watcher *CSVWatcher, dir string, pollInterval time.Duratio
 		actionLog:         actionLog,
 		showLog:           cfg.ShowLog,
 		logLines:          cfg.LogLines,
+		panelVisible:      panelVisible,
 	}
 	for i := range m.chartScales {
 		m.chartScales[i] = anChartScale{yZoom: 1.0, timeWin: cfg.TimeWindow}
 	}
 	m.initCharts(80, 40)
 	return m
+}
+
+// rebuildActivePanels recomputes activePanels, charts, and chartScales from
+// the current panelVisible state. Called after toggling panel visibility.
+func (m *AnalysisModel) rebuildActivePanels() {
+	var panels []chartPanel
+	for i, p := range analysisPanels {
+		if m.panelVisible[i] {
+			panels = append(panels, p)
+		}
+	}
+	if len(panels) == 0 {
+		panels = analysisPanels
+	}
+
+	m.activePanels = panels
+	m.charts = make([]timeserieslinechart.Model, len(panels))
+	m.chartScales = make([]anChartScale, len(panels))
+	for i := range m.chartScales {
+		m.chartScales[i] = anChartScale{yZoom: 1.0, timeWin: m.defaultTimeWindow}
+	}
+	m.initCharts(m.width, m.height)
+
+	if m.selectedChart >= len(m.activePanels) {
+		m.selectedChart = len(m.activePanels) - 1
+	}
+	if m.selectedChart < 0 {
+		m.selectedChart = 0
+	}
+	m.initialZoomApplied = false
 }
 
 func (m *AnalysisModel) initCharts(w, h int) {
@@ -817,6 +863,33 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.showPanelConfig {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "p", "esc":
+				m.showPanelConfig = false
+			case "j", "down":
+				m.panelConfigCursor = (m.panelConfigCursor + 1) % len(analysisPanels)
+			case "k", "up":
+				m.panelConfigCursor = (m.panelConfigCursor - 1 + len(analysisPanels)) % len(analysisPanels)
+			case " ", "enter":
+				// Count currently visible panels to enforce minimum of 1.
+				visCount := 0
+				for _, v := range m.panelVisible {
+					if v {
+						visCount++
+					}
+				}
+				if m.panelVisible[m.panelConfigCursor] && visCount <= 1 {
+					// Can't hide the last visible panel.
+				} else {
+					m.panelVisible[m.panelConfigCursor] = !m.panelVisible[m.panelConfigCursor]
+					m.rebuildActivePanels()
+				}
+			}
+			return m, nil
+		}
 
 		switch msg.String() {
 		case "q", "ctrl+c":
@@ -833,6 +906,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "l":
 			m.showLogOverlay = true
 			m.logOverlayOffset = 0
+			return m, nil
+		case "p":
+			m.showPanelConfig = true
 			return m, nil
 
 		// Chart selection
@@ -1213,12 +1289,19 @@ func (m AnalysisModel) View() string {
 
 	// Footer
 	footer := anStatusStyle.Render(
-		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  f: formula  l: log  ?: help",
+		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  p: panels  f: formula  l: log  ?: help",
 	)
 	parts = append(parts, footer)
 
 	base := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
+	if m.showPanelConfig {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderPanelConfigOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
 	if m.showHelp {
 		return lipgloss.Place(m.width, m.height,
 			lipgloss.Center, lipgloss.Center,
@@ -1297,6 +1380,7 @@ func (m AnalysisModel) renderHelpOverlay() string {
 		{"← / →  or  [ / ]", "Time-axis zoom (selected chart)"},
 		{"0", "Reset zoom on selected chart"},
 		{"PgUp / PgDn", "Scroll action log"},
+		{"p", "Show/hide panels"},
 		{"f", "Show chart formula / description"},
 		{"l", "Full-screen action log"},
 		{"?", "Toggle this help"},
@@ -1362,6 +1446,59 @@ func (m AnalysisModel) renderFormulaOverlay() string {
 		descStyle.Render(panel.description),
 		"",
 		hintStyle.Render("      Press any key to close"),
+	}, "\n")
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
+}
+
+func (m AnalysisModel) renderPanelConfigOverlay() string {
+	titleStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	normalStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	cursorStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205"))
+
+	checkStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("82"))
+
+	uncheckStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	var lines []string
+	for i, panel := range analysisPanels {
+		check := uncheckStyle.Render("[ ]")
+		if m.panelVisible[i] {
+			check = checkStyle.Render("[x]")
+		}
+		label := normalStyle.Render(panel.label)
+		prefix := "  "
+		if i == m.panelConfigCursor {
+			prefix = cursorStyle.Render("> ")
+			label = cursorStyle.Render(panel.label)
+		}
+		lines = append(lines, fmt.Sprintf("%s%s %s", prefix, check, label))
+	}
+
+	content := strings.Join([]string{
+		titleStyle.Render("Panel Configuration"),
+		"",
+		strings.Join(lines, "\n"),
+		"",
+		hintStyle.Render("j/k: navigate  Space/Enter: toggle  p/Esc: close"),
 	}, "\n")
 
 	return lipgloss.NewStyle().

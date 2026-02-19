@@ -25,6 +25,12 @@ const (
 	labelDeposits        = "Deposits & Withdrawals"
 )
 
+// chartPanelLabels maps each chart index (0-6) to its display label.
+var chartPanelLabels = [numCharts]string{
+	labelTPS, labelL2TxCost, labelL2TxSpeed, labelL2TxCount,
+	labelBatcherPostCost, labelBatcherData, labelDeposits,
+}
+
 // chartFormulaEntry holds the title, formula, and description for a chart panel.
 type chartFormulaEntry struct {
 	Title       string
@@ -258,6 +264,11 @@ type Model struct {
 	// Log scroll state (0 = pinned to bottom / most recent)
 	logScrollOffset int
 
+	// Panel visibility (toggled at runtime via 'p' overlay)
+	chartVisible      [numCharts]bool
+	showPanelConfig   bool
+	panelConfigCursor int
+
 	// Collector references (set after Init)
 	collector  *Collector
 	trafficSim *TrafficSimulator
@@ -283,6 +294,9 @@ func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore, statsPath
 	}
 	for i := range m.chartScales {
 		m.chartScales[i] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
+	}
+	for i := range m.chartVisible {
+		m.chartVisible[i] = true
 	}
 	m.initCharts(80, 40)
 	return m
@@ -387,12 +401,35 @@ func (m *Model) initCharts(w, h int) {
 	m.chartDeposits.SetDataSetStyle("withdrawals", withdrawColor)
 }
 
+// visibleChartRows returns the number of visual rows the visible charts occupy.
+// Charts 0-5 are "regular" (rendered in 2-column pairs); chart 6 (deposits) is full-width.
+func (m *Model) visibleChartRows() int {
+	var regular int
+	fullWidth := 0
+	for i := 0; i < numCharts; i++ {
+		if !m.chartVisible[i] {
+			continue
+		}
+		if i == 6 {
+			fullWidth++
+		} else {
+			regular++
+		}
+	}
+	pairedRows := (regular + 1) / 2
+	rows := pairedRows + fullWidth
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
 // chartSize calculates the width and height for each chart panel.
 // pendingEventLines is the number of extra lines consumed by the pending events
 // panel (0 when no events are active).
 func (m *Model) chartSize(termW, termH int, pendingEventLines ...int) (int, int) {
 	cols := 2
-	chartRows := 4 // 3 paired rows + 1 deposits row
+	chartRows := m.visibleChartRows()
 
 	// Each chart panel rendered width = Width(cw+2) + 2 (border) = cw+4.
 	// Two side-by-side panels must fit in termW: 2*(cw+4) <= termW.
@@ -591,6 +628,42 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
+		// When panel config overlay is visible, handle navigation and toggling.
+		if m.showPanelConfig {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			case "p", "esc":
+				m.showPanelConfig = false
+				return m, nil
+			case "j", "down":
+				m.panelConfigCursor = (m.panelConfigCursor + 1) % numCharts
+				return m, nil
+			case "k", "up":
+				m.panelConfigCursor = (m.panelConfigCursor - 1 + numCharts) % numCharts
+				return m, nil
+			case " ", "enter":
+				visCount := 0
+				for _, v := range m.chartVisible {
+					if v {
+						visCount++
+					}
+				}
+				if m.chartVisible[m.panelConfigCursor] && visCount <= 1 {
+					// Can't hide the last visible panel.
+				} else {
+					m.chartVisible[m.panelConfigCursor] = !m.chartVisible[m.panelConfigCursor]
+					// Ensure selectedChart points to a visible chart.
+					if !m.chartVisible[m.selectedChart] {
+						m.selectedChart = m.nextVisibleChart(m.selectedChart)
+					}
+				}
+				return m, nil
+			default:
+				return m, nil
+			}
+		}
+
 		// When log overlay is visible, handle scrolling and dismiss.
 		if m.showLogOverlay {
 			snap := m.metrics.GetSnapshot()
@@ -653,6 +726,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showLogOverlay = true
 			m.logOverlayOffset = 0
 			return m, nil
+		case "p":
+			m.showPanelConfig = true
+			return m, nil
 		case ":":
 			ti := textinput.New()
 			ti.Focus()
@@ -664,12 +740,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cmdSuggIdx = -1
 			return m, nil
 
-		// Chart selection
+		// Chart selection (skip hidden charts)
 		case "tab":
-			m.selectedChart = (m.selectedChart + 1) % numCharts
+			m.selectedChart = m.nextVisibleChart(m.selectedChart)
 			return m, nil
 		case "shift+tab":
-			m.selectedChart = (m.selectedChart + numCharts - 1) % numCharts
+			m.selectedChart = m.prevVisibleChart(m.selectedChart)
 			return m, nil
 
 		// Y-axis zoom on selected chart
@@ -1123,6 +1199,28 @@ func (m *Model) chartByIndex(i int) *timeserieslinechart.Model {
 	}
 }
 
+// nextVisibleChart returns the next visible chart index after current, wrapping around.
+func (m *Model) nextVisibleChart(current int) int {
+	for i := 1; i <= numCharts; i++ {
+		idx := (current + i) % numCharts
+		if m.chartVisible[idx] {
+			return idx
+		}
+	}
+	return current
+}
+
+// prevVisibleChart returns the previous visible chart index before current, wrapping around.
+func (m *Model) prevVisibleChart(current int) int {
+	for i := 1; i <= numCharts; i++ {
+		idx := (current - i + numCharts) % numCharts
+		if m.chartVisible[idx] {
+			return idx
+		}
+	}
+	return current
+}
+
 // refreshCharts reads the latest snapshot from the metrics store and replaces
 // all chart data. Each tick we clear and re-push to avoid duplicating data.
 func (m *Model) refreshCharts() {
@@ -1368,7 +1466,6 @@ func (m Model) View() string {
 		avgStr := avgStyle.Render(fmt.Sprintf("avg:%s", fmtSummaryVal(sum.Avg, fmt0)))
 		pkStr := peakStyle.Render(fmt.Sprintf("peak:%s", fmtSummaryVal(sum.Peak, fmt0)))
 		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr
-		// Append zoom indicator if non-default
 		if zi := zoomIndicator(m.chartScales[chartIdx]); zi != "" {
 			title += " " + statusStyle.Render(zi)
 		}
@@ -1381,19 +1478,24 @@ func (m Model) View() string {
 		return bordered
 	}
 
-	// Row 1: TPS | L2 Tx Cost
-	row1 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(0, &m.chartTPS, labelTPS, snap.TPS, snap.SumTPS, "%.2f"),
-		renderPanel(1, &m.chartL2TxCost, labelL2TxCost, snap.L2TxCost, snap.SumL2Cost, "%.8f"),
-	)
+	renderFullWidthPanel := func(chartIdx int, chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
+		chart.DrawAll()
+		last := lastValueStr(data, fmt0)
+		avgStr := avgStyle.Render(fmt.Sprintf("avg:%s", fmtSummaryVal(sum.Avg, fmt0)))
+		pkStr := peakStyle.Render(fmt.Sprintf("peak:%s", fmtSummaryVal(sum.Peak, fmt0)))
+		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr
+		if zi := zoomIndicator(m.chartScales[chartIdx]); zi != "" {
+			title += " " + statusStyle.Render(zi)
+		}
+		content := chart.View()
+		borderStyle := chartBorderStyle
+		if chartIdx == m.selectedChart {
+			borderStyle = selectedChartBorderStyle
+		}
+		return borderStyle.Width(cw*2 + 6).Render(title + "\n" + content)
+	}
 
-	// Row 2: L2 Tx Speed | Txs per L2 Block
-	row2 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(2, &m.chartL2TxSpeed, labelL2TxSpeed, snap.L2TxSpeed, snap.SumL2Speed, "%.2f"),
-		renderPanel(3, &m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"),
-	)
-
-	// Row 3: Batcher Post Cost | Batcher Data Size / Compression Ratio
+	// Prepare batcher data label/series/format (may vary based on available data).
 	batcherDataLabel := labelBatcherData
 	batcherDataSeries := snap.BatcherDataSize
 	batcherDataSum := snap.SumBatcherDataSize
@@ -1404,28 +1506,50 @@ func (m Model) View() string {
 		batcherDataSum = snap.SumCompressionRatio
 		batcherDataFmt = "%.3f"
 	}
-	row3 := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderPanel(4, &m.chartBatcherPostCost, labelBatcherPostCost, snap.BatcherPostCost, snap.SumBatcherPostCost, "%.8f"),
-		renderPanel(5, &m.chartBatcherData, batcherDataLabel, batcherDataSeries, batcherDataSum, batcherDataFmt),
-	)
 
-	// Row 4: Deposits & Withdrawals
-	m.chartDeposits.DrawAll()
-	depLast := lastValueStr(snap.Deposits, "%.0f")
-	wdLast := lastValueStr(snap.Withdrawals, "%.0f")
-	depTitle := chartLabelStyle.Render(fmt.Sprintf(
-		" %s  D:%s W:%s",
-		labelDeposits, depLast, wdLast,
-	))
-	if zi := zoomIndicator(m.chartScales[6]); zi != "" {
-		depTitle += " " + statusStyle.Render(zi)
+	// panelSpec maps chart index -> render args.
+	type panelSpec struct {
+		chart *timeserieslinechart.Model
+		label string
+		data  []TimeValue
+		sum   SummarySnapshot
+		fmt0  string
 	}
-	depContent := m.chartDeposits.View()
-	depBorderStyle := chartBorderStyle
-	if m.selectedChart == 6 {
-		depBorderStyle = selectedChartBorderStyle
+	specs := [numCharts]panelSpec{
+		{&m.chartTPS, labelTPS, snap.TPS, snap.SumTPS, "%.2f"},
+		{&m.chartL2TxCost, labelL2TxCost, snap.L2TxCost, snap.SumL2Cost, "%.8f"},
+		{&m.chartL2TxSpeed, labelL2TxSpeed, snap.L2TxSpeed, snap.SumL2Speed, "%.2f"},
+		{&m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"},
+		{&m.chartBatcherPostCost, labelBatcherPostCost, snap.BatcherPostCost, snap.SumBatcherPostCost, "%.8f"},
+		{&m.chartBatcherData, batcherDataLabel, batcherDataSeries, batcherDataSum, batcherDataFmt},
+		{}, // deposits handled specially
 	}
-	depPanel := depBorderStyle.Width(cw*2 + 6).Render(depTitle + "\n" + depContent)
+
+	// Build visible regular (0-5) and deposits (6) panels.
+	var regularVisible []int
+	showDeposits := m.chartVisible[6]
+	for i := 0; i < 6; i++ {
+		if m.chartVisible[i] {
+			regularVisible = append(regularVisible, i)
+		}
+	}
+
+	// Render Deposits & Withdrawals panel (chart 6, always full-width).
+	renderDepositsPanel := func() string {
+		m.chartDeposits.DrawAll()
+		depLast := lastValueStr(snap.Deposits, "%.0f")
+		wdLast := lastValueStr(snap.Withdrawals, "%.0f")
+		depTitle := chartLabelStyle.Render(fmt.Sprintf(" %s  D:%s W:%s", labelDeposits, depLast, wdLast))
+		if zi := zoomIndicator(m.chartScales[6]); zi != "" {
+			depTitle += " " + statusStyle.Render(zi)
+		}
+		depContent := m.chartDeposits.View()
+		depBorder := chartBorderStyle
+		if m.selectedChart == 6 {
+			depBorder = selectedChartBorderStyle
+		}
+		return depBorder.Width(cw*2 + 6).Render(depTitle + "\n" + depContent)
+	}
 
 	// Action Log panel: show last N log entries
 	logPanel := m.renderLogPanel(snap, cw*2+6)
@@ -1457,18 +1581,48 @@ func (m Model) View() string {
 			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 		}
 		footer = statusStyle.Render(fmt.Sprintf(
-			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  ?: help  ctrl+c: quit",
+			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  p: panels  ?: help  ctrl+c: quit",
 			snap.Status, trafficStr, m.pollInterval,
 		))
 	}
 
 	var baseParts []string
-	baseParts = append(baseParts, header, row1, row2, row3, depPanel, logPanel)
+	baseParts = append(baseParts, header)
+
+	// Render regular panels in 2-column rows.
+	for i := 0; i < len(regularVisible); i += 2 {
+		idx1 := regularVisible[i]
+		s1 := specs[idx1]
+		if i+1 < len(regularVisible) {
+			idx2 := regularVisible[i+1]
+			s2 := specs[idx2]
+			row := lipgloss.JoinHorizontal(lipgloss.Top,
+				renderPanel(idx1, s1.chart, s1.label, s1.data, s1.sum, s1.fmt0),
+				renderPanel(idx2, s2.chart, s2.label, s2.data, s2.sum, s2.fmt0),
+			)
+			baseParts = append(baseParts, row)
+		} else {
+			baseParts = append(baseParts, renderFullWidthPanel(idx1, s1.chart, s1.label, s1.data, s1.sum, s1.fmt0))
+		}
+	}
+	if showDeposits {
+		baseParts = append(baseParts, renderDepositsPanel())
+	}
+
+	baseParts = append(baseParts, logPanel)
 	if eventsPanel != "" {
 		baseParts = append(baseParts, eventsPanel)
 	}
 	baseParts = append(baseParts, footer)
 	base := lipgloss.JoinVertical(lipgloss.Left, baseParts...)
+
+	if m.showPanelConfig {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderPanelConfigOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
 
 	if m.quitPromptActive {
 		return lipgloss.Place(m.width, m.height,
@@ -1580,6 +1734,7 @@ func (m Model) renderHelpOverlay() string {
 		"",
 		key(":", "Enter command mode"),
 		key("?", "Toggle this help"),
+		key("p", "Show/hide panels"),
 		key("f", "Show chart formula"),
 		key("l", "Expand action log"),
 		key("Ctrl+C", "Quit"),
@@ -1815,6 +1970,60 @@ func (m Model) renderFormulaOverlay() string {
 		Padding(1, 3).
 		Render(content)
 	return box
+}
+
+// renderPanelConfigOverlay returns a styled popup for toggling chart panel visibility.
+func (m Model) renderPanelConfigOverlay() string {
+	overlayTitle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	normalStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	cursorStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205"))
+
+	checkStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("82"))
+
+	uncheckStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	var lines []string
+	for i := 0; i < numCharts; i++ {
+		check := uncheckStyle.Render("[ ]")
+		if m.chartVisible[i] {
+			check = checkStyle.Render("[x]")
+		}
+		label := normalStyle.Render(chartPanelLabels[i])
+		prefix := "  "
+		if i == m.panelConfigCursor {
+			prefix = cursorStyle.Render("> ")
+			label = cursorStyle.Render(chartPanelLabels[i])
+		}
+		lines = append(lines, fmt.Sprintf("%s%s %s", prefix, check, label))
+	}
+
+	content := strings.Join([]string{
+		overlayTitle.Render("Panel Configuration"),
+		"",
+		strings.Join(lines, "\n"),
+		"",
+		hintStyle.Render("j/k: navigate  Space/Enter: toggle  p/Esc: close"),
+	}, "\n")
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Render(content)
 }
 
 // renderQuitPromptOverlay returns a styled popup asking whether to save the CSV before quitting.
