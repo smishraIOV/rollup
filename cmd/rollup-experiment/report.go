@@ -51,6 +51,18 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 	writeCompRow(w, "Max Pending Tx", results, func(r *RunResult) string {
 		return fmt.Sprintf("%d", r.BatcherCfg.MaxPendingTx)
 	})
+	writeCompRow(w, "Gas Limit", results, func(r *RunResult) string {
+		if r.BatcherCfg.GasLimit == 0 {
+			return "default"
+		}
+		return fmt.Sprintf("%d", r.BatcherCfg.GasLimit)
+	})
+	writeCompRow(w, "Block Time", results, func(r *RunResult) string {
+		if r.BatcherCfg.BlockTime == 0 {
+			return "default"
+		}
+		return fmt.Sprintf("%ds", r.BatcherCfg.BlockTime)
+	})
 	writeCompRow(w, "Duration", results, func(r *RunResult) string {
 		return r.Duration.Round(time.Second).String()
 	})
@@ -63,9 +75,10 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 	for _, r := range results {
 		fmt.Fprintf(w, "---\n\n")
 		fmt.Fprintf(w, "## Run %d\n\n", r.RunID)
-		fmt.Fprintf(w, "**Batcher Config:** max_l1_tx_size=%d, max_channel_duration=%d, max_blocks_per_span_batch=%d, max_pending_tx=%d\n\n",
+		fmt.Fprintf(w, "**Batcher Config:** max_l1_tx_size=%d, max_channel_duration=%d, max_blocks_per_span_batch=%d, max_pending_tx=%d, gas_limit=%d, block_time=%d\n\n",
 			r.BatcherCfg.MaxL1TxSize, r.BatcherCfg.MaxChannelDuration,
-			r.BatcherCfg.MaxBlocksPerSpanBatch, r.BatcherCfg.MaxPendingTx)
+			r.BatcherCfg.MaxBlocksPerSpanBatch, r.BatcherCfg.MaxPendingTx,
+			r.BatcherCfg.GasLimit, r.BatcherCfg.BlockTime)
 		fmt.Fprintf(w, "**Duration:** %s | **Data Points:** %d | **CSV:** `%s`\n\n",
 			r.Duration.Round(time.Second), r.RowCount, r.CSVPath)
 

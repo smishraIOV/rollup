@@ -18,19 +18,22 @@ type BatcherProcess struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	cancel   context.CancelFunc
-	tmpTOML  string // path to the temp TOML config file
+	tmpTOML  string   // path to the temp TOML config file
 	running  bool
 	logger   *slog.Logger
-	binPath  string // path to the batcher binary
+	binPath  string   // path to the batcher binary
+	logDir   string   // when non-empty, subprocess output is written here instead of stdout
+	logFile  *os.File // open log file for the current run
 }
 
 // NewBatcherProcess creates a batcher process manager.
-// binPath is the path to the compiled batcher binary. If empty, it defaults to
-// building from cmd/batcher in the workspace.
-func NewBatcherProcess(logger *slog.Logger, binPath string) *BatcherProcess {
+// If logDir is non-empty, subprocess stdout/stderr is redirected to a file
+// inside that directory instead of the terminal (used in --live mode).
+func NewBatcherProcess(logger *slog.Logger, binPath, logDir string) *BatcherProcess {
 	return &BatcherProcess{
 		logger:  logger,
 		binPath: binPath,
+		logDir:  logDir,
 	}
 }
 
@@ -125,8 +128,20 @@ upper_threshold = 0
 	bp.cancel = cancel
 
 	bp.cmd = exec.CommandContext(ctx, bp.binPath, args...)
-	bp.cmd.Stdout = os.Stdout
-	bp.cmd.Stderr = os.Stderr
+	if bp.logDir != "" {
+		f, err := os.Create(filepath.Join(bp.logDir, "batcher.log"))
+		if err != nil {
+			cancel()
+			os.Remove(bp.tmpTOML)
+			return fmt.Errorf("create batcher log file: %w", err)
+		}
+		bp.logFile = f
+		bp.cmd.Stdout = f
+		bp.cmd.Stderr = f
+	} else {
+		bp.cmd.Stdout = os.Stdout
+		bp.cmd.Stderr = os.Stderr
+	}
 
 	if err := bp.cmd.Start(); err != nil {
 		cancel()
@@ -195,10 +210,14 @@ func (bp *BatcherProcess) Stop() error {
 		time.Sleep(500 * time.Millisecond)
 	}
 
-	// Clean up temp config
+	// Clean up temp config and log file
 	if bp.tmpTOML != "" {
 		os.Remove(bp.tmpTOML)
 		bp.tmpTOML = ""
+	}
+	if bp.logFile != nil {
+		bp.logFile.Close()
+		bp.logFile = nil
 	}
 
 	bp.running = false

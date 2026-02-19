@@ -101,9 +101,35 @@ type ChainKnobs struct {
 	BlockTime SweepValue `toml:"block_time"`
 }
 
+// LengthValue is a TOML value that can be a single string or an array of strings.
+// A single string specifies one stop condition. An array specifies multiple
+// conditions combined with OR semantics — the experiment stops when any is met.
+type LengthValue struct {
+	Raw []string
+}
+
+func (lv *LengthValue) UnmarshalTOML(data interface{}) error {
+	switch v := data.(type) {
+	case string:
+		lv.Raw = []string{v}
+	case []interface{}:
+		lv.Raw = make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("length array element must be a string, got %T", item)
+			}
+			lv.Raw = append(lv.Raw, s)
+		}
+	default:
+		return fmt.Errorf("length must be a string or array of strings, got %T", data)
+	}
+	return nil
+}
+
 // SimulationConfig defines the dynamic simulation parameters.
 type SimulationConfig struct {
-	Length         string       `toml:"length"`
+	Length         LengthValue  `toml:"length"`
 	Accounts       int          `toml:"accounts"`
 	OnlyMonologues bool         `toml:"only_monologues"`
 	SampleInterval string       `toml:"sample_interval"`
@@ -352,10 +378,12 @@ func (sv *SweepValue) IsSweep() bool {
 type LengthMode int
 
 const (
-	LengthTime       LengthMode = iota // wall-clock duration
-	LengthDataPoints                   // number of CSV rows
-	LengthL1Blocks                     // number of L1 blocks
-	LengthL2Blocks                     // number of L2 blocks
+	LengthTime         LengthMode = iota // wall-clock duration
+	LengthDataPoints                     // number of CSV rows
+	LengthL1Blocks                       // number of L1 blocks
+	LengthL2Blocks                       // number of L2 blocks
+	LengthBatcherPosts                   // number of batcher L1 txs
+	LengthBatcherBlocks                  // number of L1 blocks containing batcher txs
 )
 
 // ParsedLength is a parsed simulation length specification.
@@ -365,10 +393,11 @@ type ParsedLength struct {
 	Count    int           // only valid for LengthDataPoints, LengthL1Blocks, LengthL2Blocks
 }
 
-var lengthRe = regexp.MustCompile(`^(\d+)\s*(data-points?|l1-blocks?|l2-blocks?)$`)
+var lengthRe = regexp.MustCompile(`^(\d+)\s*(data-points?|l1-blocks?|l2-blocks?|batcher-posts?|batcher-blocks?)$`)
 
-// ParseLength parses the length string from TOML.
-// Supported formats: "10m", "1h30m", "500 data-points", "100 l1-blocks", "200 l2-blocks"
+// ParseLength parses a single length string from TOML.
+// Supported formats: "10m", "1h30m", "500 data-points", "100 l1-blocks",
+// "200 l2-blocks", "50 batcher-posts", "30 batcher-blocks"
 func ParseLength(s string) (ParsedLength, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -390,6 +419,10 @@ func ParseLength(s string) (ParsedLength, error) {
 			return ParsedLength{Mode: LengthL1Blocks, Count: n}, nil
 		case "l2-block":
 			return ParsedLength{Mode: LengthL2Blocks, Count: n}, nil
+		case "batcher-post":
+			return ParsedLength{Mode: LengthBatcherPosts, Count: n}, nil
+		case "batcher-block":
+			return ParsedLength{Mode: LengthBatcherBlocks, Count: n}, nil
 		}
 	}
 
@@ -557,8 +590,8 @@ func LoadExperimentConfig(path string) (*ExperimentConfig, error) {
 	if cfg.Target.NodeRPC == "" {
 		cfg.Target.NodeRPC = "http://127.0.0.1:9545"
 	}
-	if cfg.Simulation.Length == "" {
-		cfg.Simulation.Length = "10m"
+	if len(cfg.Simulation.Length.Raw) == 0 {
+		cfg.Simulation.Length.Raw = []string{"10m"}
 	}
 	if cfg.Simulation.SampleInterval == "" {
 		cfg.Simulation.SampleInterval = "2s"
@@ -572,7 +605,7 @@ func LoadExperimentConfig(path string) (*ExperimentConfig, error) {
 
 // ResolvedSimConfig holds the fully parsed simulation configuration.
 type ResolvedSimConfig struct {
-	Length         ParsedLength
+	Length         []ParsedLength
 	Accounts       int
 	OnlyMonologues bool
 	SampleInterval time.Duration
@@ -595,9 +628,17 @@ type ResolvedSimConfig struct {
 
 // ResolveSimulation parses the simulation config into resolved form.
 func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
-	length, err := ParseLength(sim.Length)
-	if err != nil {
-		return nil, fmt.Errorf("simulation.length: %w", err)
+	rawSpecs := sim.Length.Raw
+	if len(rawSpecs) == 0 {
+		rawSpecs = []string{"10m"}
+	}
+	var lengths []ParsedLength
+	for _, s := range rawSpecs {
+		pl, err := ParseLength(s)
+		if err != nil {
+			return nil, fmt.Errorf("simulation.length %q: %w", s, err)
+		}
+		lengths = append(lengths, pl)
 	}
 
 	sampleInterval, err := time.ParseDuration(sim.SampleInterval)
@@ -650,7 +691,7 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 	}
 
 	return &ResolvedSimConfig{
-		Length:             length,
+		Length:             lengths,
 		Accounts:           sim.Accounts,
 		OnlyMonologues:     sim.OnlyMonologues,
 		SampleInterval:     sampleInterval,

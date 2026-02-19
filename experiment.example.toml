@@ -74,6 +74,12 @@ workdir = ""
 #   "500 data-points"  stop after N CSV rows have been written
 #   "100 l1-blocks"    stop after N new L1 blocks are observed
 #   "200 l2-blocks"    stop after N new L2 blocks are observed
+#   "50 batcher-posts"   stop after N batcher txs are posted to L1
+#   "30 batcher-blocks"  stop after N L1 blocks containing batcher txs
+#
+# Multiple conditions (OR — stop when the first is met):
+#   length = ["10m", "50 batcher-posts"]
+#
 # Default: "10m"
 length = "10m"
 

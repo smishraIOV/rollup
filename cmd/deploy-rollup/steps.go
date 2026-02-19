@@ -365,11 +365,11 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 		"f((uint256,uint256,uint256,uint256,uint256,uint256,bytes32,uint256,uint256,uint256,uint256,address,address,address,address,address,bool))",
 		fmt.Sprintf("(%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s,%t)",
 			r.cfg.WithdrawalDelaySeconds,          // withdrawalDelaySeconds
-			126000,                                 // minProposalSizeBytes
-			86400,                                  // challengePeriodSeconds (1 day)
-			r.cfg.ProofMaturityDelaySeconds,        // proofMaturityDelaySeconds
-			r.cfg.DisputeGameFinalityDelaySeconds,  // disputeGameFinalityDelaySeconds
-			8,      // mipsVersion (MIPS64)
+			126000,                                // minProposalSizeBytes
+			86400,                                 // challengePeriodSeconds (1 day)
+			r.cfg.ProofMaturityDelaySeconds,       // proofMaturityDelaySeconds
+			r.cfg.DisputeGameFinalityDelaySeconds, // disputeGameFinalityDelaySeconds
+			8,                                     // mipsVersion (MIPS64)
 			"0x0000000000000000000000000000000000000000000000000000000000000000", // devFeatureBitmap
 			73,     // faultGameV2MaxGameDepth
 			30,     // faultGameV2SplitDepth
@@ -914,7 +914,7 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 				"daFootprintGasScalar": 0,
 			},
 		},
-		"block_time":                2,
+		"block_time":                r.cfg.L2BlockTime,
 		"max_sequencer_drift":       600,
 		"seq_window_size":           3600,
 		"channel_timeout":           300,
@@ -1039,7 +1039,7 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 		"l1ChainID":                                r.cfg.L1ChainID,
 		"l2ChainID":                                r.cfg.L2ChainID,
 		"l1BlockTime":                              r.cfg.L1BlockTime,
-		"l2BlockTime":                              2,
+		"l2BlockTime":                              r.cfg.L2BlockTime,
 		"maxSequencerDrift":                        600,
 		"sequencerWindowSize":                      3600,
 		"channelTimeout":                           300,
@@ -1166,20 +1166,20 @@ func (r *Runner) deployDisputeGameStub(ctx context.Context, logger *StepLogger) 
 	// Use cast abi-encode to encode the DeployDisputeGame.Input struct
 	abiType := "f((string,string,uint32,bytes32,uint256,uint256,uint64,uint64,address,address,address,uint256,address,address))"
 	abiValue := fmt.Sprintf("(%s,%s,%d,%s,%d,%d,%d,%d,%s,%s,%s,%d,%s,%s)",
-		"develop",                    // release
+		"develop",                     // release
 		"PermissionedDisputeGameStub", // gameKind
 		1,                             // gameType (PERMISSIONED_CANNON)
 		"0x0000000000000000000000000000000000000000000000000000000000000001", // absolutePrestate (placeholder)
-		0,  // maxGameDepth (not used by stub)
-		0,  // splitDepth (not used by stub)
-		0,  // clockExtension (not used by stub)
-		0,  // maxClockDuration (not used by stub)
-		r.state.OpChain.DelayedWETHPermissionedProxy,  // delayedWethProxy
+		0, // maxGameDepth (not used by stub)
+		0, // splitDepth (not used by stub)
+		0, // clockExtension (not used by stub)
+		0, // maxClockDuration (not used by stub)
+		r.state.OpChain.DelayedWETHPermissionedProxy, // delayedWethProxy
 		r.state.OpChain.AnchorStateRegistryProxy,     // anchorStateRegistryProxy
-		"0x0000000000000000000000000000000000000000",  // vmAddress (not used by stub)
-		r.cfg.L2ChainID,                               // l2ChainId
-		r.cfg.Proposer,                                // proposer
-		r.cfg.Challenger,                              // challenger
+		"0x0000000000000000000000000000000000000000", // vmAddress (not used by stub)
+		r.cfg.L2ChainID,  // l2ChainId
+		r.cfg.Proposer,   // proposer
+		r.cfg.Challenger, // challenger
 	)
 
 	abiEncodeCmd := exec.CommandContext(ctx, "cast", "abi-encode", abiType, abiValue)

@@ -529,11 +529,13 @@ type analysisTickMsg time.Time
 
 // chartPanel describes one chart panel in the analysis TUI.
 type chartPanel struct {
-	key       string // config key (e.g. "tps", "l2_tx_cost")
-	label     string
-	unit      string
-	format    string
-	fullWidth bool // rendered full-width instead of in a 2-column pair
+	key         string // config key (e.g. "tps", "l2_tx_cost")
+	label       string
+	unit        string
+	format      string
+	fullWidth   bool   // rendered full-width instead of in a 2-column pair
+	formula     string // mathematical formula shown in the "f" overlay
+	description string // human-readable explanation shown in the "f" overlay
 	// extractFn returns the time series for a given metric from a snapshot.
 	extractFn func(snap monitor.Snapshot) []monitor.TimeValue
 	// summaryFn returns the summary snapshot for this metric.
@@ -542,26 +544,38 @@ type chartPanel struct {
 
 var analysisPanels = []chartPanel{
 	{key: "tps", label: "TPS", unit: "tx/s", format: "%.2f",
-		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.TPS },
-		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS },
+		formula:     "TPS = userTxCount / blockTime",
+		description: "Number of non-deposit L2 transactions in the block divided by the\nblock time in seconds (clamped to a minimum of 2s).",
+		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.TPS },
+		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS },
 	},
 	{key: "l2_tx_cost", label: "L2 Tx Cost (RBTC)", unit: "RBTC", format: "%.8f",
-		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCost },
-		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost },
+		formula:     "cost = avg(gasPrice × gasUsed + l1Fee)",
+		description: "Mean gas cost across user transactions in the L2 block.\ngasPrice × gasUsed gives the L2 execution cost, l1Fee is the L1\ndata-availability surcharge. The sum is converted from wei to RBTC.",
+		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCost },
+		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost },
 	},
 	{key: "l2_tx_speed", label: "L2 Tx Speed (s)", unit: "s", format: "%.2f",
-		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxSpeed },
-		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Speed },
+		formula:     "speed = receiptTime − sendTime",
+		description: "Seconds elapsed from transaction submission to receipt confirmation.\nOnly recorded when the traffic simulator is active.",
+		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxSpeed },
+		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Speed },
 	},
 	{key: "txs_per_block", label: "Txs / L2 Block", unit: "tx", format: "%.0f",
-		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCount },
-		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Count },
+		formula:     "count = len(non-deposit txs)",
+		description: "Number of user (non-deposit) transactions included in each L2 block.\nDeposit transactions originating from L1 are excluded from the count.",
+		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCount },
+		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Count },
 	},
 	{key: "batcher_post_cost", label: "Batcher Post Cost (RBTC)", unit: "RBTC", format: "%.8f",
-		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.BatcherPostCost },
-		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherPostCost },
+		formula:     "cost = gasPrice × gasUsed",
+		description: "Gas cost of the batcher transaction posted to the batch inbox on L1,\nconverted from wei to RBTC.",
+		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.BatcherPostCost },
+		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherPostCost },
 	},
 	{key: "compression_ratio", label: "Compression Ratio", unit: "", format: "%.3f",
+		formula:     "bytes = len(batcherTx.data)\nratio = comprRatioSum / comprRatioCount",
+		description: "When compression metrics are unavailable: raw calldata size of the\nbatcher transaction in bytes.\nWhen available: compression ratio from op_batcher Prometheus metrics\n(channel_compr_ratio_sum / channel_compr_ratio_count).",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
 			if len(s.CompressionRatio) > 0 {
 				return s.CompressionRatio
@@ -576,6 +590,8 @@ var analysisPanels = []chartPanel{
 		},
 	},
 	{key: "deposits_withdrawals", label: "Deposits & Withdrawals", unit: "", format: "%.0f", fullWidth: true,
+		formula:     "deposits  = depositTxCount − 1\nwithdrawals = count(txs to L2ToL1MessagePasser)",
+		description: "Deposits: number of deposit transactions in the L2 block minus 1\n(the L1-attributes system deposit is excluded).\nWithdrawals: number of transactions sent to the L2ToL1MessagePasser\npredeploy contract.",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
 			return append(s.Deposits, s.Withdrawals...)
 		},
@@ -645,6 +661,7 @@ type AnalysisModel struct {
 	showLogOverlay   bool
 	logOverlayOffset int
 	showHelp         bool
+	showFormula      bool
 }
 
 // NewAnalysisModel creates the analysis TUI model.
@@ -765,6 +782,15 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.showFormula {
+			switch msg.String() {
+			case "ctrl+c":
+				return m, tea.Quit
+			default:
+				m.showFormula = false
+			}
+			return m, nil
+		}
 		if m.showLogOverlay {
 			switch msg.String() {
 			case "l", "esc", "q":
@@ -800,6 +826,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Overlays
 		case "?":
 			m.showHelp = true
+			return m, nil
+		case "f":
+			m.showFormula = true
 			return m, nil
 		case "l":
 			m.showLogOverlay = true
@@ -1184,7 +1213,7 @@ func (m AnalysisModel) View() string {
 
 	// Footer
 	footer := anStatusStyle.Render(
-		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  l: log  ?: help",
+		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  f: formula  l: log  ?: help",
 	)
 	parts = append(parts, footer)
 
@@ -1194,6 +1223,13 @@ func (m AnalysisModel) View() string {
 		return lipgloss.Place(m.width, m.height,
 			lipgloss.Center, lipgloss.Center,
 			m.renderHelpOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+	if m.showFormula {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderFormulaOverlay(),
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	}
@@ -1261,6 +1297,7 @@ func (m AnalysisModel) renderHelpOverlay() string {
 		{"← / →  or  [ / ]", "Time-axis zoom (selected chart)"},
 		{"0", "Reset zoom on selected chart"},
 		{"PgUp / PgDn", "Scroll action log"},
+		{"f", "Show chart formula / description"},
 		{"l", "Full-screen action log"},
 		{"?", "Toggle this help"},
 	}
@@ -1290,6 +1327,47 @@ func (m AnalysisModel) renderHelpOverlay() string {
 		BorderForeground(lipgloss.Color("205")).
 		Padding(1, 3).
 		Width(boxWidth).
+		Render(content)
+}
+
+func (m AnalysisModel) renderFormulaOverlay() string {
+	panel := m.activePanels[m.selectedChart]
+
+	titleStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("205")).
+		Align(lipgloss.Center)
+
+	formulaStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("99"))
+
+	descStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("252"))
+
+	sectionStyle := lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("214"))
+
+	hintStyle := lipgloss.NewStyle().
+		Foreground(lipgloss.Color("241"))
+
+	content := strings.Join([]string{
+		titleStyle.Render(panel.label),
+		"",
+		sectionStyle.Render("Formula"),
+		formulaStyle.Render(panel.formula),
+		"",
+		sectionStyle.Render("Description"),
+		descStyle.Render(panel.description),
+		"",
+		hintStyle.Render("      Press any key to close"),
+	}, "\n")
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
 		Render(content)
 }
 

@@ -135,6 +135,12 @@ Features:
 				Value:   12,
 				EnvVars: []string{"L1_BLOCK_TIME"},
 			},
+			&cli.IntFlag{
+				Name:    "l2-block-time",
+				Usage:   "L2 block time in seconds",
+				Value:   2,
+				EnvVars: []string{"L2_BLOCK_TIME"},
+			},
 			&cli.BoolFlag{
 				Name:    "verbose",
 				Aliases: []string{"v"},

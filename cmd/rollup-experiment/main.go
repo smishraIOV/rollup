@@ -216,6 +216,13 @@ func runExperiment(cliCtx *cli.Context) error {
 		return fmt.Errorf("gas_limit sweep requires target.workdir to be set (for SystemConfig contract address)")
 	}
 
+	// In live mode, redirect subprocess output to log files so it doesn't
+	// corrupt the TUI alt screen. In non-live mode, keep terminal output.
+	subprocLogDir := ""
+	if cliCtx.Bool("live") {
+		subprocLogDir = outputDir
+	}
+
 	// Setup batcher process manager
 	noBatcher := cliCtx.Bool("no-batcher")
 	var batcherProc *BatcherProcess
@@ -225,7 +232,7 @@ func runExperiment(cliCtx *cli.Context) error {
 			if err != nil {
 				return fmt.Errorf("resolve batcher binary: %w", err)
 			}
-			batcherProc = NewBatcherProcess(logger, resolved)
+			batcherProc = NewBatcherProcess(logger, resolved, subprocLogDir)
 			logger.Info("Batcher process manager initialized", "binary", resolved)
 		} else {
 			logger.Info("No batcher binary specified; batcher management disabled (use --batcher-bin, target.batcher_bin, or --no-batcher)")
@@ -240,7 +247,7 @@ func runExperiment(cliCtx *cli.Context) error {
 		if err != nil {
 			return fmt.Errorf("resolve rollup-node binary: %w", err)
 		}
-		nodeProc = NewNodeProcess(logger, resolved, rollupNodeConfig)
+		nodeProc = NewNodeProcess(logger, resolved, rollupNodeConfig, subprocLogDir)
 		logger.Info("Rollup-node process manager initialized", "binary", resolved, "config", rollupNodeConfig)
 	}
 

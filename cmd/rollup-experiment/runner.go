@@ -196,14 +196,20 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	var lastRate float64
 	var lastERC20Rate float64
 
-	// Determine effective duration for time-based simulation
-	effectiveDuration := r.sim.Length.Duration
-	if r.sim.Length.Mode != LengthTime {
-		effectiveDuration = 24 * time.Hour // generous upper bound for non-time modes
+	// Determine effective duration for curve interpolation progress.
+	// If any condition is time-based, use the shortest time duration.
+	// Otherwise fall back to a generous upper bound.
+	effectiveDuration := 24 * time.Hour
+	for _, cond := range r.sim.Length {
+		if cond.Mode == LengthTime && cond.Duration < effectiveDuration {
+			effectiveDuration = cond.Duration
+		}
 	}
 
 	startL1Block := uint64(0)
 	startL2Block := uint64(0)
+	startBatcherPosts := uint64(0)
+	startBatcherBlocks := uint64(0)
 
 	for {
 		select {
@@ -320,12 +326,18 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			// Collect current metric values
 			mv := metrics.MetricValues()
 
-			// Track start blocks for length-based stopping
+			// Track start values for length-based stopping
 			if startL1Block == 0 && mv["latest_l1_block"] > 0 {
 				startL1Block = uint64(mv["latest_l1_block"])
 			}
 			if startL2Block == 0 && mv["latest_l2_block"] > 0 {
 				startL2Block = uint64(mv["latest_l2_block"])
+			}
+			if startBatcherPosts == 0 && mv["total_batcher_posts"] > 0 {
+				startBatcherPosts = uint64(mv["total_batcher_posts"])
+			}
+			if startBatcherBlocks == 0 && mv["total_batcher_blocks"] > 0 {
+				startBatcherBlocks = uint64(mv["total_batcher_blocks"])
 			}
 
 			// Compute amortized L1 cost per L2 tx using cumulative counters
@@ -385,6 +397,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					MaxChannelDuration:    r.batcher.MaxChannelDuration,
 					MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
 					MaxPendingTx:          r.batcher.MaxPendingTx,
+					GasLimit:              r.batcher.GasLimit,
+					BlockTime:             r.batcher.BlockTime,
 				},
 				Derived: DerivedMetrics{
 					AmortizedL1CostPerL2Tx: amortizedL1Cost,
@@ -424,8 +438,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				)
 			}
 
-			// Check stopping conditions
-			if r.shouldStop(elapsed, rowCount, startL1Block, startL2Block, mv) {
+			// Check stopping conditions (OR: any condition met triggers stop)
+			if r.shouldStop(elapsed, rowCount, startL1Block, startL2Block, startBatcherPosts, startBatcherBlocks, mv) {
 				r.logger.Info("Experiment run completed",
 					"run_id", r.runID,
 					"rows", rowCount,
@@ -459,25 +473,45 @@ done:
 	}, nil
 }
 
-// shouldStop returns true if the experiment should stop based on the configured length mode.
-func (r *Runner) shouldStop(elapsed time.Duration, rowCount int, startL1, startL2 uint64, mv map[string]float64) bool {
-	switch r.sim.Length.Mode {
+// shouldStop returns true if ANY configured stop condition is met.
+func (r *Runner) shouldStop(elapsed time.Duration, rowCount int, startL1, startL2, startBatcherPosts, startBatcherBlocks uint64, mv map[string]float64) bool {
+	for _, cond := range r.sim.Length {
+		if r.conditionMet(cond, elapsed, rowCount, startL1, startL2, startBatcherPosts, startBatcherBlocks, mv) {
+			return true
+		}
+	}
+	return false
+}
+
+// conditionMet checks a single stop condition.
+func (r *Runner) conditionMet(cond ParsedLength, elapsed time.Duration, rowCount int, startL1, startL2, startBatcherPosts, startBatcherBlocks uint64, mv map[string]float64) bool {
+	switch cond.Mode {
 	case LengthTime:
-		return elapsed >= r.sim.Length.Duration
+		return elapsed >= cond.Duration
 	case LengthDataPoints:
-		return rowCount >= r.sim.Length.Count
+		return rowCount >= cond.Count
 	case LengthL1Blocks:
 		if startL1 == 0 {
 			return false
 		}
-		currentL1 := uint64(mv["latest_l1_block"])
-		return currentL1-startL1 >= uint64(r.sim.Length.Count)
+		return uint64(mv["latest_l1_block"])-startL1 >= uint64(cond.Count)
 	case LengthL2Blocks:
 		if startL2 == 0 {
 			return false
 		}
-		currentL2 := uint64(mv["latest_l2_block"])
-		return currentL2-startL2 >= uint64(r.sim.Length.Count)
+		return uint64(mv["latest_l2_block"])-startL2 >= uint64(cond.Count)
+	case LengthBatcherPosts:
+		current := uint64(mv["total_batcher_posts"])
+		if current == 0 {
+			return false
+		}
+		return current-startBatcherPosts >= uint64(cond.Count)
+	case LengthBatcherBlocks:
+		current := uint64(mv["total_batcher_blocks"])
+		if current == 0 {
+			return false
+		}
+		return current-startBatcherBlocks >= uint64(cond.Count)
 	}
 	return false
 }

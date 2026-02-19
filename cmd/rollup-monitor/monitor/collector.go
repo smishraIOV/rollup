@@ -492,6 +492,7 @@ func (c *Collector) processL1Block(blockNum uint64) {
 		return
 	}
 
+	foundBatcher := false
 	for _, tx := range block.Transactions() {
 		to := tx.To()
 
@@ -506,6 +507,8 @@ func (c *Collector) processL1Block(blockNum uint64) {
 		if to == nil || *to != c.batchInbox {
 			continue
 		}
+
+		foundBatcher = true
 
 		// Batcher tx found -- record posting frequency
 		if !c.lastBatcherTxTime.IsZero() {
@@ -531,6 +534,9 @@ func (c *Collector) processL1Block(blockNum uint64) {
 				c.metrics.AppendLog("[batcher] L1 post cost: %.8f RBTC, data: %.0f bytes", costRBTC, dataSize)
 			}
 		}
+	}
+	if foundBatcher {
+		c.metrics.AddBatcherBlock()
 	}
 
 	// Enhanced diagnostics: after processing an L1 block with txs, log all unique destinations

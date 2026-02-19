@@ -11,21 +11,23 @@ import (
 // These are either fixed per-run (batcher config, accounts) or dynamic per-tick
 // (tx_rate, tx_value, deposit/withdraw values).
 type SampleKnobs struct {
-	TxRate                 float64
-	TxValue                float64
-	Accounts               int
-	DepositRBTCRateS       float64
-	DepositRBTCValue       float64
-	DepositERC20RateS      float64
-	DepositERC20Value      float64
-	WithdrawRBTCRateS      float64
-	WithdrawRBTCValue      float64
-	WithdrawERC20RateS     float64
-	WithdrawERC20Value     float64
-	MaxL1TxSize            uint64
-	MaxChannelDuration     uint64
-	MaxBlocksPerSpanBatch  uint64
-	MaxPendingTx           uint64
+	TxRate                float64
+	TxValue               float64
+	Accounts              int
+	DepositRBTCRateS      float64
+	DepositRBTCValue      float64
+	DepositERC20RateS     float64
+	DepositERC20Value     float64
+	WithdrawRBTCRateS     float64
+	WithdrawRBTCValue     float64
+	WithdrawERC20RateS    float64
+	WithdrawERC20Value    float64
+	MaxL1TxSize           uint64
+	MaxChannelDuration    uint64
+	MaxBlocksPerSpanBatch uint64
+	MaxPendingTx          uint64
+	GasLimit              uint64
+	BlockTime             uint64
 }
 
 // SampleMeasurements holds the observed output values from the metrics store.
@@ -97,6 +99,8 @@ func ExperimentSampleCSVHeader() []string {
 		"max_channel_duration",
 		"max_blocks_per_span_batch",
 		"max_pending_tx",
+		"gas_limit",
+		"block_time",
 		// Measurement columns
 		"timestamp",
 		"l2_block",
@@ -152,6 +156,8 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		strconv.FormatUint(s.Knobs.MaxChannelDuration, 10),
 		strconv.FormatUint(s.Knobs.MaxBlocksPerSpanBatch, 10),
 		strconv.FormatUint(s.Knobs.MaxPendingTx, 10),
+		strconv.FormatUint(s.Knobs.GasLimit, 10),
+		strconv.FormatUint(s.Knobs.BlockTime, 10),
 		// Measurement columns
 		s.Timestamp.Format("2006-01-02T15:04:05.000Z"),
 		fmt.Sprintf("%.0f", float64(s.Measurements.L2Block)),
@@ -252,21 +258,23 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 	}
 
 	s.Knobs = SampleKnobs{
-		TxRate:                 getFloat("tx_rate"),
-		TxValue:                getFloat("tx_value"),
-		Accounts:               getInt("accounts"),
-		DepositRBTCRateS:       getFloat("deposit_rbtc_rate_s"),
-		DepositRBTCValue:       getFloat("deposit_rbtc_value"),
-		DepositERC20RateS:      getFloat("deposit_erc20_rate_s"),
-		DepositERC20Value:      getFloat("deposit_erc20_value"),
-		WithdrawRBTCRateS:      getFloat("withdraw_rbtc_rate_s"),
-		WithdrawRBTCValue:      getFloat("withdraw_rbtc_value"),
-		WithdrawERC20RateS:     getFloat("withdraw_erc20_rate_s"),
-		WithdrawERC20Value:     getFloat("withdraw_erc20_value"),
-		MaxL1TxSize:            getUint("max_l1_tx_size"),
-		MaxChannelDuration:     getUint("max_channel_duration"),
-		MaxBlocksPerSpanBatch:  getUint("max_blocks_per_span_batch"),
-		MaxPendingTx:           getUint("max_pending_tx"),
+		TxRate:                getFloat("tx_rate"),
+		TxValue:               getFloat("tx_value"),
+		Accounts:              getInt("accounts"),
+		DepositRBTCRateS:      getFloat("deposit_rbtc_rate_s"),
+		DepositRBTCValue:      getFloat("deposit_rbtc_value"),
+		DepositERC20RateS:     getFloat("deposit_erc20_rate_s"),
+		DepositERC20Value:     getFloat("deposit_erc20_value"),
+		WithdrawRBTCRateS:     getFloat("withdraw_rbtc_rate_s"),
+		WithdrawRBTCValue:     getFloat("withdraw_rbtc_value"),
+		WithdrawERC20RateS:    getFloat("withdraw_erc20_rate_s"),
+		WithdrawERC20Value:    getFloat("withdraw_erc20_value"),
+		MaxL1TxSize:           getUint("max_l1_tx_size"),
+		MaxChannelDuration:    getUint("max_channel_duration"),
+		MaxBlocksPerSpanBatch: getUint("max_blocks_per_span_batch"),
+		MaxPendingTx:          getUint("max_pending_tx"),
+		GasLimit:              getUint("gas_limit"),
+		BlockTime:             getUint("block_time"),
 	}
 
 	s.Measurements = SampleMeasurements{

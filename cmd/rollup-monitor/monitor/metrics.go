@@ -244,6 +244,8 @@ type MetricsStore struct {
 	TotalWithdrawals     int64
 	TotalL2Txs           int64
 	TotalBatcherCostRBTC float64 // cumulative batcher L1 posting cost
+	TotalBatcherPosts    int64   // cumulative count of individual batcher L1 txs
+	TotalBatcherBlocks   int64   // cumulative count of L1 blocks containing at least one batcher tx
 
 	// Latest block numbers
 	LatestL2Block uint64
@@ -679,6 +681,14 @@ func (m *MetricsStore) AddBatcherPostCost(t time.Time, costRBTC float64) {
 	defer m.mu.Unlock()
 	m.addAndTrack(m.BatcherPostCost, &m.sumBatcherPostCost, "Batcher Post Cost", t, costRBTC)
 	m.TotalBatcherCostRBTC += costRBTC
+	m.TotalBatcherPosts++
+}
+
+// AddBatcherBlock records that an L1 block contained at least one batcher tx.
+func (m *MetricsStore) AddBatcherBlock() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.TotalBatcherBlocks++
 }
 
 // AddBatcherDataSize records the calldata size of a batcher L1 post in bytes.
@@ -1022,6 +1032,8 @@ type Snapshot struct {
 	TotalWithdrawals     int64
 	TotalL2Txs           int64
 	TotalBatcherCostRBTC float64
+	TotalBatcherPosts    int64
+	TotalBatcherBlocks   int64
 
 	LatestL1Block uint64
 	LatestL2Block uint64
@@ -1116,6 +1128,8 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["compression_ratio"] = lastVal(m.CompressionRatio)
 	vals["total_l2_txs"] = float64(m.TotalL2Txs)
 	vals["total_batcher_cost_rbtc"] = m.TotalBatcherCostRBTC
+	vals["total_batcher_posts"] = float64(m.TotalBatcherPosts)
+	vals["total_batcher_blocks"] = float64(m.TotalBatcherBlocks)
 	vals["total_deposits"] = float64(m.TotalDeposits)
 	vals["total_withdrawals"] = float64(m.TotalWithdrawals)
 	vals["unsafe_l2"] = float64(m.UnsafeL2)
@@ -1163,6 +1177,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		TotalWithdrawals:                   m.TotalWithdrawals,
 		TotalL2Txs:                         m.TotalL2Txs,
 		TotalBatcherCostRBTC:               m.TotalBatcherCostRBTC,
+		TotalBatcherPosts:                  m.TotalBatcherPosts,
+		TotalBatcherBlocks:                 m.TotalBatcherBlocks,
 		LatestL1Block:                      m.LatestL1Block,
 		LatestL2Block:                      m.LatestL2Block,
 		UnsafeL2:                           m.UnsafeL2,

@@ -19,6 +19,7 @@ type Config struct {
 	L1ChainID   int
 	L2ChainID   int
 	L1BlockTime int
+	L2BlockTime int
 	RPCURL      string
 
 	// Credentials
@@ -122,6 +123,7 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		L1ChainID:   cliCtx.Int("l1-chain-id"),
 		L2ChainID:   cliCtx.Int("l2-chain-id"),
 		L1BlockTime: cliCtx.Int("l1-block-time"),
+		L2BlockTime: cliCtx.Int("l2-block-time"),
 		RPCURL:      rpcURL,
 		PrivateKey:  privateKey,
 		EOAAddress:  eoaAddress,
@@ -288,6 +290,7 @@ func (c *Config) InitMasterLog() error {
 	c.LogToMaster("L1_CHAIN_ID: %d", c.L1ChainID)
 	c.LogToMaster("L2_CHAIN_ID: %d", c.L2ChainID)
 	c.LogToMaster("L1_BLOCK_TIME: %d", c.L1BlockTime)
+	c.LogToMaster("L2_BLOCK_TIME: %d", c.L2BlockTime)
 	c.LogToMaster("RPC_URL: %s", redact.URL(c.RPCURL))
 	c.LogToMaster("EOA_ADDRESS: %s", c.EOAAddress)
 	c.LogToMaster("")
