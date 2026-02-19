@@ -516,6 +516,13 @@ func (r *Runner) conditionMet(cond ParsedLength, elapsed time.Duration, rowCount
 	return false
 }
 
+func (r *Runner) batcherMetricsURL() string {
+	if r.target.BatcherMetricsURL != "" {
+		return r.target.BatcherMetricsURL
+	}
+	return "http://127.0.0.1:7300/metrics"
+}
+
 // buildMonitorConfig creates a monitor.Config from the experiment configuration,
 // suitable for passing to the Collector and TrafficSimulator.
 func (r *Runner) buildMonitorConfig() *monitor.Config {
@@ -533,7 +540,7 @@ func (r *Runner) buildMonitorConfig() *monitor.Config {
 		TrafficAccounts:   r.sim.Accounts,
 		OnlyMonologues:    r.sim.OnlyMonologues,
 		BridgeAmountRBTC:  rbtcStr(r.sim.DepositRBTCValue.Start()),
-		BatcherMetricsURL: "http://127.0.0.1:7300/metrics",
+		BatcherMetricsURL: r.batcherMetricsURL(),
 	}
 
 	erc20Start := r.sim.DepositERC20Value.Start()

@@ -88,9 +88,10 @@ type TargetConfig struct {
 	PrivateKey string `toml:"private_key"`
 	WorkDir    string `toml:"workdir"`
 
-	BatcherBin       string `toml:"batcher_bin"`
-	RollupNodeBin    string `toml:"rollup_node_bin"`
-	RollupNodeConfig string `toml:"rollup_node_config"`
+	BatcherBin        string `toml:"batcher_bin"`
+	RollupNodeBin     string `toml:"rollup_node_bin"`
+	RollupNodeConfig  string `toml:"rollup_node_config"`
+	BatcherMetricsURL string `toml:"batcher_metrics_url"`
 }
 
 // ChainKnobs defines L2 chain-level parameters that can be swept.

@@ -64,6 +64,14 @@ private_key = ""
 # bridge contract addresses. Typically a path like "./33_04_02_2026_300146".
 workdir = ""
 
+# Prometheus metrics endpoint of the op-batcher.
+# Used to collect the real compression ratio (compressed / uncompressed bytes)
+# for each closed batcher channel. When unset or unreachable, the
+# "Compression Ratio" chart falls back to showing raw calldata byte sizes,
+# which can be misleading (values in the thousands instead of 0–1).
+# Default: "http://127.0.0.1:7300/metrics"
+# batcher_metrics_url = "http://127.0.0.1:7300/metrics"
+
 # ==============================================================================
 # Simulation: dynamic parameters that change during each experiment run
 # ==============================================================================

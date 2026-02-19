@@ -1,0 +1,9 @@
+pandas
+matplotlib
+seaborn
+scipy
+scikit-learn
+statsmodels
+jupyter
+papermill
+toml
