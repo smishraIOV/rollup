@@ -376,6 +376,12 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				normalizedTPS = mv["tps"] / currentRate
 			}
 
+			// Compute data throughput: cumulative compressed bytes / elapsed wall time
+			dataThroughputBytesPerS := 0.0
+			if elapsedS := elapsed.Seconds(); elapsedS > 0 && cumulBatcherDataBytes > 0 {
+				dataThroughputBytesPerS = cumulBatcherDataBytes / elapsedS
+			}
+
 			// Build experiment sample
 			sample := ExperimentSample{
 				RunID:     r.runID,
@@ -401,13 +407,14 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					BlockTime:             r.batcher.BlockTime,
 				},
 				Derived: DerivedMetrics{
-					AmortizedL1CostPerL2Tx: amortizedL1Cost,
-					TotalTxCostRBTC:        mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
-					TotalTxCostMinRBTC:     mv["l2_tx_cost_min_rbtc"] + amortizedL1Cost,
-					TotalTxCostMaxRBTC:     mv["l2_tx_cost_max_rbtc"] + amortizedL1Cost,
-					CompressedDataPerTxKB:  compressedPerTxKB,
-					RawDataPerTxKB:         rawPerTxKB,
-					NormalizedTPS:          normalizedTPS,
+					AmortizedL1CostPerL2Tx:  amortizedL1Cost,
+					TotalTxCostRBTC:         mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
+					TotalTxCostMinRBTC:      mv["l2_tx_cost_min_rbtc"] + amortizedL1Cost,
+					TotalTxCostMaxRBTC:      mv["l2_tx_cost_max_rbtc"] + amortizedL1Cost,
+					CompressedDataPerTxKB:   compressedPerTxKB,
+					RawDataPerTxKB:          rawPerTxKB,
+					NormalizedTPS:           normalizedTPS,
+					DataThroughputBytesPerS: dataThroughputBytesPerS,
 				},
 			}
 			sample.FromMetricValues(mv)

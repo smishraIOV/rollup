@@ -190,6 +190,7 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 		"compression_ratio", "amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc", "total_tx_cost_min_rbtc", "total_tx_cost_max_rbtc",
 		"compressed_data_per_tx_kb", "raw_data_per_tx_kb",
+		"data_throughput_bytes_per_s",
 	}
 
 	// Aggregate stats

@@ -25,6 +25,9 @@ go.work.sum
 
 !gorsk
 
+!internal
+!internal/**
+
 # Additionally ignore debug binaries
 __debug_*
 

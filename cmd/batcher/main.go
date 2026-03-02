@@ -132,6 +132,26 @@ func appFlags() []cli.Flag {
 			Value:   8548,
 		},
 
+		// Metrics
+		&cli.BoolFlag{
+			Name:    "metrics-enabled",
+			Usage:   "Enable Prometheus metrics server",
+			EnvVars: []string{"BATCHER_METRICS_ENABLED"},
+			Value:   false,
+		},
+		&cli.StringFlag{
+			Name:    "metrics-addr",
+			Usage:   "Metrics listen address",
+			EnvVars: []string{"BATCHER_METRICS_ADDR"},
+			Value:   "0.0.0.0",
+		},
+		&cli.IntFlag{
+			Name:    "metrics-port",
+			Usage:   "Metrics listen port",
+			EnvVars: []string{"BATCHER_METRICS_PORT"},
+			Value:   7300,
+		},
+
 		// Logging
 		&cli.StringFlag{
 			Name:    "log-level",
@@ -263,7 +283,9 @@ func buildCLIConfig(cliCtx *cli.Context, logLevel slog.Level) *batcher.CLIConfig
 		},
 
 		MetricsConfig: opmetrics.CLIConfig{
-			Enabled: false,
+			Enabled:    cliCtx.Bool("metrics-enabled"),
+			ListenAddr: cliCtx.String("metrics-addr"),
+			ListenPort: cliCtx.Int("metrics-port"),
 		},
 
 		PprofConfig: oppprof.CLIConfig{

@@ -591,7 +591,7 @@ var analysisPanels = []chartPanel{
 			return s.SumBatcherDataSize
 		},
 	},
-	{key: "deposits_withdrawals", label: "Deposits & Withdrawals", unit: "", format: "%.0f", fullWidth: true,
+	{key: "deposits_withdrawals", label: "Deposits & Withdrawals", unit: "", format: "%.0f",
 		formula:     "deposits  = depositTxCount − 1\nwithdrawals = count(txs to L2ToL1MessagePasser)",
 		description: "Deposits: number of deposit transactions in the L2 block minus 1\n(the L1-attributes system deposit is excluded).\nWithdrawals: number of transactions sent to the L2ToL1MessagePasser\npredeploy contract.",
 		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
@@ -1301,7 +1301,7 @@ func (m AnalysisModel) View() string {
 				renderPanel(regularIdx[i]), renderPanel(regularIdx[i+1]))
 			parts = append(parts, row)
 		} else {
-			parts = append(parts, renderFullWidthPanel(regularIdx[i]))
+			parts = append(parts, renderPanel(regularIdx[i]))
 		}
 	}
 

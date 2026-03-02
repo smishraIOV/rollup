@@ -59,13 +59,14 @@ type SampleMeasurements struct {
 
 // DerivedMetrics holds values computed from cumulative measurements.
 type DerivedMetrics struct {
-	AmortizedL1CostPerL2Tx float64
-	TotalTxCostRBTC        float64
-	TotalTxCostMinRBTC     float64
-	TotalTxCostMaxRBTC     float64
-	CompressedDataPerTxKB  float64
-	RawDataPerTxKB         float64
-	NormalizedTPS          float64
+	AmortizedL1CostPerL2Tx  float64
+	TotalTxCostRBTC         float64
+	TotalTxCostMinRBTC      float64
+	TotalTxCostMaxRBTC      float64
+	CompressedDataPerTxKB   float64
+	RawDataPerTxKB          float64
+	NormalizedTPS           float64
+	DataThroughputBytesPerS float64
 }
 
 // ExperimentSample represents a single row of experiment CSV data,
@@ -136,6 +137,7 @@ func ExperimentSampleCSVHeader() []string {
 		"compressed_data_per_tx_kb",
 		"raw_data_per_tx_kb",
 		"normalized_tps",
+		"data_throughput_bytes_per_s",
 	}
 }
 
@@ -195,6 +197,7 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.6f", s.Derived.CompressedDataPerTxKB),
 		fmt.Sprintf("%.6f", s.Derived.RawDataPerTxKB),
 		fmt.Sprintf("%.6f", s.Derived.NormalizedTPS),
+		fmt.Sprintf("%.2f", s.Derived.DataThroughputBytesPerS),
 	}
 }
 
@@ -312,13 +315,14 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 	}
 
 	s.Derived = DerivedMetrics{
-		AmortizedL1CostPerL2Tx: getFloat("amortized_l1_cost_per_l2_tx"),
-		TotalTxCostRBTC:        getFloat("total_tx_cost_rbtc"),
-		TotalTxCostMinRBTC:     getFloat("total_tx_cost_min_rbtc"),
-		TotalTxCostMaxRBTC:     getFloat("total_tx_cost_max_rbtc"),
-		CompressedDataPerTxKB:  getFloat("compressed_data_per_tx_kb"),
-		RawDataPerTxKB:         getFloat("raw_data_per_tx_kb"),
-		NormalizedTPS:          getFloat("normalized_tps"),
+		AmortizedL1CostPerL2Tx:  getFloat("amortized_l1_cost_per_l2_tx"),
+		TotalTxCostRBTC:         getFloat("total_tx_cost_rbtc"),
+		TotalTxCostMinRBTC:      getFloat("total_tx_cost_min_rbtc"),
+		TotalTxCostMaxRBTC:      getFloat("total_tx_cost_max_rbtc"),
+		CompressedDataPerTxKB:   getFloat("compressed_data_per_tx_kb"),
+		RawDataPerTxKB:          getFloat("raw_data_per_tx_kb"),
+		NormalizedTPS:           getFloat("normalized_tps"),
+		DataThroughputBytesPerS: getFloat("data_throughput_bytes_per_s"),
 	}
 
 	return nil
@@ -390,6 +394,8 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return s.Derived.RawDataPerTxKB
 	case "normalized_tps":
 		return s.Derived.NormalizedTPS
+	case "data_throughput_bytes_per_s":
+		return s.Derived.DataThroughputBytesPerS
 	default:
 		return 0
 	}

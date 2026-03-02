@@ -4,6 +4,7 @@ seaborn
 scipy
 scikit-learn
 statsmodels
+shap
 jupyter
 papermill
 toml

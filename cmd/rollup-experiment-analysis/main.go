@@ -883,23 +883,12 @@ func (m standaloneModel) View() string {
 	row1 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(0), renderPanel(1))
 	row2 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(2), renderPanel(3))
 	row3 := lipgloss.JoinHorizontal(lipgloss.Top, renderPanel(4), renderPanel(5))
-
-	depChart := &m.charts[6]
-	depChart.DrawAll()
-	depTitle := saChartLabelStyle.Render(" Deposits & Withdrawals ")
-	if zi := saZoomInd(m.chartScales[6]); zi != "" {
-		depTitle += " " + saStatusStyle.Render(zi)
-	}
-	depBorder := saChartBorderStyle
-	if m.selectedChart == 6 {
-		depBorder = saSelectedChartBorderStyle
-	}
-	depPanel := depBorder.Width(cw*2 + 6).Render(depTitle + "\n" + depChart.View())
+	row4 := renderPanel(6)
 
 	summary := m.renderSummary(snapshots, runIDs)
 	footer := saStatusStyle.Render("q: quit   Tab: cycle chart   +/-: Y-zoom   [/]: time zoom   0: reset zoom")
 
-	parts := []string{header, row1, row2, row3, depPanel}
+	parts := []string{header, row1, row2, row3, row4}
 	if summary != "" {
 		parts = append(parts, summary)
 	}

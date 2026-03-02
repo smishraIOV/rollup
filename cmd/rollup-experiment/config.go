@@ -175,6 +175,7 @@ type BatcherKnobs struct {
 	BatchType             *uint      `toml:"batch_type"`
 	CompressionAlgo       string     `toml:"compression_algo"`
 	SubSafetyMargin       *uint64    `toml:"sub_safety_margin"`
+	BatcherMetricsURL     string     `toml:"batcher_metrics_url"`
 }
 
 // MeasurementConfig selects which measurements to collect.
@@ -599,6 +600,11 @@ func LoadExperimentConfig(path string) (*ExperimentConfig, error) {
 	}
 	if cfg.Simulation.Accounts <= 0 {
 		cfg.Simulation.Accounts = 1
+	}
+
+	// batcher_metrics_url can live in either [batcher] or [target]; prefer [batcher].
+	if cfg.Batcher.BatcherMetricsURL != "" && cfg.Target.BatcherMetricsURL == "" {
+		cfg.Target.BatcherMetricsURL = cfg.Batcher.BatcherMetricsURL
 	}
 
 	return &cfg, nil

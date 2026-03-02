@@ -232,8 +232,11 @@ func runExperiment(cliCtx *cli.Context) error {
 			if err != nil {
 				return fmt.Errorf("resolve batcher binary: %w", err)
 			}
-			batcherProc = NewBatcherProcess(logger, resolved, subprocLogDir)
-			logger.Info("Batcher process manager initialized", "binary", resolved)
+			batcherProc = NewBatcherProcess(logger, resolved, subprocLogDir, cfg.Target.BatcherMetricsURL, defaultBatcherRPCURL)
+			logger.Info("Batcher process manager initialized",
+				"binary", resolved,
+				"metrics_url", cfg.Target.BatcherMetricsURL,
+			)
 		} else {
 			logger.Info("No batcher binary specified; batcher management disabled (use --batcher-bin, target.batcher_bin, or --no-batcher)")
 			noBatcher = true
@@ -371,6 +374,11 @@ func runExperiment(cliCtx *cli.Context) error {
 			goto generateReport
 		default:
 		}
+	}
+
+	// Restart the embedded batcher inside the rollup-node if we stopped it.
+	if batcherProc != nil {
+		batcherProc.RestartEmbedded()
 	}
 
 	// Stop rollup-node if we were managing it

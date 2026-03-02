@@ -2,18 +2,32 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	defaultBatcherRPCURL  = "http://127.0.0.1:8548"
+	standaloneBatcherPort = "8549"
 )
 
 // BatcherProcess manages the lifecycle of a standalone batcher subprocess.
 // It writes a temporary TOML configuration, starts the batcher binary,
 // and provides clean stop/restart semantics between experiment runs.
+//
+// When an embedded batcher is running inside the rollup-node, the process
+// stops it via the admin RPC before starting the standalone subprocess,
+// and restarts it when the experiment is done.
 type BatcherProcess struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
@@ -24,26 +38,57 @@ type BatcherProcess struct {
 	binPath  string   // path to the batcher binary
 	logDir   string   // when non-empty, subprocess output is written here instead of stdout
 	logFile  *os.File // open log file for the current run
+
+	metricsURL      string // batcher Prometheus metrics URL (parsed for --metrics.addr/port)
+	embeddedRPCURL  string // admin RPC URL for the embedded batcher inside rollup-node
+	stoppedEmbedded bool   // true if we stopped the embedded batcher and should restart it
 }
 
 // NewBatcherProcess creates a batcher process manager.
 // If logDir is non-empty, subprocess stdout/stderr is redirected to a file
 // inside that directory instead of the terminal (used in --live mode).
-func NewBatcherProcess(logger *slog.Logger, binPath, logDir string) *BatcherProcess {
+//
+// metricsURL is the Prometheus endpoint the batcher should expose (e.g.
+// "http://127.0.0.1:7303/metrics"). The addr and port are extracted and
+// passed as --metrics.* flags to the subprocess.
+//
+// embeddedRPCURL is the admin RPC of a batcher already running inside the
+// rollup-node. Before starting the standalone subprocess, the embedded
+// batcher is stopped via admin_stopBatcher so the two don't conflict.
+func NewBatcherProcess(logger *slog.Logger, binPath, logDir, metricsURL, embeddedRPCURL string) *BatcherProcess {
+	if embeddedRPCURL == "" {
+		embeddedRPCURL = defaultBatcherRPCURL
+	}
 	return &BatcherProcess{
-		logger:  logger,
-		binPath: binPath,
-		logDir:  logDir,
+		logger:         logger,
+		binPath:        binPath,
+		logDir:         logDir,
+		metricsURL:     metricsURL,
+		embeddedRPCURL: embeddedRPCURL,
 	}
 }
 
 // Start launches the batcher subprocess with the given configuration.
+// If an embedded batcher is running inside the rollup-node, it is stopped
+// via admin RPC first.
 func (bp *BatcherProcess) Start(parentCtx context.Context, target TargetConfig, run BatcherRunConfig) error {
 	bp.mu.Lock()
 	defer bp.mu.Unlock()
 
 	if bp.running {
 		return fmt.Errorf("batcher already running")
+	}
+
+	// Stop any embedded batcher running inside the rollup-node so ports
+	// don't conflict and we control the batcher configuration.
+	if bp.embeddedRPCURL != "" {
+		if err := stopBatcherRPC(parentCtx, bp.embeddedRPCURL); err != nil {
+			bp.logger.Debug("Could not stop embedded batcher via RPC (may not be running)", "err", err)
+		} else {
+			bp.logger.Info("Stopped embedded batcher via admin RPC", "url", bp.embeddedRPCURL)
+			bp.stoppedEmbedded = true
+			time.Sleep(1 * time.Second)
+		}
 	}
 
 	// Write temporary TOML config for the batcher
@@ -68,14 +113,9 @@ approx_compr_ratio = 0.4
 target_num_frames = 1
 poll_interval = "2s"
 
-[batcher.metrics]
-enabled = true
-listen_addr = "0.0.0.0"
-listen_port = 7300
-
 [batcher.rpc]
 listen_addr = "127.0.0.1"
-listen_port = 8548
+listen_port = %s
 enable_admin = true
 
 [batcher.throttle]
@@ -90,6 +130,7 @@ upper_threshold = 0
 		run.BatchType,
 		run.CompressionAlgo,
 		run.SubSafetyMargin,
+		standaloneBatcherPort,
 	)
 
 	if _, err := tmpFile.WriteString(tomlContent); err != nil {
@@ -113,7 +154,10 @@ upper_threshold = 0
 		privateKey = "0x" + privateKey
 	}
 
-	// Build command args
+	// Parse metrics addr/port from the configured URL.
+	metricsAddr, metricsPort := parseMetricsHostPort(bp.metricsURL)
+
+	// Build command args using the standalone batcher's flag names.
 	args := []string{
 		"--l1-rpc", target.L1RPC,
 		"--l2-rpc", target.L2RPC,
@@ -122,6 +166,12 @@ upper_threshold = 0
 		"--max-l1-tx-size", fmt.Sprintf("%d", run.MaxL1TxSize),
 		"--max-channel-duration", fmt.Sprintf("%d", run.MaxChannelDuration),
 		"--sub-safety-margin", fmt.Sprintf("%d", run.SubSafetyMargin),
+		"--rpc-addr", "127.0.0.1",
+		"--rpc-port", standaloneBatcherPort,
+		"--rpc-enable-admin",
+		"--metrics-enabled",
+		"--metrics-addr", metricsAddr,
+		"--metrics-port", metricsPort,
 	}
 
 	ctx, cancel := context.WithCancel(parentCtx)
@@ -150,7 +200,11 @@ upper_threshold = 0
 	}
 
 	bp.running = true
-	bp.logger.Info("Batcher process started", "pid", bp.cmd.Process.Pid)
+	bp.logger.Info("Batcher process started",
+		"pid", bp.cmd.Process.Pid,
+		"metrics", fmt.Sprintf("%s:%s", metricsAddr, metricsPort),
+		"rpc_port", standaloneBatcherPort,
+	)
 
 	// Monitor process in background
 	go func() {
@@ -225,6 +279,32 @@ func (bp *BatcherProcess) Stop() error {
 	return nil
 }
 
+// RestartEmbedded restarts the embedded batcher inside the rollup-node via
+// admin RPC, if we stopped it earlier. This should be called after all
+// experiment runs are done so the rollup-node resumes normal batching.
+func (bp *BatcherProcess) RestartEmbedded() {
+	bp.mu.Lock()
+	stopped := bp.stoppedEmbedded
+	rpcURL := bp.embeddedRPCURL
+	bp.mu.Unlock()
+
+	if !stopped || rpcURL == "" {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := startBatcherRPC(ctx, rpcURL); err != nil {
+		bp.logger.Warn("Could not restart embedded batcher via RPC", "err", err)
+	} else {
+		bp.logger.Info("Restarted embedded batcher via admin RPC")
+		bp.mu.Lock()
+		bp.stoppedEmbedded = false
+		bp.mu.Unlock()
+	}
+}
+
 // IsRunning returns whether the batcher process is currently running.
 func (bp *BatcherProcess) IsRunning() bool {
 	bp.mu.Lock()
@@ -256,4 +336,69 @@ func ResolveBatcherBinary(explicitPath string) (string, error) {
 	}
 
 	return "", fmt.Errorf("batcher binary not found; build with 'go build -o batcher ./cmd/batcher' or specify --batcher-bin")
+}
+
+// parseMetricsHostPort extracts the listen address and port from a Prometheus
+// metrics URL like "http://127.0.0.1:7303/metrics".
+func parseMetricsHostPort(metricsURL string) (addr, port string) {
+	if metricsURL == "" {
+		return "0.0.0.0", "7300"
+	}
+	u, err := url.Parse(metricsURL)
+	if err != nil {
+		return "0.0.0.0", "7300"
+	}
+	addr = u.Hostname()
+	port = u.Port()
+	if addr == "" {
+		addr = "0.0.0.0"
+	}
+	if port == "" {
+		port = "7300"
+	}
+	return
+}
+
+// stopBatcherRPC calls admin_stopBatcher on the batcher's JSON-RPC endpoint.
+// This gracefully pauses the batch submitter without killing the host process
+// (useful when the batcher runs inside the rollup-node).
+func stopBatcherRPC(ctx context.Context, rpcURL string) error {
+	return batcherAdminRPC(ctx, rpcURL, "admin_stopBatcher")
+}
+
+// startBatcherRPC calls admin_startBatcher on the batcher's JSON-RPC endpoint.
+func startBatcherRPC(ctx context.Context, rpcURL string) error {
+	return batcherAdminRPC(ctx, rpcURL, "admin_startBatcher")
+}
+
+// batcherAdminRPC sends a JSON-RPC request to the batcher admin API.
+func batcherAdminRPC(ctx context.Context, rpcURL, method string) error {
+	reqBody := fmt.Sprintf(`{"jsonrpc":"2.0","method":"%s","params":[],"id":1}`, method)
+	req, err := http.NewRequestWithContext(ctx, "POST", rpcURL, strings.NewReader(reqBody))
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s: %w", method, err)
+	}
+	defer resp.Body.Close()
+
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s returned HTTP %d: %s", method, resp.StatusCode, body)
+	}
+
+	var rpcResp struct {
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &rpcResp); err == nil && rpcResp.Error != nil {
+		return fmt.Errorf("%s: %s (code %d)", method, rpcResp.Error.Message, rpcResp.Error.Code)
+	}
+	return nil
 }
