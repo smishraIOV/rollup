@@ -1334,6 +1334,13 @@ func loadL1ChainConfigFromFile(path string, expectedChainID *big.Int) (*params.C
 	return genesis.Config, nil
 }
 
+// rskAlreadyPublishedErrs lists RSK-specific RPC error messages that indicate
+// a transaction is already in the mempool. These map to go-ethereum's
+// txpool.ErrAlreadyKnown ("already known") which uses different wording on RSK.
+var rskAlreadyPublishedErrs = []string{
+	"pending transaction with same hash already exists",
+}
+
 // gasPriceSuggester is implemented by ethclient.Client but not part of the txmgr.ETHBackend interface.
 type gasPriceSuggester interface {
 	SuggestGasPrice(ctx context.Context) (*big.Int, error)
@@ -1425,6 +1432,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			ReceiptQueryInterval:      1 * time.Second,
 			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
 			UseLegacyTx:               true,                 // RSK doesn't support EIP-1559 tx type
+			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
 		},
 
 		LogConfig: oplog.CLIConfig{
@@ -1550,6 +1558,7 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 			ReceiptQueryInterval:      1 * time.Second,
 			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
 			UseLegacyTx:               true,                 // RSK doesn't support EIP-1559 tx type
+			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
 		},
 
 		LogConfig: oplog.CLIConfig{
