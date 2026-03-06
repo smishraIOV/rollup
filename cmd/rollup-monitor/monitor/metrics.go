@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 // TimeValue is a single data point with a timestamp and a float64 value.
@@ -377,6 +379,10 @@ type MetricsStore struct {
 	// Pending bridge events
 	pendingEvents []PendingEvent
 	eventCounter  int64 // monotonic counter for generating unique IDs
+
+	// Funding tx hashes registered by the traffic simulator so the
+	// collector can exclude them from user-tx metrics (TPS, cost, etc.).
+	fundingTxs map[common.Hash]struct{}
 }
 
 // NewMetricsStore creates a MetricsStore with the given history size for all ring buffers.
@@ -422,6 +428,7 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		BatcherStaleness: -1, // -1 = never seen
 		Status:           "Initializing...",
 		Log:              NewLogBuffer(50),
+		fundingTxs:       make(map[common.Hash]struct{}),
 	}
 }
 
@@ -636,6 +643,27 @@ func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]flo
 		m.TxPoolQueued.Add(TimeValue{Time: t, Value: v})
 		m.sumTxPoolQueued.record(v, t, ctx)
 	}
+	if v, ok := values["batcher_pending_blocks"]; ok && v > 0 {
+		m.BatcherPendingBlocks.Add(TimeValue{Time: t, Value: v})
+	}
+	if v, ok := values["batcher_pending_bytes"]; ok && v > 0 {
+		m.BatcherPendingBytes.Add(TimeValue{Time: t, Value: v})
+	}
+	if v, ok := values["batcher_l1_basefee_gwei"]; ok && v > 0 {
+		m.BatcherL1BaseFee.Add(TimeValue{Time: t, Value: v})
+	}
+	if v, ok := values["batcher_balance_rbtc"]; ok && v > 0 {
+		m.BatcherBalance.Add(TimeValue{Time: t, Value: v})
+	}
+	if v, ok := values["batcher_channel_timeouts"]; ok && v > 0 {
+		m.BatcherChannelTimeouts.Add(TimeValue{Time: t, Value: v})
+	}
+	if v, ok := values["batcher_tx_failed"]; ok && v > 0 {
+		m.BatcherTxFailed.Add(TimeValue{Time: t, Value: v})
+	}
+	if v, ok := values["batcher_gas_bumps"]; ok && v > 0 {
+		m.BatcherGasBumps.Add(TimeValue{Time: t, Value: v})
+	}
 
 	// Update block numbers and cumulative counters.
 	if v, ok := values["l2_block"]; ok && uint64(v) > m.LatestL2Block {
@@ -658,6 +686,15 @@ func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]flo
 	}
 	if v, ok := values["safe_l2"]; ok {
 		m.SafeL2 = uint64(v)
+	}
+	if v, ok := values["total_batcher_posts"]; ok {
+		m.TotalBatcherPosts = int64(v)
+	}
+	if v, ok := values["total_batcher_blocks"]; ok {
+		m.TotalBatcherBlocks = int64(v)
+	}
+	if v, ok := values["total_batcher_cost_rbtc"]; ok {
+		m.TotalBatcherCostRBTC = v
 	}
 }
 
@@ -1486,6 +1523,9 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["batcher_pending_bytes"] = lastVal(m.BatcherPendingBytes)
 	vals["batcher_l1_basefee_gwei"] = lastVal(m.BatcherL1BaseFee)
 	vals["batcher_balance_rbtc"] = lastVal(m.BatcherBalance)
+	vals["batcher_channel_timeouts"] = lastVal(m.BatcherChannelTimeouts)
+	vals["batcher_tx_failed"] = lastVal(m.BatcherTxFailed)
+	vals["batcher_gas_bumps"] = lastVal(m.BatcherGasBumps)
 	vals["proposed_seq_num"] = lastVal(m.ProposedSeqNum)
 	vals["proposer_balance_rbtc"] = lastVal(m.ProposerBalance)
 
@@ -1586,4 +1626,29 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		Log:                                m.Log.Entries(),
 		PendingEvents:                      append([]PendingEvent(nil), m.pendingEvents...),
 	}
+}
+
+const maxFundingTxs = 10000
+
+// RegisterFundingTx records a transaction hash as an internal funding transfer
+// so the collector can exclude it from user-tx metrics.
+func (m *MetricsStore) RegisterFundingTx(hash common.Hash) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.fundingTxs) >= maxFundingTxs {
+		// Crude pruning: clear the set when it gets too large.
+		// Funding hashes are only relevant for a few seconds between send
+		// and block inclusion, so stale entries are harmless to discard.
+		m.fundingTxs = make(map[common.Hash]struct{}, maxFundingTxs/2)
+	}
+	m.fundingTxs[hash] = struct{}{}
+}
+
+// IsFundingTx reports whether the given tx hash was registered as an internal
+// funding transfer by the traffic simulator.
+func (m *MetricsStore) IsFundingTx(hash common.Hash) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.fundingTxs[hash]
+	return ok
 }

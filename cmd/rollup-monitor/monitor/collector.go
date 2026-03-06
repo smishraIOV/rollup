@@ -301,6 +301,45 @@ func (c *Collector) backfill() {
 	c.fetchPendingAndBalances()
 }
 
+// BackfillL1 processes the last n L1 blocks to populate batcher metrics
+// (posting frequency, data size, post cost) without replaying L2 blocks.
+// This avoids contaminating cumulative L2 counters (total_l2_txs, etc.)
+// that would break derived metrics like amortized_l1_cost_per_l2_tx.
+// Must be called before Run().
+func (c *Collector) BackfillL1(n int) {
+	if c.l1 == nil || n <= 0 {
+		return
+	}
+
+	height, err := c.l1.BlockNumber(c.ctx)
+	if err != nil {
+		c.metrics.AppendLog("[backfill-l1] failed to get L1 height: %v", err)
+		return
+	}
+	if height == 0 {
+		return
+	}
+
+	var from uint64
+	if height > uint64(n) {
+		from = height - uint64(n)
+	} else {
+		from = 1
+	}
+
+	c.metrics.AppendLog("[backfill-l1] replaying L1 #%d..#%d (%d blocks)", from, height, height-from+1)
+	for blockNum := from; blockNum <= height; blockNum++ {
+		select {
+		case <-c.ctx.Done():
+			return
+		default:
+		}
+		c.processL1Block(blockNum)
+	}
+	c.lastL1Block = height
+	c.metrics.AppendLog("[backfill-l1] done — batcher metrics populated from %d L1 blocks", height-from+1)
+}
+
 // Close closes L1, L2, and op-node clients.
 func (c *Collector) Close() {
 	if c.l1 != nil {
@@ -374,7 +413,11 @@ func (c *Collector) processL2Block(blockNum uint64) {
 			continue
 		}
 
-		// User tx
+		// Skip internal funding transfers from the traffic simulator.
+		if c.metrics.IsFundingTx(tx.Hash()) {
+			continue
+		}
+
 		userTxCount++
 
 		// Check for withdrawals (txs to L2ToL1MessagePasser)

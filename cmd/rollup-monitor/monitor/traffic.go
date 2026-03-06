@@ -123,19 +123,22 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 	return ts, nil
 }
 
-// deriveAccount creates a deterministic traffic account from the master key and an index.
+// DeriveTrafficKey deterministically derives a child private key and address
+// from a master key and an integer index.
 // Key = ToECDSA(keccak256(masterKeyBytes || bigEndian(index)))
 // Deterministic derivation means the same accounts are reused across restarts,
 // avoiding the need to re-fund.
-func deriveAccount(masterKey *ecdsa.PrivateKey, index int) *trafficAccount {
+func DeriveTrafficKey(masterKey *ecdsa.PrivateKey, index int) (*ecdsa.PrivateKey, common.Address) {
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], uint64(index))
 	seed := crypto.Keccak256(masterKey.D.Bytes(), buf[:])
 	key, _ := crypto.ToECDSA(seed) // keccak256 output is always a valid scalar
-	return &trafficAccount{
-		key:  key,
-		addr: crypto.PubkeyToAddress(key.PublicKey),
-	}
+	return key, crypto.PubkeyToAddress(key.PublicKey)
+}
+
+func deriveAccount(masterKey *ecdsa.PrivateKey, index int) *trafficAccount {
+	key, addr := DeriveTrafficKey(masterKey, index)
+	return &trafficAccount{key: key, addr: addr}
 }
 
 // Start begins sending traffic at the given rate (txs/second).
@@ -710,8 +713,12 @@ func (ts *TrafficSimulator) fundOneAccount(
 	// Apply gas multiplier so funding txs also use the bumped price.
 	gp = ts.applyGasMultiplier(gp)
 
-	// Minimum balance: enough for 10000 self-transfers at current gas price.
-	minBalance := new(big.Int).Mul(gp, big.NewInt(21000*10000))
+	// Minimum balance: enough for 10,000 transfers at current gas price + tx value.
+	perTxCost := new(big.Int).Mul(gp, big.NewInt(21000))
+	if txVal := ts.getTxValue(); txVal != nil {
+		perTxCost.Add(perTxCost, txVal)
+	}
+	minBalance := new(big.Int).Mul(perTxCost, big.NewInt(10000))
 
 	if bal.Cmp(minBalance) >= 0 {
 		// Already has sufficient balance.
@@ -762,6 +769,7 @@ func (ts *TrafficSimulator) fundOneAccount(
 		return false
 	}
 
+	ts.metrics.RegisterFundingTx(signed.Hash())
 	ts.metrics.AppendLog("[traffic] funding %s (amount=%s)",
 		acc.addr.Hex()[:10], fundAmount.String())
 
