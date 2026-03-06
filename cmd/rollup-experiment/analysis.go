@@ -176,8 +176,36 @@ func runLabel(runID int) string {
 // ---------------------------------------------------------------------------
 
 type anChartScale struct {
-	yZoom   float64
-	timeWin time.Duration
+	yZoom      float64
+	timeWin    time.Duration
+	normalized bool
+}
+
+// isMultiDatasetPanel returns true for panel keys that plot more than one data series.
+func isMultiDatasetPanel(key string) bool {
+	switch key {
+	case "deposits_withdrawals", "batcher_pipeline", "l1_fee_pressure":
+		return true
+	}
+	return false
+}
+
+// anNormalizeTimeSeries scales every value in data to [0, 1] by dividing by the series maximum.
+func anNormalizeTimeSeries(data []monitor.TimeValue) []monitor.TimeValue {
+	var maxVal float64
+	for _, tv := range data {
+		if tv.Value > maxVal {
+			maxVal = tv.Value
+		}
+	}
+	if maxVal == 0 {
+		return data
+	}
+	out := make([]monitor.TimeValue, len(data))
+	for i, tv := range data {
+		out[i] = monitor.TimeValue{Time: tv.Time, Value: tv.Value / maxVal}
+	}
+	return out
 }
 
 func anAdaptiveYFormatter(_ int, v float64) string {
@@ -202,6 +230,18 @@ func anAdaptiveYFormatter(_ int, v float64) string {
 func anUnitYFormatter(unit string) func(int, float64) string {
 	return func(i int, v float64) string {
 		return anAdaptiveYFormatter(i, v) + " " + unit
+	}
+}
+
+func anNormalizedYFormatter(_ int, v float64) string {
+	pct := v * 100
+	switch {
+	case pct == 0:
+		return "0%"
+	case pct < 1:
+		return fmt.Sprintf("%.1f%%", pct)
+	default:
+		return fmt.Sprintf("%.0f%%", pct)
 	}
 }
 
@@ -511,6 +551,7 @@ func sampleToMetricMap(s ExperimentSample) map[string]float64 {
 		"batcher_post_cost_rbtc":  s.Measurements.BatcherPostCostRBTC,
 		"batcher_data_size_bytes": float64(s.Measurements.BatcherDataSizeBytes),
 		"compression_ratio":       s.Measurements.CompressionRatio,
+		"compression_ratio_delta": s.Measurements.CompressionRatioDelta,
 		"l2_block":                float64(s.Measurements.L2Block),
 		"l1_block":                float64(s.Measurements.L1Block),
 		"total_l2_txs":            float64(s.Measurements.TotalL2Txs),
@@ -968,6 +1009,12 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "f":
 			m.showFormula = true
 			return m, nil
+		case "a":
+			panel := m.activePanels[m.selectedChart]
+			if isMultiDatasetPanel(panel.key) {
+				m.chartScales[m.selectedChart].normalized = !m.chartScales[m.selectedChart].normalized
+			}
+			return m, nil
 		case "l":
 			m.showLogOverlay = true
 			m.logOverlayOffset = 0
@@ -1077,6 +1124,25 @@ func (m *AnalysisModel) refreshCharts() {
 	for panelIdx, panel := range m.activePanels {
 		m.charts[panelIdx].ClearAllData()
 
+		norm := m.chartScales[panelIdx].normalized
+
+		// Helper: optionally normalize a series.
+		maybeNorm := func(data []monitor.TimeValue) []monitor.TimeValue {
+			if norm {
+				return anNormalizeTimeSeries(data)
+			}
+			return data
+		}
+
+		// Helper: push a slice of TimeValue into a named dataset.
+		pushDS := func(name string, data []monitor.TimeValue) {
+			for _, tv := range data {
+				m.charts[panelIdx].PushDataSet(name, timeserieslinechart.TimePoint{
+					Time: tv.Time, Value: tv.Value,
+				})
+			}
+		}
+
 		if panel.key == "deposits_withdrawals" {
 			for _, id := range runIDs {
 				snap := snapshots[id]
@@ -1088,16 +1154,8 @@ func (m *AnalysisModel) refreshCharts() {
 					wdlColor = lipgloss.NewStyle().Foreground(lipgloss.Color("208"))
 				}
 				m.charts[panelIdx].SetDataSetStyle(wdlLabel, wdlColor)
-				for _, tv := range snap.Deposits {
-					m.charts[panelIdx].PushDataSet(depLabel, timeserieslinechart.TimePoint{
-						Time: tv.Time, Value: tv.Value,
-					})
-				}
-				for _, tv := range snap.Withdrawals {
-					m.charts[panelIdx].PushDataSet(wdlLabel, timeserieslinechart.TimePoint{
-						Time: tv.Time, Value: tv.Value,
-					})
-				}
+				pushDS(depLabel, maybeNorm(snap.Deposits))
+				pushDS(wdlLabel, maybeNorm(snap.Withdrawals))
 			}
 		} else if panel.key == "batcher_pipeline" {
 			for _, id := range runIDs {
@@ -1106,16 +1164,8 @@ func (m *AnalysisModel) refreshCharts() {
 				bytLabel := fmt.Sprintf("Run %d Byt", id)
 				m.charts[panelIdx].SetDataSetStyle(blkLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("75")))
 				m.charts[panelIdx].SetDataSetStyle(bytLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("215")))
-				for _, tv := range snap.BatcherPendingBlocks {
-					m.charts[panelIdx].PushDataSet(blkLabel, timeserieslinechart.TimePoint{
-						Time: tv.Time, Value: tv.Value,
-					})
-				}
-				for _, tv := range snap.BatcherPendingBytes {
-					m.charts[panelIdx].PushDataSet(bytLabel, timeserieslinechart.TimePoint{
-						Time: tv.Time, Value: tv.Value,
-					})
-				}
+				pushDS(blkLabel, maybeNorm(snap.BatcherPendingBlocks))
+				pushDS(bytLabel, maybeNorm(snap.BatcherPendingBytes))
 			}
 		} else if panel.key == "l1_fee_pressure" {
 			for _, id := range runIDs {
@@ -1124,16 +1174,8 @@ func (m *AnalysisModel) refreshCharts() {
 				bmpLabel := fmt.Sprintf("Run %d Bmp", id)
 				m.charts[panelIdx].SetDataSetStyle(feeLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("220")))
 				m.charts[panelIdx].SetDataSetStyle(bmpLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("196")))
-				for _, tv := range snap.BatcherL1BaseFee {
-					m.charts[panelIdx].PushDataSet(feeLabel, timeserieslinechart.TimePoint{
-						Time: tv.Time, Value: tv.Value,
-					})
-				}
-				for _, tv := range snap.BatcherGasBumps {
-					m.charts[panelIdx].PushDataSet(bmpLabel, timeserieslinechart.TimePoint{
-						Time: tv.Time, Value: tv.Value,
-					})
-				}
+				pushDS(feeLabel, maybeNorm(snap.BatcherL1BaseFee))
+				pushDS(bmpLabel, maybeNorm(snap.BatcherGasBumps))
 			}
 		} else {
 			for _, id := range runIDs {
@@ -1154,7 +1196,7 @@ func (m *AnalysisModel) refreshCharts() {
 		m.autoFitTimeWindow(snapshots, runIDs)
 	}
 
-	// Apply zoom to all charts.
+	// Apply zoom to all charts; swap Y-axis formatter when normalized.
 	for i, panel := range m.activePanels {
 		var allData []monitor.TimeValue
 		for _, id := range runIDs {
@@ -1172,6 +1214,14 @@ func (m *AnalysisModel) refreshCharts() {
 			default:
 				allData = append(allData, panel.extractFn(snap)...)
 			}
+		}
+		if m.chartScales[i].normalized && isMultiDatasetPanel(panel.key) {
+			allData = anNormalizeTimeSeries(allData)
+			m.charts[i].YLabelFormatter = anNormalizedYFormatter
+		} else if panel.unit != "" {
+			m.charts[i].YLabelFormatter = anUnitYFormatter(panel.unit)
+		} else {
+			m.charts[i].YLabelFormatter = anAdaptiveYFormatter
 		}
 		m.applyChartZoom(&m.charts[i], m.chartScales[i], allData)
 	}
@@ -1307,6 +1357,19 @@ func (m AnalysisModel) View() string {
 		}
 	}
 
+	anNormStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
+
+	anChartTitleSuffix := func(chartIdx int) string {
+		var suffix string
+		if m.chartScales[chartIdx].normalized {
+			suffix += " " + anNormStyle.Render("[norm]")
+		}
+		if zi := anZoomIndicator(m.chartScales[chartIdx], m.defaultTimeWindow); zi != "" {
+			suffix += " " + anStatusStyle.Render(zi)
+		}
+		return suffix
+	}
+
 	// Render a single chart panel (normal width).
 	renderPanel := func(chartIdx int) string {
 		panel := m.activePanels[chartIdx]
@@ -1338,9 +1401,7 @@ func (m AnalysisModel) View() string {
 			title += " " + anPeakStyle.Render(fmt.Sprintf("peak:%s", anFmtSummaryVal(maxY, panel.format)))
 		}
 
-		if zi := anZoomIndicator(m.chartScales[chartIdx], m.defaultTimeWindow); zi != "" {
-			title += " " + anStatusStyle.Render(zi)
-		}
+		title += anChartTitleSuffix(chartIdx)
 
 		content := chart.View()
 		borderStyle := anChartBorderStyle
@@ -1356,10 +1417,7 @@ func (m AnalysisModel) View() string {
 		chart := &m.charts[chartIdx]
 		chart.DrawAll()
 
-		title := anChartLabelStyle.Render(fmt.Sprintf(" %s ", panel.label))
-		if zi := anZoomIndicator(m.chartScales[chartIdx], m.defaultTimeWindow); zi != "" {
-			title += " " + anStatusStyle.Render(zi)
-		}
+		title := anChartLabelStyle.Render(fmt.Sprintf(" %s ", panel.label)) + anChartTitleSuffix(chartIdx)
 
 		content := chart.View()
 		borderStyle := anChartBorderStyle
@@ -1405,7 +1463,7 @@ func (m AnalysisModel) View() string {
 
 	// Footer
 	footer := anStatusStyle.Render(
-		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  p: panels  f: formula  l: log  ?: help",
+		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  p: panels  f: formula  a: normalize  l: log  ?: help",
 	)
 	parts = append(parts, footer)
 
@@ -1498,6 +1556,7 @@ func (m AnalysisModel) renderHelpOverlay() string {
 		{"PgUp / PgDn", "Scroll action log"},
 		{"p", "Show/hide panels"},
 		{"f", "Show chart formula / description"},
+		{"a", "Toggle normalized view (multi-dataset charts)"},
 		{"l", "Full-screen action log"},
 		{"?", "Toggle this help"},
 	}
@@ -1552,7 +1611,7 @@ func (m AnalysisModel) renderFormulaOverlay() string {
 	hintStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("241"))
 
-	content := strings.Join([]string{
+	lines := []string{
 		titleStyle.Render(panel.label),
 		"",
 		sectionStyle.Render("Formula"),
@@ -1560,15 +1619,25 @@ func (m AnalysisModel) renderFormulaOverlay() string {
 		"",
 		sectionStyle.Render("Description"),
 		descStyle.Render(panel.description),
-		"",
-		hintStyle.Render("      Press any key to close"),
-	}, "\n")
+	}
+
+	if m.chartScales[m.selectedChart].normalized {
+		normHeaderStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
+		normDescStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+		lines = append(lines,
+			"",
+			normHeaderStyle.Render("[Normalized View Active]"),
+			normDescStyle.Render("Each series is divided by its own maximum value,\nmapping all series to a 0–1 range for visual comparison."),
+		)
+	}
+
+	lines = append(lines, "", hintStyle.Render("      Press any key to close"))
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("205")).
 		Padding(1, 3).
-		Render(content)
+		Render(strings.Join(lines, "\n"))
 }
 
 func (m AnalysisModel) renderPanelConfigOverlay() string {

@@ -157,6 +157,12 @@ func runExperiment(cliCtx *cli.Context) error {
 		"deposit_erc20_value", simCfg.DepositERC20Value.Describe(),
 	)
 
+	// When the experiment doesn't manage the batcher (--no-batcher or no
+	// batcher binary), fill unconfigured batcher knobs from the rollup-node
+	// TOML so the experiment records the actual running batcher's parameters
+	// instead of hardcoded defaults.
+	fillBatcherFromNodeConfig(cliCtx, cfg, logger)
+
 	// Expand full sweep (batcher + chain knobs)
 	batcherRuns := ExpandSweep(cfg.Batcher, cfg.Chain)
 	logger.Info("Sweep expanded", "runs", len(batcherRuns))
@@ -566,4 +572,33 @@ func runDrain(cliCtx *cli.Context) error {
 		"skipped", result.AccountsSkipped,
 	)
 	return nil
+}
+
+// fillBatcherFromNodeConfig reads batcher parameters from the rollup-node
+// TOML config and uses them as defaults for any unconfigured experiment
+// batcher knobs. This is only done when the experiment is not managing the
+// batcher (--no-batcher or no batcher binary specified), so that the sweep
+// reflects the externally running batcher's actual configuration.
+func fillBatcherFromNodeConfig(cliCtx *cli.Context, cfg *ExperimentConfig, logger *slog.Logger) {
+	bb := cliCtx.String("batcher-bin")
+	if bb == "" {
+		bb = cfg.Target.BatcherBin
+	}
+	if !cliCtx.Bool("no-batcher") && bb != "" {
+		return
+	}
+	rnc := cliCtx.String("rollup-node-config")
+	if rnc == "" {
+		rnc = cfg.Target.RollupNodeConfig
+	}
+	if rnc == "" {
+		return
+	}
+	nodeKnobs, err := ReadBatcherFromNodeConfig(rnc)
+	if err != nil {
+		logger.Warn("Could not read batcher config from rollup-node TOML; using defaults", "err", err)
+		return
+	}
+	cfg.Batcher.FillFromNodeConfig(nodeKnobs)
+	logger.Info("Batcher knobs filled from running batcher config", "path", rnc)
 }

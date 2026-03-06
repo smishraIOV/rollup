@@ -52,8 +52,9 @@ type SampleMeasurements struct {
 	SafeL2               uint64
 	BatcherPostCostRBTC  float64
 	BatcherDataSizeBytes uint64
-	CompressionRatio     float64
-	TxPoolPending          uint64
+	CompressionRatio      float64
+	CompressionRatioDelta float64
+	TxPoolPending         uint64
 	TxPoolQueued           uint64
 	BatcherPendingBlocks   float64
 	BatcherPendingBytes    float64
@@ -137,6 +138,7 @@ func ExperimentSampleCSVHeader() []string {
 		"batcher_post_cost_rbtc",
 		"batcher_data_size_bytes",
 		"compression_ratio",
+		"compression_ratio_delta",
 		"txpool_pending",
 		"txpool_queued",
 		"batcher_pending_blocks",
@@ -207,6 +209,7 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.12f", s.Measurements.BatcherPostCostRBTC),
 		fmt.Sprintf("%.0f", float64(s.Measurements.BatcherDataSizeBytes)),
 		fmt.Sprintf("%.4f", s.Measurements.CompressionRatio),
+		fmt.Sprintf("%.4f", s.Measurements.CompressionRatioDelta),
 		fmt.Sprintf("%.0f", float64(s.Measurements.TxPoolPending)),
 		fmt.Sprintf("%.0f", float64(s.Measurements.TxPoolQueued)),
 		fmt.Sprintf("%.0f", s.Measurements.BatcherPendingBlocks),
@@ -255,8 +258,9 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		SafeL2:               uint64(mv["safe_l2"]),
 		BatcherPostCostRBTC:  mv["batcher_post_cost_rbtc"],
 		BatcherDataSizeBytes: uint64(mv["batcher_data_size_bytes"]),
-		CompressionRatio:     mv["compression_ratio"],
-		TxPoolPending:          uint64(mv["txpool_pending"]),
+		CompressionRatio:      mv["compression_ratio"],
+		CompressionRatioDelta: mv["compression_ratio_delta"],
+		TxPoolPending:         uint64(mv["txpool_pending"]),
 		TxPoolQueued:           uint64(mv["txpool_queued"]),
 		BatcherPendingBlocks:   mv["batcher_pending_blocks"],
 		BatcherPendingBytes:    mv["batcher_pending_bytes"],
@@ -349,8 +353,9 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		SafeL2:               uint64(getFloat("safe_l2")),
 		BatcherPostCostRBTC:  getFloat("batcher_post_cost_rbtc"),
 		BatcherDataSizeBytes: uint64(getFloat("batcher_data_size_bytes")),
-		CompressionRatio:     getFloat("compression_ratio"),
-		TxPoolPending:          uint64(getFloat("txpool_pending")),
+		CompressionRatio:      getFloat("compression_ratio"),
+		CompressionRatioDelta: getFloat("compression_ratio_delta"),
+		TxPoolPending:         uint64(getFloat("txpool_pending")),
 		TxPoolQueued:           uint64(getFloat("txpool_queued")),
 		BatcherPendingBlocks:   getFloat("batcher_pending_blocks"),
 		BatcherPendingBytes:    getFloat("batcher_pending_bytes"),
@@ -421,6 +426,8 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return float64(s.Measurements.BatcherDataSizeBytes)
 	case "compression_ratio":
 		return s.Measurements.CompressionRatio
+	case "compression_ratio_delta":
+		return s.Measurements.CompressionRatioDelta
 	case "txpool_pending":
 		return float64(s.Measurements.TxPoolPending)
 	case "txpool_queued":

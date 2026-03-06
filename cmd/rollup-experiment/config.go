@@ -622,6 +622,78 @@ func LoadExperimentConfig(path string) (*ExperimentConfig, error) {
 	return &cfg, nil
 }
 
+// nodeBatcherTOML is a partial parse of the rollup-node TOML, extracting
+// only the [batcher] section fields relevant to experiment sweep defaults.
+type nodeBatcherTOML struct {
+	Batcher struct {
+		MaxL1TxSize           *uint64 `toml:"max_l1_tx_size"`
+		MaxChannelDuration    *uint64 `toml:"max_channel_duration"`
+		MaxBlocksPerSpanBatch *uint64 `toml:"max_blocks_per_span_batch"`
+		MaxPendingTx          *uint64 `toml:"max_pending_transactions"`
+		BatchType             *uint   `toml:"batch_type"`
+		CompressionAlgo       string  `toml:"compression_algo"`
+		SubSafetyMargin       *uint64 `toml:"sub_safety_margin"`
+	} `toml:"batcher"`
+}
+
+// ReadBatcherFromNodeConfig parses the rollup-node TOML config and returns
+// BatcherKnobs populated with only the explicitly set batcher values.
+func ReadBatcherFromNodeConfig(path string) (BatcherKnobs, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return BatcherKnobs{}, fmt.Errorf("read node config %s: %w", path, err)
+	}
+	var nc nodeBatcherTOML
+	if err := toml.Unmarshal(data, &nc); err != nil {
+		return BatcherKnobs{}, fmt.Errorf("parse node config %s: %w", path, err)
+	}
+	var bk BatcherKnobs
+	if nc.Batcher.MaxL1TxSize != nil {
+		bk.MaxL1TxSize.Values = []uint64{*nc.Batcher.MaxL1TxSize}
+	}
+	if nc.Batcher.MaxChannelDuration != nil {
+		bk.MaxChannelDuration.Values = []uint64{*nc.Batcher.MaxChannelDuration}
+	}
+	if nc.Batcher.MaxBlocksPerSpanBatch != nil {
+		bk.MaxBlocksPerSpanBatch.Values = []uint64{*nc.Batcher.MaxBlocksPerSpanBatch}
+	}
+	if nc.Batcher.MaxPendingTx != nil {
+		bk.MaxPendingTx.Values = []uint64{*nc.Batcher.MaxPendingTx}
+	}
+	bk.BatchType = nc.Batcher.BatchType
+	if nc.Batcher.CompressionAlgo != "" {
+		bk.CompressionAlgo = nc.Batcher.CompressionAlgo
+	}
+	bk.SubSafetyMargin = nc.Batcher.SubSafetyMargin
+	return bk, nil
+}
+
+// FillFromNodeConfig populates unconfigured fields in b with values from
+// the rollup-node config. Only fields that are empty/nil in b are filled.
+func (b *BatcherKnobs) FillFromNodeConfig(nc BatcherKnobs) {
+	if len(b.MaxL1TxSize.Values) == 0 && len(nc.MaxL1TxSize.Values) > 0 {
+		b.MaxL1TxSize.Values = nc.MaxL1TxSize.Values
+	}
+	if len(b.MaxChannelDuration.Values) == 0 && len(nc.MaxChannelDuration.Values) > 0 {
+		b.MaxChannelDuration.Values = nc.MaxChannelDuration.Values
+	}
+	if len(b.MaxBlocksPerSpanBatch.Values) == 0 && len(nc.MaxBlocksPerSpanBatch.Values) > 0 {
+		b.MaxBlocksPerSpanBatch.Values = nc.MaxBlocksPerSpanBatch.Values
+	}
+	if len(b.MaxPendingTx.Values) == 0 && len(nc.MaxPendingTx.Values) > 0 {
+		b.MaxPendingTx.Values = nc.MaxPendingTx.Values
+	}
+	if b.BatchType == nil && nc.BatchType != nil {
+		b.BatchType = nc.BatchType
+	}
+	if b.CompressionAlgo == "" && nc.CompressionAlgo != "" {
+		b.CompressionAlgo = nc.CompressionAlgo
+	}
+	if b.SubSafetyMargin == nil && nc.SubSafetyMargin != nil {
+		b.SubSafetyMargin = nc.SubSafetyMargin
+	}
+}
+
 // ResolvedSimConfig holds the fully parsed simulation configuration.
 type ResolvedSimConfig struct {
 	Length         []ParsedLength

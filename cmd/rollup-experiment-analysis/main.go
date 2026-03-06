@@ -281,6 +281,7 @@ var experimentCSVCols = []string{
 	"deposits", "withdrawals", "total_l2_txs", "total_deposits",
 	"total_withdrawals", "safe_head_lag", "unsafe_l2", "safe_l2",
 	"batcher_post_cost_rbtc", "batcher_data_size_bytes", "compression_ratio",
+	"compression_ratio_delta",
 	"amortized_l1_cost_per_l2_tx", "total_tx_cost_rbtc",
 	"compressed_data_per_tx_kb", "raw_data_per_tx_kb",
 }
@@ -443,6 +444,7 @@ func (w *standaloneWatcher) readNewRows(path string) {
 			"batcher_post_cost_rbtc":  getFloat(rowCopy, "batcher_post_cost_rbtc"),
 			"batcher_data_size_bytes": getFloat(rowCopy, "batcher_data_size_bytes"),
 			"compression_ratio":       getFloat(rowCopy, "compression_ratio"),
+			"compression_ratio_delta": getFloat(rowCopy, "compression_ratio_delta"),
 			"l2_block":                getFloat(rowCopy, "l2_block"),
 			"l1_block":                getFloat(rowCopy, "l1_block"),
 			"total_l2_txs":            getFloat(rowCopy, "total_l2_txs"),
