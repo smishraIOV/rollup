@@ -22,6 +22,7 @@ type NodeProcess struct {
 	mu         sync.Mutex
 	cmd        *exec.Cmd
 	cancel     context.CancelFunc
+	done       chan struct{} // closed when the subprocess exits
 	running    bool
 	logger     *slog.Logger
 	binPath    string
@@ -57,7 +58,7 @@ func (np *NodeProcess) Start(parentCtx context.Context, workDir string, blockTim
 	}
 	np.logger.Info("Updated rollup.json block_time", "block_time", blockTime, "workdir", workDir)
 
-	ctx, cancel := context.WithCancel(parentCtx)
+	ctx, cancel := context.WithCancel(context.Background())
 	np.cancel = cancel
 
 	np.cmd = exec.CommandContext(ctx, np.binPath, "--config", np.configTOML)
@@ -83,11 +84,14 @@ func (np *NodeProcess) Start(parentCtx context.Context, workDir string, blockTim
 	np.running = true
 	np.logger.Info("Rollup-node process started", "pid", np.cmd.Process.Pid, "block_time", blockTime)
 
+	np.done = make(chan struct{})
+
 	go func() {
 		err := np.cmd.Wait()
 		np.mu.Lock()
 		np.running = false
 		np.mu.Unlock()
+		close(np.done)
 		if err != nil && ctx.Err() == nil {
 			np.logger.Error("Rollup-node process exited unexpectedly", "err", err)
 		}
@@ -99,9 +103,8 @@ func (np *NodeProcess) Start(parentCtx context.Context, workDir string, blockTim
 // Stop gracefully stops the rollup-node subprocess.
 func (np *NodeProcess) Stop() error {
 	np.mu.Lock()
-	defer np.mu.Unlock()
-
 	if !np.running {
+		np.mu.Unlock()
 		return nil
 	}
 
@@ -111,35 +114,33 @@ func (np *NodeProcess) Stop() error {
 		np.cmd.Process.Signal(os.Interrupt)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < 100; i++ {
-			np.mu.Lock()
-			r := np.running
-			np.mu.Unlock()
-			if !r {
-				close(done)
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		close(done)
-	}()
+	done := np.done
+	np.mu.Unlock()
+
+	const gracePeriod = 12 * time.Second
+	np.logger.Info("Waiting for rollup-node to exit cleanly", "timeout", gracePeriod)
 
 	select {
 	case <-done:
-	case <-time.After(12 * time.Second):
+	case <-time.After(gracePeriod):
+		np.logger.Warn("Rollup-node did not exit within grace period, forcing kill", "timeout", gracePeriod)
+		np.mu.Lock()
 		if np.cancel != nil {
 			np.cancel()
 		}
-		time.Sleep(500 * time.Millisecond)
+		np.mu.Unlock()
+		np.logger.Info("Waiting for rollup-node process to terminate after kill...")
+		<-done
 	}
 
+	np.mu.Lock()
 	np.running = false
 	if np.logFile != nil {
 		np.logFile.Close()
 		np.logFile = nil
 	}
+	np.mu.Unlock()
+
 	np.logger.Info("Rollup-node process stopped")
 	return nil
 }

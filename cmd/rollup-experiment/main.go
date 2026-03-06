@@ -256,25 +256,37 @@ func runExperiment(cliCtx *cli.Context) error {
 
 	// Setup gas limit changer for gas_limit sweep
 	var gasChanger *GasLimitChanger
+	var currentGasLimit uint64
 	if hasGasLimitSweep {
 		gc, err := NewGasLimitChanger(logger, cfg.Target)
 		if err != nil {
 			return fmt.Errorf("init gas limit changer: %w", err)
 		}
 		gasChanger = gc
-		logger.Info("Gas limit changer initialized")
+
+		current, err := gc.CurrentGasLimit(context.Background(), cfg.Target.L2RPC)
+		if err != nil {
+			logger.Warn("Could not query current L2 gas limit; will set unconditionally on first run", "err", err)
+		} else {
+			currentGasLimit = current
+			logger.Info("Gas limit changer initialized", "current_gas_limit", currentGasLimit)
+		}
 	}
 
 	// Setup signal handling
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	sigCh := make(chan os.Signal, 1)
+	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		sig := <-sigCh
-		logger.Info("Received signal, stopping experiment...", "signal", sig)
+		logger.Info("Received signal, stopping experiment gracefully...", "signal", sig)
 		cancel()
+
+		sig = <-sigCh
+		fmt.Fprintf(os.Stderr, "\nReceived second %v — forcing exit\n", sig)
+		os.Exit(1)
 	}()
 
 	// Live analysis TUI setup
@@ -285,13 +297,14 @@ func runExperiment(cliCtx *cli.Context) error {
 		sampleCh = make(chan ExperimentSample, 256)
 		watcher := NewCSVWatcherWithChannel(sampleCh)
 		go watcher.Run()
-		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog, &liveCfg)
+		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog, &liveCfg, cancel)
 		logger.Info("Live analysis TUI started")
 	}
 
 	// Run experiments
 	var results []*RunResult
-	var lastBlockTime, lastGasLimit uint64
+	var lastBlockTime uint64
+	lastGasLimit := currentGasLimit
 	for i, batcherCfg := range batcherRuns {
 		runID := i + 1
 		logger.Info("=== Starting experiment run ===",
@@ -329,19 +342,23 @@ func runExperiment(cliCtx *cli.Context) error {
 			lastGasLimit = batcherCfg.GasLimit
 		}
 
-		// Start batcher with this run's config
+		// Start batcher with this run's config (includes health check)
 		if batcherProc != nil {
 			if err := batcherProc.Start(ctx, cfg.Target, batcherCfg); err != nil {
 				logger.Error("Failed to start batcher", "err", err)
 				return fmt.Errorf("start batcher for run %d: %w", runID, err)
 			}
-			time.Sleep(3 * time.Second)
 		}
 
 		// Create and run the experiment
 		runner := NewRunner(runID, logger, cfg.Target, simCfg, batcherCfg, outputDir)
 		if sampleCh != nil {
 			runner.sampleCh = sampleCh
+		}
+		if liveMode {
+			runner.fundingPrompt = AutoFundingPrompt
+		} else {
+			runner.fundingPrompt = TerminalFundingPrompt
 		}
 		result, err := runner.Run(ctx)
 		if err != nil {
@@ -361,10 +378,13 @@ func runExperiment(cliCtx *cli.Context) error {
 			if err := batcherProc.Stop(); err != nil {
 				logger.Warn("Error stopping batcher", "err", err)
 			}
-			if i < len(batcherRuns)-1 {
-				logger.Info("Cooling down between runs...", "cooldown", "5s")
-				time.Sleep(5 * time.Second)
+		if i < len(batcherRuns)-1 {
+			logger.Info("Cooling down between runs...", "cooldown", "5s")
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
 			}
+		}
 		}
 
 		// Check if cancelled
@@ -376,19 +396,18 @@ func runExperiment(cliCtx *cli.Context) error {
 		}
 	}
 
-	// Restart the embedded batcher inside the rollup-node if we stopped it.
+generateReport:
+	// Clean up subprocesses on all exit paths (including Ctrl+C cancellation).
 	if batcherProc != nil {
+		batcherProc.Stop()
 		batcherProc.RestartEmbedded()
 	}
-
-	// Stop rollup-node if we were managing it
 	if nodeProc != nil {
 		if err := nodeProc.Stop(); err != nil {
 			logger.Warn("Error stopping rollup-node", "err", err)
 		}
 	}
 
-generateReport:
 	// Close sample channel so the live TUI watcher stops.
 	if sampleCh != nil {
 		close(sampleCh)

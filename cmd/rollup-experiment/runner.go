@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/csv"
 	"fmt"
@@ -12,6 +13,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
 )
 
@@ -38,6 +41,39 @@ func rbtcStr(rbtc float64) string {
 	return s
 }
 
+// weiToRBTCFloat converts a wei amount to RBTC as a float64.
+func weiToRBTCFloat(wei *big.Int) float64 {
+	if wei == nil || wei.Sign() == 0 {
+		return 0
+	}
+	f := new(big.Float).SetInt(wei)
+	f.Quo(f, new(big.Float).SetFloat64(1e18))
+	result, _ := f.Float64()
+	return result
+}
+
+// FundingAction represents the user's choice when the L2 account needs funding.
+type FundingAction int
+
+const (
+	FundingDeposit FundingAction = iota
+	FundingQuit
+)
+
+// FundingInfo contains balance information shown to the user during a funding prompt.
+type FundingInfo struct {
+	Account         common.Address
+	L2BalanceWei    *big.Int
+	L1BalanceWei    *big.Int
+	SuggestedAmount float64 // RBTC to deposit
+	EstimatedNeed   float64 // total RBTC estimated for the run (0 if unknown)
+}
+
+// FundingPromptFn is called when the experiment detects that the L2 account needs
+// funding. It presents balance info and returns whether to deposit (and how much)
+// or quit the experiment.
+type FundingPromptFn func(info FundingInfo) (FundingAction, float64)
+
 // RunResult holds the result of a single experiment run.
 type RunResult struct {
 	RunID        int
@@ -61,6 +97,10 @@ type Runner struct {
 	// sampleCh, when non-nil, receives each ExperimentSample as it is produced.
 	// Used by --live mode to feed the analysis TUI in real time.
 	sampleCh chan<- ExperimentSample
+
+	// fundingPrompt, when non-nil, is called instead of aborting when the L2
+	// account has insufficient balance to send traffic.
+	fundingPrompt FundingPromptFn
 }
 
 // NewRunner creates a runner for one experiment run.
@@ -115,15 +155,15 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		go collector.Run()
 	}
 
-	// Initialize the traffic simulator
+	// Initialize the traffic simulator. Fail hard if tx_rate > 0 but the
+	// simulator cannot be created (e.g. bad L2 RPC, invalid private key).
 	var traffic *monitor.TrafficSimulator
 	if monCfg.PrivateKey != "" && r.sim.TxRate.Start() > 0 {
 		ts, err := monitor.NewTrafficSimulator(ctx, monCfg, metrics)
 		if err != nil {
-			r.logger.Warn("Traffic simulator init failed", "err", err)
-		} else {
-			traffic = ts
+			return nil, fmt.Errorf("traffic simulator init failed (tx_rate > 0 but cannot send): %w", err)
 		}
+		traffic = ts
 	}
 
 	// Initialize ERC20 traffic simulator for L2 ERC20 transfer() calls.
@@ -176,6 +216,13 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	var depositRBTCAccum, depositERC20Accum float64
 	var withdrawRBTCAccum, withdrawERC20Accum float64
 
+	// Pre-fund master L2 account if balance is insufficient for the run.
+	if traffic != nil {
+		if err := r.prefundForRun(ctx, monCfg, metrics); err != nil {
+			return nil, err
+		}
+	}
+
 	// Start initial traffic rate
 	initialRate := r.sim.TxRate.Start()
 	if traffic != nil && initialRate > 0 {
@@ -210,6 +257,16 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	startL2Block := uint64(0)
 	startBatcherPosts := uint64(0)
 	startBatcherBlocks := uint64(0)
+
+	// Funding prompt state: tracks when funding was last resolved so the
+	// grace period resets, and limits prompts to avoid infinite loops.
+	var lastFundingTime time.Time
+	var fundingAttempts int
+	const maxFundingAttempts = 3
+
+	// Track MetricsStore log position so we can relay new entries to the
+	// experiment Action Log (makes [traffic] errors visible in the TUI).
+	lastLogIdx := metrics.LogLen()
 
 	for {
 		select {
@@ -445,6 +502,85 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				)
 			}
 
+			// Relay new MetricsStore log entries (e.g. [traffic] errors) to the Action Log.
+			// Also detect chronic account depletion that signals master needs funding.
+			masterInsufficientBalance := false
+			if newLen := metrics.LogLen(); newLen > lastLogIdx {
+				for _, entry := range metrics.LogEntriesSince(lastLogIdx) {
+					r.logger.Info(entry.Message)
+					if strings.Contains(entry.Message, "insufficient balance") && strings.Contains(entry.Message, "master") {
+						masterInsufficientBalance = true
+					}
+				}
+				lastLogIdx = newLen
+			}
+
+			// pauseAndFund stops traffic, runs the funding prompt, and restarts
+			// traffic on success. Returns true when funding succeeded and the
+			// experiment should continue from the next sample tick.
+			pauseAndFund := func(reason string) (bool, error) {
+				traffic.Stop()
+				if erc20Traffic != nil {
+					erc20Traffic.Stop()
+				}
+				r.logger.Warn(reason, "l2_balance_rbtc", mv["l2_balance_rbtc"])
+
+				funded, ferr := r.checkAndPromptFunding(ctx, monCfg, metrics)
+				if ferr != nil {
+					return false, ferr
+				}
+				if funded {
+					cr := r.sim.TxRate.AtTime(elapsed, effectiveDuration)
+					if cr > 0 {
+						traffic.SetNumAccounts(r.sim.Accounts)
+						traffic.Start(cr)
+						lastRate = cr
+					}
+					er := r.sim.ERC20TxRate.AtTime(elapsed, effectiveDuration)
+					if erc20Traffic != nil && er > 0 {
+						erc20Traffic.SetNumAccounts(r.sim.Accounts)
+						erc20Traffic.Start(er)
+						lastERC20Rate = er
+					}
+					lastFundingTime = time.Now()
+					fundingAttempts++
+				}
+				return funded, nil
+			}
+
+			// Proactive funding: trigger when the master account can no longer
+			// fund workers (logged by traffic simulator) or the L2 balance is
+			// critically low while traffic is supposed to be running.
+			l2BalLow := traffic != nil && currentRate > 0 && mv["l2_balance_rbtc"] < 0.01 && elapsed > 30*time.Second
+			if (masterInsufficientBalance || l2BalLow) && r.fundingPrompt != nil && fundingAttempts < maxFundingAttempts {
+				if ok, err := pauseAndFund("L2 account balance low — pausing experiment for funding"); err != nil {
+					return nil, err
+				} else if ok {
+					continue
+				}
+			}
+
+			// Abort early if traffic is supposed to be running but no L2 txs have landed.
+			const trafficGracePeriod = 60 * time.Second
+			graceStart := startTime
+			if !lastFundingTime.IsZero() {
+				graceStart = lastFundingTime
+			}
+			if traffic != nil && time.Since(graceStart) > trafficGracePeriod && mv["total_l2_txs"] == 0 {
+				if r.fundingPrompt != nil && fundingAttempts < maxFundingAttempts {
+					if ok, err := pauseAndFund("No L2 transactions after grace period — checking if account needs funding"); err != nil {
+						return nil, err
+					} else if ok {
+						continue
+					}
+				}
+				r.logger.Error("No L2 transactions observed after grace period",
+					"grace_period", trafficGracePeriod,
+					"tx_rate", currentRate,
+				)
+				return nil, fmt.Errorf("no L2 transactions after %s (traffic simulator running at rate=%.1f but tps=0; check L2 account funding and connectivity)", trafficGracePeriod, currentRate)
+			}
+
 			// Check stopping conditions (OR: any condition met triggers stop)
 			if r.shouldStop(elapsed, rowCount, startL1Block, startL2Block, startBatcherPosts, startBatcherBlocks, mv) {
 				r.logger.Info("Experiment run completed",
@@ -478,6 +614,341 @@ done:
 		Duration:     duration,
 		FinalMetrics: finalMetrics,
 	}, nil
+}
+
+// estimateDuration returns a conservative estimate of the run duration based
+// on the configured stopping conditions. Used for pre-funding calculations.
+func (r *Runner) estimateDuration() time.Duration {
+	est := 2 * time.Hour
+	for _, cond := range r.sim.Length {
+		var d time.Duration
+		switch cond.Mode {
+		case LengthTime:
+			d = cond.Duration
+		case LengthDataPoints:
+			d = time.Duration(cond.Count) * r.sim.SampleInterval
+		case LengthL2Blocks:
+			d = time.Duration(cond.Count) * 2 * time.Second
+		case LengthL1Blocks:
+			d = time.Duration(cond.Count) * 30 * time.Second
+		case LengthBatcherPosts:
+			d = time.Duration(cond.Count) * 2 * time.Minute
+		case LengthBatcherBlocks:
+			d = time.Duration(cond.Count) * 30 * time.Second
+		}
+		if d > 0 && d < est {
+			est = d
+		}
+	}
+	return est
+}
+
+// prefundForRun estimates how much RBTC the master L2 account needs for the
+// full experiment run. If the current balance is insufficient, it invokes the
+// funding prompt and deposits from L1 before traffic begins.
+func (r *Runner) prefundForRun(ctx context.Context, monCfg *monitor.Config, metrics *monitor.MetricsStore) error {
+	if r.fundingPrompt == nil || monCfg.PrivateKey == "" {
+		return nil
+	}
+
+	pk, err := crypto.HexToECDSA(monCfg.PrivateKey)
+	if err != nil {
+		return nil
+	}
+	account := crypto.PubkeyToAddress(pk.PublicKey)
+
+	l2Client, err := ethclient.DialContext(ctx, r.target.L2RPC)
+	if err != nil {
+		r.logger.Warn("Cannot check L2 balance for pre-funding", "err", err)
+		return nil
+	}
+	defer l2Client.Close()
+
+	l2Bal, err := l2Client.BalanceAt(ctx, account, nil)
+	if err != nil {
+		r.logger.Warn("Cannot query L2 balance", "err", err)
+		return nil
+	}
+
+	gasPrice, err := l2Client.SuggestGasPrice(ctx)
+	if err != nil {
+		r.logger.Warn("Cannot query L2 gas price for estimation", "err", err)
+		return nil
+	}
+
+	// Conservative estimate: peak_rate × duration × (gas_per_tx + tx_value) × 1.5 buffer.
+	peakRate := r.sim.TxRate.PeakValue()
+	if peakRate <= 0 {
+		return nil
+	}
+	durationS := r.estimateDuration().Seconds()
+
+	totalTxs := peakRate * durationS
+	gasCostPerTx := new(big.Int).Mul(gasPrice, big.NewInt(21000))
+	txValueWei := rbtcToWei(r.sim.TxValue.PeakValue())
+	costPerTx := new(big.Int).Add(gasCostPerTx, txValueWei)
+
+	totalCostF := new(big.Float).Mul(
+		new(big.Float).SetFloat64(totalTxs),
+		new(big.Float).SetInt(costPerTx),
+	)
+	totalCostF.Mul(totalCostF, new(big.Float).SetFloat64(1.5))
+	required, _ := totalCostF.Int(nil)
+
+	deficit := new(big.Int).Sub(required, l2Bal)
+	if deficit.Sign() <= 0 {
+		r.logger.Info("L2 balance sufficient for estimated run",
+			"balance_rbtc", fmt.Sprintf("%.6f", weiToRBTCFloat(l2Bal)),
+			"estimated_need_rbtc", fmt.Sprintf("%.6f", weiToRBTCFloat(required)),
+		)
+		return nil
+	}
+
+	estimatedNeed := weiToRBTCFloat(required)
+	depositAmount := weiToRBTCFloat(deficit)
+	if depositAmount < 0.01 {
+		depositAmount = 0.01
+	}
+
+	r.logger.Warn("L2 balance insufficient for estimated run",
+		"balance_rbtc", fmt.Sprintf("%.6f", weiToRBTCFloat(l2Bal)),
+		"estimated_need_rbtc", fmt.Sprintf("%.6f", estimatedNeed),
+		"deficit_rbtc", fmt.Sprintf("%.6f", depositAmount),
+	)
+
+	// Check L1 balance
+	var l1Bal *big.Int
+	if r.target.L1RPC != "" {
+		if l1c, err := ethclient.DialContext(ctx, r.target.L1RPC); err == nil {
+			defer l1c.Close()
+			if bal, err := l1c.BalanceAt(ctx, account, nil); err == nil {
+				l1Bal = bal
+			}
+		}
+	}
+	if l1Bal == nil {
+		l1Bal = big.NewInt(0)
+	}
+
+	info := FundingInfo{
+		Account:         account,
+		L2BalanceWei:    l2Bal,
+		L1BalanceWei:    l1Bal,
+		SuggestedAmount: depositAmount,
+		EstimatedNeed:   estimatedNeed,
+	}
+
+	action, amount := r.fundingPrompt(info)
+	if action == FundingQuit {
+		return fmt.Errorf("experiment stopped: L2 account %s needs %.4f RBTC (have %.4f)",
+			account.Hex(), estimatedNeed, weiToRBTCFloat(l2Bal))
+	}
+	if amount <= 0 {
+		amount = depositAmount
+	}
+
+	r.logger.Info("Depositing RBTC for experiment run", "amount_rbtc", amount)
+
+	depositCfg := r.buildMonitorConfig()
+	depositCfg.BridgeAmountRBTC = rbtcStr(amount)
+
+	l1Sender, err := monitor.NewL1Sender(ctx, depositCfg, metrics)
+	if err != nil {
+		return fmt.Errorf("create L1 sender for pre-funding: %w", err)
+	}
+
+	l1Sender.Deposit()
+
+	r.logger.Info("L1 deposit confirmed. Waiting for L2 balance to arrive...")
+	balBefore := new(big.Int).Set(l2Bal)
+	deadline := time.After(5 * time.Minute)
+	pollTick := time.NewTicker(5 * time.Second)
+	defer pollTick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline:
+			r.logger.Warn("Timeout waiting for L2 deposit; continuing anyway")
+			return nil
+		case <-pollTick.C:
+			newBal, err := l2Client.BalanceAt(ctx, account, nil)
+			if err != nil {
+				continue
+			}
+			if newBal.Cmp(balBefore) > 0 {
+				r.logger.Info("L2 deposit arrived",
+					"balance_rbtc", fmt.Sprintf("%.6f", weiToRBTCFloat(newBal)),
+				)
+				return nil
+			}
+		}
+	}
+}
+
+// checkAndPromptFunding checks the L2 master account balance and, if it is
+// below a funding threshold, invokes the configured fundingPrompt callback.
+// On user confirmation it deposits RBTC from L1 and waits for the L2 balance
+// to arrive. Returns (true, nil) when funding succeeded, (false, nil) when the
+// issue is not funding-related, or (false, err) when the user chose to quit.
+func (r *Runner) checkAndPromptFunding(ctx context.Context, monCfg *monitor.Config, metrics *monitor.MetricsStore) (bool, error) {
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	default:
+	}
+
+	pk := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(r.target.PrivateKey), "0x"))
+	if pk == "" {
+		return false, nil
+	}
+	key, err := crypto.HexToECDSA(pk)
+	if err != nil {
+		return false, nil
+	}
+	account := crypto.PubkeyToAddress(key.PublicKey)
+
+	l2Client, err := ethclient.DialContext(ctx, r.target.L2RPC)
+	if err != nil {
+		r.logger.Warn("Cannot check L2 balance for funding prompt", "err", err)
+		return false, nil
+	}
+	defer l2Client.Close()
+
+	l2Bal, err := l2Client.BalanceAt(ctx, account, nil)
+	if err != nil {
+		r.logger.Warn("Cannot query L2 balance", "err", err)
+		return false, nil
+	}
+
+	// 0.01 RBTC threshold — above this the issue is likely not funding.
+	threshold := new(big.Int).Mul(big.NewInt(1e16), big.NewInt(1))
+	if l2Bal.Cmp(threshold) >= 0 {
+		return false, nil
+	}
+
+	var l1Bal *big.Int
+	if r.target.L1RPC != "" {
+		if l1c, err := ethclient.DialContext(ctx, r.target.L1RPC); err == nil {
+			defer l1c.Close()
+			if bal, err := l1c.BalanceAt(ctx, account, nil); err == nil {
+				l1Bal = bal
+			}
+		}
+	}
+	if l1Bal == nil {
+		l1Bal = big.NewInt(0)
+	}
+
+	suggestedAmount := 0.1
+	l1RBTC := weiToRBTCFloat(l1Bal)
+	if l1RBTC < suggestedAmount && l1RBTC > 0.001 {
+		suggestedAmount = l1RBTC * 0.5
+	}
+
+	info := FundingInfo{
+		Account:         account,
+		L2BalanceWei:    l2Bal,
+		L1BalanceWei:    l1Bal,
+		SuggestedAmount: suggestedAmount,
+	}
+
+	action, amount := r.fundingPrompt(info)
+	if action == FundingQuit {
+		return false, fmt.Errorf("experiment stopped: L2 account %s needs funding", account.Hex())
+	}
+	if amount <= 0 {
+		amount = suggestedAmount
+	}
+
+	r.logger.Info("Initiating L1 → L2 deposit", "amount_rbtc", amount, "account", account.Hex()[:10])
+
+	depositCfg := r.buildMonitorConfig()
+	depositCfg.BridgeAmountRBTC = rbtcStr(amount)
+
+	l1Sender, err := monitor.NewL1Sender(ctx, depositCfg, metrics)
+	if err != nil {
+		r.logger.Error("Cannot create L1 sender for deposit", "err", err)
+		return false, nil
+	}
+
+	r.logger.Info("Depositing on L1, waiting for confirmation...")
+	l1Sender.Deposit()
+
+	r.logger.Info("L1 deposit confirmed. Waiting for L2 balance to arrive...")
+	balBefore := new(big.Int).Set(l2Bal)
+	deadline := time.After(5 * time.Minute)
+	pollTick := time.NewTicker(5 * time.Second)
+	defer pollTick.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-deadline:
+			r.logger.Warn("Timeout waiting for L2 deposit; continuing anyway")
+			return true, nil
+		case <-pollTick.C:
+			newBal, err := l2Client.BalanceAt(ctx, account, nil)
+			if err != nil {
+				continue
+			}
+			if newBal.Cmp(balBefore) > 0 {
+				r.logger.Info("L2 deposit arrived",
+					"balance_rbtc", fmt.Sprintf("%.6f", weiToRBTCFloat(newBal)),
+				)
+				return true, nil
+			}
+		}
+	}
+}
+
+// TerminalFundingPrompt shows an interactive prompt on stderr/stdin asking the
+// user whether to deposit RBTC from L1 to fund the L2 account.
+func TerminalFundingPrompt(info FundingInfo) (FundingAction, float64) {
+	l2Bal := weiToRBTCFloat(info.L2BalanceWei)
+	l1Bal := weiToRBTCFloat(info.L1BalanceWei)
+
+	fmt.Fprintf(os.Stderr, "\n\033[1;33m⚠  L2 Account Needs Funding\033[0m\n\n")
+	fmt.Fprintf(os.Stderr, "  Account:      %s\n", info.Account.Hex())
+	fmt.Fprintf(os.Stderr, "  L2 Balance:   %.6f RBTC\n", l2Bal)
+	fmt.Fprintf(os.Stderr, "  L1 Balance:   %.6f RBTC\n", l1Bal)
+	if info.EstimatedNeed > 0 {
+		fmt.Fprintf(os.Stderr, "  Est. need:    %.6f RBTC\n", info.EstimatedNeed)
+	}
+	fmt.Fprintf(os.Stderr, "\n")
+
+	if l1Bal < 0.001 {
+		fmt.Fprintf(os.Stderr, "  \033[1;31mL1 balance too low for automatic deposit.\033[0m\n")
+		fmt.Fprintf(os.Stderr, "  Fund the L1 account and restart, or press [q] to quit.\n\n")
+		fmt.Fprintf(os.Stderr, "  [q] Quit experiment\n\n")
+		fmt.Fprintf(os.Stderr, "  Choice: ")
+		bufio.NewScanner(os.Stdin).Scan()
+		return FundingQuit, 0
+	}
+
+	fmt.Fprintf(os.Stderr, "  \033[1m[Enter]\033[0m  Deposit %.4f RBTC (L1 → L2)\n", info.SuggestedAmount)
+	fmt.Fprintf(os.Stderr, "  \033[1m[q]\033[0m      Quit experiment\n\n")
+	fmt.Fprintf(os.Stderr, "  Choice: ")
+
+	scanner := bufio.NewScanner(os.Stdin)
+	if scanner.Scan() {
+		if strings.TrimSpace(strings.ToLower(scanner.Text())) == "q" {
+			return FundingQuit, 0
+		}
+	}
+	return FundingDeposit, info.SuggestedAmount
+}
+
+// AutoFundingPrompt automatically chooses to deposit. Used in --live mode where
+// stdin is owned by the TUI.
+func AutoFundingPrompt(info FundingInfo) (FundingAction, float64) {
+	l1Bal := weiToRBTCFloat(info.L1BalanceWei)
+	if l1Bal < 0.001 {
+		return FundingQuit, 0
+	}
+	return FundingDeposit, info.SuggestedAmount
 }
 
 // shouldStop returns true if ANY configured stop condition is met.

@@ -32,7 +32,8 @@ type BatcherProcess struct {
 	mu       sync.Mutex
 	cmd      *exec.Cmd
 	cancel   context.CancelFunc
-	tmpTOML  string   // path to the temp TOML config file
+	done     chan struct{} // closed when the subprocess exits
+	tmpTOML  string       // path to the temp TOML config file
 	running  bool
 	logger   *slog.Logger
 	binPath  string   // path to the batcher binary
@@ -174,7 +175,7 @@ upper_threshold = 0
 		"--metrics-port", metricsPort,
 	}
 
-	ctx, cancel := context.WithCancel(parentCtx)
+	ctx, cancel := context.WithCancel(context.Background())
 	bp.cancel = cancel
 
 	bp.cmd = exec.CommandContext(ctx, bp.binPath, args...)
@@ -206,65 +207,110 @@ upper_threshold = 0
 		"rpc_port", standaloneBatcherPort,
 	)
 
-	// Monitor process in background
+	bp.done = make(chan struct{})
+
 	go func() {
 		err := bp.cmd.Wait()
 		bp.mu.Lock()
 		bp.running = false
 		bp.mu.Unlock()
+		close(bp.done)
 		if err != nil && ctx.Err() == nil {
 			bp.logger.Error("Batcher process exited unexpectedly", "err", err)
 		}
 	}()
 
+	// Release the lock so the background goroutine can update bp.running
+	// if the process exits during the health check.
+	bp.mu.Unlock()
+	err = bp.waitHealthy(parentCtx)
+	bp.mu.Lock()
+	if err != nil {
+		// Process failed health check; clean up.
+		bp.mu.Unlock()
+		bp.Stop()
+		bp.mu.Lock()
+		return err
+	}
+
 	return nil
+}
+
+// waitHealthy blocks until the batcher process is confirmed healthy.
+// It first checks that the process hasn't exited immediately (catches port
+// conflicts and similar startup crashes), then probes the metrics endpoint.
+func (bp *BatcherProcess) waitHealthy(ctx context.Context) error {
+	time.Sleep(2 * time.Second)
+	if !bp.IsRunning() {
+		logHint := ""
+		if bp.logDir != "" {
+			logHint = fmt.Sprintf(" (check %s for details)", filepath.Join(bp.logDir, "batcher.log"))
+		}
+		return fmt.Errorf("batcher process exited immediately%s", logHint)
+	}
+
+	if bp.metricsURL == "" {
+		return nil
+	}
+
+	for attempt := 0; attempt < 3; attempt++ {
+		probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		req, err := http.NewRequestWithContext(probeCtx, "GET", bp.metricsURL, nil)
+		if err != nil {
+			cancel()
+			time.Sleep(1 * time.Second)
+			continue
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				cancel()
+				bp.logger.Info("Batcher health check passed", "metrics_url", bp.metricsURL)
+				return nil
+			}
+		}
+		cancel()
+		time.Sleep(1 * time.Second)
+	}
+
+	return fmt.Errorf("batcher started but metrics endpoint %s not responsive after retries", bp.metricsURL)
 }
 
 // Stop gracefully stops the batcher subprocess.
 func (bp *BatcherProcess) Stop() error {
 	bp.mu.Lock()
-	defer bp.mu.Unlock()
-
 	if !bp.running {
+		bp.mu.Unlock()
 		return nil
 	}
 
 	bp.logger.Info("Stopping batcher process...")
 
-	// Signal the context cancellation which sends SIGKILL via exec.CommandContext.
-	// First try a graceful SIGINT.
 	if bp.cmd != nil && bp.cmd.Process != nil {
 		bp.cmd.Process.Signal(os.Interrupt)
 	}
 
-	// Give it a moment to shut down gracefully
-	done := make(chan struct{})
-	go func() {
-		for i := 0; i < 50; i++ {
-			bp.mu.Lock()
-			r := bp.running
-			bp.mu.Unlock()
-			if !r {
-				close(done)
-				return
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		close(done)
-	}()
+	done := bp.done
+	bp.mu.Unlock()
+
+	const gracePeriod = 6 * time.Second
+	bp.logger.Info("Waiting for batcher to exit cleanly", "timeout", gracePeriod)
 
 	select {
 	case <-done:
-		// Process stopped gracefully
-	case <-time.After(6 * time.Second):
-		// Force kill via context cancel
+	case <-time.After(gracePeriod):
+		bp.logger.Warn("Batcher did not exit within grace period, forcing kill", "timeout", gracePeriod)
+		bp.mu.Lock()
 		if bp.cancel != nil {
 			bp.cancel()
 		}
-		time.Sleep(500 * time.Millisecond)
+		bp.mu.Unlock()
+		bp.logger.Info("Waiting for batcher process to terminate after kill...")
+		<-done
 	}
 
-	// Clean up temp config and log file
+	bp.mu.Lock()
 	if bp.tmpTOML != "" {
 		os.Remove(bp.tmpTOML)
 		bp.tmpTOML = ""
@@ -273,8 +319,9 @@ func (bp *BatcherProcess) Stop() error {
 		bp.logFile.Close()
 		bp.logFile = nil
 	}
-
 	bp.running = false
+	bp.mu.Unlock()
+
 	bp.logger.Info("Batcher process stopped")
 	return nil
 }

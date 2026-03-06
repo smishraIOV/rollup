@@ -669,6 +669,11 @@ type AnalysisModel struct {
 	panelVisible      []bool // indexed by analysisPanels position
 	showPanelConfig   bool
 	panelConfigCursor int
+
+	// cancelExperiment, when non-nil, cancels the parent experiment context.
+	// In raw-mode (altscreen) Ctrl+C does not generate SIGINT, so the TUI
+	// must propagate the quit intent back to the experiment loop explicitly.
+	cancelExperiment context.CancelFunc
 }
 
 // NewAnalysisModel creates the analysis TUI model.
@@ -917,6 +922,9 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "q", "ctrl+c":
 			m.watcher.Stop()
+			if m.cancelExperiment != nil {
+				m.cancelExperiment()
+			}
 			return m, tea.Quit
 
 		// Overlays
@@ -1675,9 +1683,13 @@ func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration,
 }
 
 // RunAnalysisTUIAsync starts the analysis TUI in the background and returns
-// a function that blocks until the TUI exits.
-func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig) (wait func() error) {
+// a function that blocks until the TUI exits. The cancel function, when
+// non-nil, is called when the user quits the TUI so that the experiment
+// context is also cancelled (necessary because raw-mode terminals don't
+// deliver SIGINT on Ctrl+C).
+func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig, cancel context.CancelFunc) (wait func() error) {
 	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog, liveCfg)
+	model.cancelExperiment = cancel
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
 
 	errCh := make(chan error, 1)

@@ -68,6 +68,21 @@ func NewGasLimitChanger(logger *slog.Logger, target TargetConfig) (*GasLimitChan
 	}, nil
 }
 
+// CurrentGasLimit queries the latest L2 block to determine the current gas limit.
+func (g *GasLimitChanger) CurrentGasLimit(ctx context.Context, l2RPC string) (uint64, error) {
+	client, err := ethclient.DialContext(ctx, l2RPC)
+	if err != nil {
+		return 0, fmt.Errorf("dial L2: %w", err)
+	}
+	defer client.Close()
+
+	block, err := client.BlockByNumber(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("get latest L2 block: %w", err)
+	}
+	return block.GasLimit(), nil
+}
+
 // SetGasLimit sends a transaction to SystemConfig.setGasLimit(newLimit) on L1
 // and waits for confirmation.
 func (g *GasLimitChanger) SetGasLimit(ctx context.Context, newLimit uint64) error {
@@ -132,13 +147,16 @@ func (g *GasLimitChanger) SetGasLimit(ctx context.Context, newLimit uint64) erro
 			if receipt.Status == types.ReceiptStatusFailed {
 				return fmt.Errorf("setGasLimit tx reverted: %s", signedTx.Hash().Hex())
 			}
-			g.logger.Info("setGasLimit confirmed",
+			g.logger.Info("setGasLimit confirmed, waiting for L2 propagation",
 				"tx", signedTx.Hash().Hex(),
 				"block", receipt.BlockNumber,
 				"gas_limit", newLimit,
 			)
-			// Wait a few seconds for the gas limit to propagate to L2
-			time.Sleep(10 * time.Second)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(10 * time.Second):
+			}
 			return nil
 		}
 	}

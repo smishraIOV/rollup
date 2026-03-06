@@ -53,6 +53,7 @@ CLI flags override config values. Environment variables are also supported:
 | `--node-rpc` | `NODE_RPC` |
 | `--private-key` | `HEALTHCHECK_PRIVATE_KEY`, `EXPERIMENT_PRIVATE_KEY`, `ROLLUP_STATS_PRIVATE_KEY` |
 | `--workdir` | `WORKDIR` |
+| `--skip-tx-test` | `-` |
 
 ## Watch Mode
 

@@ -794,7 +794,9 @@ func (c *Collector) pollBatcherMetrics() {
 	}
 	defer resp.Body.Close()
 
-	// Parse Prometheus text format for op_batcher_channel_compr_ratio_sum and _count
+	// Parse Prometheus text format for channel_compr_ratio_sum and _count.
+	// The batcher may use a namespace prefix like "op_batcher_default_" or
+	// "op_batcher_", so we match on the suffix.
 	var comprSum, comprCount float64
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
@@ -802,13 +804,13 @@ func (c *Collector) pollBatcherMetrics() {
 		if strings.HasPrefix(line, "#") {
 			continue
 		}
-		if strings.HasPrefix(line, "op_batcher_channel_compr_ratio_sum") {
+		if strings.Contains(line, "channel_compr_ratio_sum") {
 			parts := strings.Fields(line)
 			if len(parts) >= 2 {
 				comprSum, _ = strconv.ParseFloat(parts[1], 64)
 			}
 		}
-		if strings.HasPrefix(line, "op_batcher_channel_compr_ratio_count") {
+		if strings.Contains(line, "channel_compr_ratio_count") && !strings.Contains(line, "bucket") {
 			parts := strings.Fields(line)
 			if len(parts) >= 2 {
 				comprCount, _ = strconv.ParseFloat(parts[1], 64)

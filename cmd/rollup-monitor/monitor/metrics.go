@@ -85,10 +85,11 @@ type LogEntry struct {
 
 // LogBuffer is a fixed-capacity circular buffer for log entries.
 type LogBuffer struct {
-	data []LogEntry
-	cap  int
-	pos  int
-	full bool
+	data  []LogEntry
+	cap   int
+	pos   int
+	full  bool
+	total int // monotonically increasing count of all entries ever added
 }
 
 // NewLogBuffer creates a log buffer with the given capacity.
@@ -106,6 +107,7 @@ func NewLogBuffer(capacity int) *LogBuffer {
 func (lb *LogBuffer) Add(entry LogEntry) {
 	lb.data[lb.pos] = entry
 	lb.pos++
+	lb.total++
 	if lb.pos >= lb.cap {
 		lb.pos = 0
 		lb.full = true
@@ -123,6 +125,29 @@ func (lb *LogBuffer) Entries() []LogEntry {
 	copy(out, lb.data[lb.pos:])
 	copy(out[lb.cap-lb.pos:], lb.data[:lb.pos])
 	return out
+}
+
+// Len returns the total number of entries ever added (monotonically increasing).
+func (lb *LogBuffer) Len() int {
+	return lb.total
+}
+
+// EntriesSince returns entries added after the given monotonic index.
+// Use Len() to get the current index, then call EntriesSince(prevLen) later
+// to get only new entries.
+func (lb *LogBuffer) EntriesSince(since int) []LogEntry {
+	if since >= lb.total {
+		return nil
+	}
+	all := lb.Entries()
+	skip := since - (lb.total - len(all))
+	if skip < 0 {
+		skip = 0
+	}
+	if skip >= len(all) {
+		return nil
+	}
+	return all[skip:]
 }
 
 // MetricSummary tracks the running peak and average for a single metric.
@@ -1019,6 +1044,20 @@ func (m *MetricsStore) AppendLog(format string, args ...interface{}) {
 	if m.logFile != nil {
 		fmt.Fprintf(m.logFile, "%s  %s\n", now.Format("2006-01-02 15:04:05.000"), msg)
 	}
+}
+
+// LogLen returns the total number of log entries ever added (monotonically increasing).
+func (m *MetricsStore) LogLen() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.Log.Len()
+}
+
+// LogEntriesSince returns log entries added after the given monotonic index.
+func (m *MetricsStore) LogEntriesSince(since int) []LogEntry {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.Log.EntriesSince(since)
 }
 
 // Snapshot returns a read-only copy of all current metrics data for rendering.

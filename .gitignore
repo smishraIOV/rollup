@@ -9,8 +9,7 @@
 !go.work
 go.work.sum
 !run_setup.sh
-!
-.gitignore
+!.gitignore
 !.gitmodules
 !/op-geth
 !/optimism
@@ -34,6 +33,5 @@ __debug_*
 !RSK_COMPATIBILITY_BLOCKERS.md
 !rollup-node.example.toml
 !experiment.example.toml
-!experiment-mempool-clog.toml
 !/analysis
 !/analysis/**

@@ -127,6 +127,22 @@ func (c Curve) End() float64 {
 	return c.At(1)
 }
 
+// PeakValue returns a conservative upper bound for the curve's output.
+// For random curves this is the max bound; for deterministic curves it is the
+// maximum across all interpolation points. Jitter is added in both cases.
+func (c Curve) PeakValue() float64 {
+	if c.random {
+		return c.max + c.jitter
+	}
+	peak := 0.0
+	for _, p := range c.points {
+		if p > peak {
+			peak = p
+		}
+	}
+	return peak + c.jitter
+}
+
 // Describe returns a human-readable description of the curve for logging.
 func (c Curve) Describe() string {
 	fmtVal := func(v float64) string {
