@@ -210,6 +210,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	var (
 		cumulBatcherDataBytes float64
 		lastBatcherDataSize   float64 // deduplicate repeated last-value reads
+		derivedMetricsReady   bool    // flips once totalL2Txs reaches the threshold
 	)
 
 	// Start timing
@@ -409,6 +410,16 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			// occurs when sampling "last known" values every tick).
 			totalBatcherCost := mv["total_batcher_cost_rbtc"]
 			totalL2Txs := mv["total_l2_txs"]
+
+			if !derivedMetricsReady && totalL2Txs >= minTotalL2TxsForDerived {
+				derivedMetricsReady = true
+				r.logger.Info("Derived metrics warmup complete",
+					"total_l2_txs", totalL2Txs,
+					"threshold", minTotalL2TxsForDerived,
+					"elapsed", elapsed.Round(time.Second),
+				)
+			}
+
 			amortizedL1Cost := float64(0)
 			if totalL2Txs >= minTotalL2TxsForDerived && totalBatcherCost > 0 {
 				amortizedL1Cost = totalBatcherCost / totalL2Txs
@@ -496,14 +507,20 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 
 			// Log progress periodically
 			if rowCount%30 == 0 {
-				r.logger.Info("Experiment progress",
+				logArgs := []any{
 					"run_id", r.runID,
 					"elapsed", elapsed.Round(time.Second),
 					"progress", fmt.Sprintf("%.1f%%", progress*100),
 					"rows", rowCount,
 					"tps", fmt.Sprintf("%.1f", mv["tps"]),
 					"tx_rate", fmt.Sprintf("%.1f", currentRate),
-				)
+				}
+				if !derivedMetricsReady {
+					logArgs = append(logArgs,
+						"warmup", fmt.Sprintf("%.0f/%d txs", totalL2Txs, minTotalL2TxsForDerived),
+					)
+				}
+				r.logger.Info("Experiment progress", logArgs...)
 			}
 
 			// Relay new MetricsStore log entries (e.g. [traffic] errors) to the Action Log.
