@@ -131,8 +131,16 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	// Create metrics store
 	metrics := monitor.NewMetricsStore(10000) // large buffer for experiments
 
-	// Open CSV output
+	// Open CSV output, guarding against overwriting existing data.
 	csvPath := fmt.Sprintf("%s/experiment_run_%d.csv", r.outputDir, r.runID)
+	if _, err := os.Stat(csvPath); err == nil {
+		maxID := MaxRunIDInDir(r.outputDir)
+		newID := maxID + 1
+		r.logger.Warn("CSV already exists, bumping run ID",
+			"original", r.runID, "new", newID)
+		r.runID = newID
+		csvPath = fmt.Sprintf("%s/experiment_run_%d.csv", r.outputDir, r.runID)
+	}
 	csvFile, err := os.Create(csvPath)
 	if err != nil {
 		return nil, fmt.Errorf("create CSV file: %w", err)

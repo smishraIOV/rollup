@@ -643,12 +643,14 @@ var panelsByKey = func() map[string]chartPanel {
 }()
 
 // filterPanels returns the subset of analysisPanels whose keys appear in names,
-// preserving the order from names. Unrecognised keys are silently ignored.
+// preserving the order from names. Unrecognised keys are logged as warnings.
 func filterPanels(names []string) []chartPanel {
 	var out []chartPanel
 	for _, name := range names {
 		if p, ok := panelsByKey[name]; ok {
 			out = append(out, p)
+		} else {
+			slog.Warn("Unknown panel name in config, ignoring", "panel", name)
 		}
 	}
 	if len(out) == 0 {

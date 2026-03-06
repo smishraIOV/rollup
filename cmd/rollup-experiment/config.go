@@ -33,11 +33,13 @@ type LiveConfig struct {
 }
 
 // AllPanelNames returns the full ordered list of available TUI panel keys.
+// Derived from analysisPanels so it stays in sync automatically.
 func AllPanelNames() []string {
-	return []string{
-		"tps", "l2_tx_cost", "l2_tx_speed", "txs_per_block",
-		"batcher_post_cost", "compression_ratio", "deposits_withdrawals",
+	names := make([]string, len(analysisPanels))
+	for i, p := range analysisPanels {
+		names[i] = p.key
 	}
+	return names
 }
 
 // ResolvedLiveConfig holds the parsed, defaults-applied live TUI configuration.
