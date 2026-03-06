@@ -64,6 +64,10 @@
 # Requires workdir to be set.
 # log_to_file = false
 
+# Global log level applied to all components (execution, consensus, batcher, proposer)
+# unless overridden per-component. Valid values: trace, debug, info, warn, error, crit.
+# log_level = "info"
+
 # Master private key for deriving batcher and proposer signing keys.
 # When set, rollup-node will derive role-specific keys using
 # keccak256(masterKeyBytes || role) — the same scheme deploy-rollup uses.
@@ -350,6 +354,13 @@
 # Skip L1-origin sanity checks during walk-back to speed up reset.
 # skip_sync_start_check = true
 
+# Consensus layer (op-node) logging settings.
+# Overrides log_level for the consensus layer only.
+[node.log]
+# level = "info"       # trace, debug, info, warn, error, crit
+# color = true
+# format = "terminal"  # terminal, logfmt, json, jsonms
+
 # op-node RPC server settings.
 [node.rpc]
 # listen_addr = "127.0.0.1"
@@ -367,3 +378,13 @@
 # enabled = false
 # listen_addr = "0.0.0.0"
 # listen_port = 6060
+
+
+# ==============================================================================
+# Execution layer (op-geth) configuration
+# ==============================================================================
+
+# Execution layer (op-geth) logging settings.
+# Overrides log_level for the execution layer only.
+[execution.log]
+# level = "info"       # trace, debug, info, warn, error, crit

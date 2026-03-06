@@ -54,6 +54,10 @@ type RollupNodeConfig struct {
 	// When true, write logs to <workdir>/logs/node.log in addition to stdout.
 	LogToFile *bool `toml:"log_to_file"`
 
+	// Global log level applied to all components unless overridden per-component.
+	// Valid values: trace, debug, info, warn, error, crit. Defaults to "info".
+	LogLevel *string `toml:"log_level"`
+
 	// Workdir enables auto-discovery of deployment artifacts.
 	// When set, rollup_config, genesis, l1_chain_config, and datadir default to
 	// paths inside this directory, and the proposer's dgf_address is read from
@@ -66,9 +70,10 @@ type RollupNodeConfig struct {
 	// deploy-rollup so operators only need to manage a single secret.
 	MasterPrivateKey *string `toml:"master_private_key"`
 
-	Batcher  *BatcherTOML  `toml:"batcher"`
-	Proposer *ProposerTOML `toml:"proposer"`
-	Node     *NodeTOML     `toml:"node"`
+	Batcher   *BatcherTOML   `toml:"batcher"`
+	Proposer  *ProposerTOML  `toml:"proposer"`
+	Node      *NodeTOML      `toml:"node"`
+	Execution *ExecutionTOML `toml:"execution"`
 
 	// configDir is the directory containing the TOML config file,
 	// used for resolving relative paths. Set by loadConfig.
@@ -147,6 +152,7 @@ type NodeTOML struct {
 	Beacon  *NodeBeaconTOML `toml:"beacon"`
 	Driver  *NodeDriverTOML `toml:"driver"`
 	Sync    *NodeSyncTOML   `toml:"sync"`
+	Log     *LogTOML        `toml:"log"`
 	RPC     *RPCTOML        `toml:"rpc"`
 	Metrics *MetricsTOML    `toml:"metrics"`
 	Pprof   *PprofTOML      `toml:"pprof"`
@@ -180,6 +186,12 @@ type NodeDriverTOML struct {
 type NodeSyncTOML struct {
 	SyncMode           *string `toml:"sync_mode"`
 	SkipSyncStartCheck *bool   `toml:"skip_sync_start_check"`
+}
+
+// --- Execution (op-geth) TOML ---
+
+type ExecutionTOML struct {
+	Log *LogTOML `toml:"log"`
 }
 
 // --- Shared sub-configs ---

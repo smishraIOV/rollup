@@ -351,6 +351,15 @@ func runRollupNode(cliCtx *cli.Context) error {
 		log.Info("Logging to file", "path", logPath)
 	}
 
+	// Resolve global log level from config and reconfigure the default logger.
+	// Per-component levels (execution, consensus, batcher, proposer) fall back
+	// to this when not explicitly set.
+	globalLogLevel := slog.LevelInfo
+	if tomlCfg != nil && tomlCfg.LogLevel != nil {
+		globalLogLevel = parseLogLevel(*tomlCfg.LogLevel)
+	}
+	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(logWriter, globalLogLevel, true)))
+
 	// Resolve core settings with precedence: CLI > TOML (incl. workdir auto-discovery) > defaults
 	var tomlL1RPC, tomlL1Beacon, tomlL1ChainConfig, tomlRollupConfig, tomlGenesis, tomlDatadir, tomlJWTSecret *string
 	var tomlSequencer *bool
@@ -507,8 +516,14 @@ func runRollupNode(cliCtx *cli.Context) error {
 		return fmt.Errorf("failed to initialize op-geth: %w", err)
 	}
 
+	// Resolve execution layer log level: [execution.log] > log_level > info
+	execLogLevel := globalLogLevel
+	if tomlCfg != nil && tomlCfg.Execution != nil && tomlCfg.Execution.Log != nil && tomlCfg.Execution.Log.Level != nil {
+		execLogLevel = parseLogLevel(*tomlCfg.Execution.Log.Level)
+	}
+
 	logStep(fmt.Sprintf("STEP 2/%d: Starting op-geth execution layer...", totalSteps))
-	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis, logWriter)
+	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis, logWriter, execLogLevel)
 	if err != nil {
 		return fmt.Errorf("failed to start op-geth: %w", err)
 	}
@@ -522,7 +537,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 	// Restore the default logger after startOpGeth overwrote it with the
 	// [EXECUTION]-prefixed logger so that top-level messages (step logs,
 	// health monitor, shutdown) still go through logWriter.
-	log.SetDefault(log.NewLogger(log.NewTerminalHandler(logWriter, true)))
+	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(logWriter, globalLogLevel, true)))
 
 	logStep(fmt.Sprintf("STEP 3/%d: Waiting for op-geth to be ready...", totalSteps))
 	if err := waitForGethReady(mainCtx, cliCtx); err != nil {
@@ -571,7 +586,12 @@ func runRollupNode(cliCtx *cli.Context) error {
 		restartCh := make(chan struct{}, 1)
 
 		// Create the consensus logger chain: op-node -> consensusMonitor -> prefixHandler -> output
-		baseOpNodeHandler := oplog.NewLogHandler(logWriter, oplog.DefaultCLIConfig())
+		consensusLogCfg := oplog.DefaultCLIConfig()
+		consensusLogCfg.Level = globalLogLevel
+		if tomlCfg != nil && tomlCfg.Node != nil && tomlCfg.Node.Log != nil {
+			tomlCfg.Node.Log.applyToLog(&consensusLogCfg)
+		}
+		baseOpNodeHandler := oplog.NewLogHandler(logWriter, consensusLogCfg)
 		prefixed := &prefixHandler{Handler: baseOpNodeHandler, prefix: "[CONSENSUS]"}
 		monitor := newConsensusMonitor(prefixed, monitorWindow, monitorThreshold, restartCh)
 
@@ -608,7 +628,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting batcher...")
 			}
 
-			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey, logWriter)
+			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey, logWriter, globalLogLevel)
 			if err != nil {
 				stopConsensusLayer(nil, nil, opNode)
 				return fmt.Errorf("failed to start batcher: %w", err)
@@ -638,7 +658,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting proposer...")
 			}
 
-			proposerSvc, err = startProposer(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, proposerPrivateKey, proposerDGFAddress, logWriter)
+			proposerSvc, err = startProposer(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, proposerPrivateKey, proposerDGFAddress, logWriter, globalLogLevel)
 			if err != nil {
 				stopConsensusLayer(nil, batcherSvc, opNode)
 				return fmt.Errorf("failed to start proposer: %w", err)
@@ -959,9 +979,9 @@ func initializeOpGeth(datadir string, genesis *core.Genesis) error {
 	return nil
 }
 
-func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis, logWriter io.Writer) (*node.Node, error) {
-	// Set up op-geth logger with [EXECUTION] prefix
-	baseHandler := log.NewTerminalHandler(logWriter, true)
+func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis, logWriter io.Writer, logLevel slog.Level) (*node.Node, error) {
+	// Set up op-geth logger with [EXECUTION] prefix and configured level
+	baseHandler := log.NewTerminalHandlerWithLevel(logWriter, logLevel, true)
 	prefixedHandler := &prefixHandler{Handler: baseHandler, prefix: "[EXECUTION]"}
 	gethLogger := log.NewLogger(prefixedHandler)
 	log.SetDefault(gethLogger)
@@ -1350,7 +1370,7 @@ func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.I
 }
 
 // startBatcher starts the batch submitter service
-func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer) (*batcher.BatcherService, error) {
+func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer, globalLogLevel slog.Level) (*batcher.BatcherService, error) {
 	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
@@ -1439,6 +1459,9 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 		},
 	}
 
+	// Apply global log level as baseline (per-component [batcher.log] overrides this)
+	cfg.LogConfig.Level = globalLogLevel
+
 	// Apply TOML config overrides (if provided)
 	if tomlCfg != nil {
 		tomlCfg.Batcher.applyTo(cfg)
@@ -1457,9 +1480,9 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 		return nil, fmt.Errorf("invalid batcher configuration: %w", err)
 	}
 
-	// Create batcher logger with prefix
+	// Create batcher logger with prefix and resolved log level
 	batcherLogger := log.NewLogger(&prefixHandler{
-		Handler: log.NewTerminalHandler(logWriter, true),
+		Handler: oplog.NewLogHandler(logWriter, cfg.LogConfig),
 		prefix:  "[BATCHER]",
 	})
 
@@ -1482,7 +1505,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 }
 
 // startProposer starts the L2 output proposer service.
-func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey, dgfAddress string, logWriter io.Writer) (*ps.ProposerService, error) {
+func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey, dgfAddress string, logWriter io.Writer, globalLogLevel slog.Level) (*ps.ProposerService, error) {
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
 	// Ensure private key has 0x prefix
@@ -1550,6 +1573,9 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 		},
 	}
 
+	// Apply global log level as baseline (per-component [proposer.log] overrides this)
+	cfg.LogConfig.Level = globalLogLevel
+
 	// Apply TOML config overrides (if provided)
 	if tomlCfg != nil {
 		tomlCfg.Proposer.applyTo(cfg)
@@ -1575,9 +1601,9 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 		return nil, fmt.Errorf("invalid proposer configuration: %w", err)
 	}
 
-	// Create proposer logger with prefix
+	// Create proposer logger with prefix and resolved log level
 	proposerLogger := log.NewLogger(&prefixHandler{
-		Handler: log.NewTerminalHandler(logWriter, true),
+		Handler: oplog.NewLogHandler(logWriter, cfg.LogConfig),
 		prefix:  "[PROPOSER]",
 	})
 
