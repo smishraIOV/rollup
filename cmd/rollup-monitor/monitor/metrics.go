@@ -247,6 +247,47 @@ type MetricsStore struct {
 	TxPoolPending    *RingBuffer // L2 txpool pending (executable) transaction count
 	TxPoolQueued     *RingBuffer // L2 txpool queued (non-executable) transaction count
 
+	// --- Prometheus-sourced metrics ---
+
+	// Process liveness (from Prometheus "up" gauges)
+	NodeUp     bool
+	BatcherUp  bool
+	ProposerUp bool
+
+	// op-node derivation health
+	DerivationIdle         bool
+	DerivationErrors       *RingBuffer // delta rate (errors/poll)
+	PipelineResets         *RingBuffer // delta rate
+	SequencingErrors       *RingBuffer // delta rate
+	L1HeadLatency          *RingBuffer // seconds behind L1 head
+	UnsafePayloadsBuffered *RingBuffer // buffered unsafe payloads count
+
+	// op-batcher pipeline
+	BatcherPendingBlocks   *RingBuffer // blocks waiting to be batched
+	BatcherPendingBytes    *RingBuffer // bytes pending in batcher
+	BatcherChannelTimeouts *RingBuffer // delta rate
+	BatcherTxFailed        *RingBuffer // delta rate
+	BatcherGasBumps        *RingBuffer // current gas bump count
+	BatcherL1BaseFee       *RingBuffer // L1 base fee in gwei
+	BatcherBalance         *RingBuffer // batcher balance in RBTC
+
+	// op-proposer
+	ProposedSeqNum  *RingBuffer // latest proposed sequence number
+	ProposerBalance *RingBuffer // proposer balance in RBTC
+
+	// pprof resource metrics
+	NodeHeapMB        *RingBuffer
+	NodeGoroutines    *RingBuffer
+	BatcherHeapMB     *RingBuffer
+	BatcherGoroutines *RingBuffer
+
+	// Previous counter values for delta computation (not exported)
+	prevDerivationErrors       float64
+	prevPipelineResets         float64
+	prevSequencingErrors       float64
+	prevBatcherChannelTimeouts float64
+	prevBatcherTxFailed        float64
+
 	// Per-metric peak/average summaries
 	sumTPS              MetricSummary
 	sumL2Cost           MetricSummary
@@ -357,6 +398,27 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		CompressionRatio: NewRingBuffer(historySize),
 		TxPoolPending:    NewRingBuffer(historySize),
 		TxPoolQueued:     NewRingBuffer(historySize),
+
+		// Prometheus-sourced ring buffers
+		DerivationErrors:       NewRingBuffer(historySize),
+		PipelineResets:         NewRingBuffer(historySize),
+		SequencingErrors:       NewRingBuffer(historySize),
+		L1HeadLatency:          NewRingBuffer(historySize),
+		UnsafePayloadsBuffered: NewRingBuffer(historySize),
+		BatcherPendingBlocks:   NewRingBuffer(historySize),
+		BatcherPendingBytes:    NewRingBuffer(historySize),
+		BatcherChannelTimeouts: NewRingBuffer(historySize),
+		BatcherTxFailed:        NewRingBuffer(historySize),
+		BatcherGasBumps:        NewRingBuffer(historySize),
+		BatcherL1BaseFee:       NewRingBuffer(historySize),
+		BatcherBalance:         NewRingBuffer(historySize),
+		ProposedSeqNum:         NewRingBuffer(historySize),
+		ProposerBalance:        NewRingBuffer(historySize),
+		NodeHeapMB:             NewRingBuffer(historySize),
+		NodeGoroutines:         NewRingBuffer(historySize),
+		BatcherHeapMB:          NewRingBuffer(historySize),
+		BatcherGoroutines:      NewRingBuffer(historySize),
+
 		BatcherStaleness: -1, // -1 = never seen
 		Status:           "Initializing...",
 		Log:              NewLogBuffer(50),
@@ -752,6 +814,139 @@ func (m *MetricsStore) AddTxPoolStatus(t time.Time, pending, queued float64) {
 	m.addAndTrack(m.TxPoolQueued, &m.sumTxPoolQueued, "TxPool Queued", t, queued)
 }
 
+// --- Prometheus-sourced metric setters ---
+
+// SetProcessLiveness updates the up/down state for each OP Stack process.
+func (m *MetricsStore) SetProcessLiveness(nodeUp, batcherUp, proposerUp bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.NodeUp = nodeUp
+	m.BatcherUp = batcherUp
+	m.ProposerUp = proposerUp
+}
+
+// SetNodeUp updates the op-node liveness state.
+func (m *MetricsStore) SetNodeUp(up bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.NodeUp = up
+}
+
+// SetBatcherUp updates the op-batcher liveness state.
+func (m *MetricsStore) SetBatcherUp(up bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.BatcherUp = up
+}
+
+// SetProposerUp updates the op-proposer liveness state.
+func (m *MetricsStore) SetProposerUp(up bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ProposerUp = up
+}
+
+// SetDerivationIdle updates the derivation pipeline idle state.
+func (m *MetricsStore) SetDerivationIdle(idle bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.DerivationIdle = idle
+}
+
+// RecordNodeMetrics records op-node Prometheus counter deltas and gauge values.
+// Counters (derivation errors, pipeline resets, sequencing errors) are tracked
+// as deltas from the previous scrape.
+func (m *MetricsStore) RecordNodeMetrics(t time.Time, derivErrs, pipelineResets, seqErrs, l1Latency, unsafePayloads float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.prevDerivationErrors > 0 {
+		delta := derivErrs - m.prevDerivationErrors
+		if delta >= 0 {
+			m.DerivationErrors.Add(TimeValue{Time: t, Value: delta})
+		}
+	}
+	m.prevDerivationErrors = derivErrs
+
+	if m.prevPipelineResets > 0 {
+		delta := pipelineResets - m.prevPipelineResets
+		if delta >= 0 {
+			m.PipelineResets.Add(TimeValue{Time: t, Value: delta})
+		}
+	}
+	m.prevPipelineResets = pipelineResets
+
+	if m.prevSequencingErrors > 0 {
+		delta := seqErrs - m.prevSequencingErrors
+		if delta >= 0 {
+			m.SequencingErrors.Add(TimeValue{Time: t, Value: delta})
+		}
+	}
+	m.prevSequencingErrors = seqErrs
+
+	m.L1HeadLatency.Add(TimeValue{Time: t, Value: l1Latency})
+	m.UnsafePayloadsBuffered.Add(TimeValue{Time: t, Value: unsafePayloads})
+}
+
+// RecordBatcherPipelineMetrics records op-batcher pipeline metrics from Prometheus.
+func (m *MetricsStore) RecordBatcherPipelineMetrics(t time.Time, pendingBlocks, pendingBytes, channelTimeouts, txFailed, gasBumps, l1BaseFeeWei, balance float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.BatcherPendingBlocks.Add(TimeValue{Time: t, Value: pendingBlocks})
+	m.BatcherPendingBytes.Add(TimeValue{Time: t, Value: pendingBytes})
+
+	if m.prevBatcherChannelTimeouts > 0 {
+		delta := channelTimeouts - m.prevBatcherChannelTimeouts
+		if delta >= 0 {
+			m.BatcherChannelTimeouts.Add(TimeValue{Time: t, Value: delta})
+		}
+	}
+	m.prevBatcherChannelTimeouts = channelTimeouts
+
+	if m.prevBatcherTxFailed > 0 {
+		delta := txFailed - m.prevBatcherTxFailed
+		if delta >= 0 {
+			m.BatcherTxFailed.Add(TimeValue{Time: t, Value: delta})
+		}
+	}
+	m.prevBatcherTxFailed = txFailed
+
+	m.BatcherGasBumps.Add(TimeValue{Time: t, Value: gasBumps})
+
+	// Convert wei to gwei for readability
+	l1BaseFeeGwei := l1BaseFeeWei / 1e9
+	m.BatcherL1BaseFee.Add(TimeValue{Time: t, Value: l1BaseFeeGwei})
+
+	m.BatcherBalance.Add(TimeValue{Time: t, Value: balance})
+}
+
+// RecordProposerMetrics records op-proposer Prometheus metrics.
+func (m *MetricsStore) RecordProposerMetrics(t time.Time, seqNum, balance float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.ProposedSeqNum.Add(TimeValue{Time: t, Value: seqNum})
+	m.ProposerBalance.Add(TimeValue{Time: t, Value: balance})
+}
+
+// RecordPprofMetrics records heap and goroutine counts from pprof endpoints.
+func (m *MetricsStore) RecordPprofMetrics(t time.Time, nodeHeapMB, nodeGoroutines, batcherHeapMB, batcherGoroutines float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if nodeHeapMB >= 0 {
+		m.NodeHeapMB.Add(TimeValue{Time: t, Value: nodeHeapMB})
+	}
+	if nodeGoroutines >= 0 {
+		m.NodeGoroutines.Add(TimeValue{Time: t, Value: nodeGoroutines})
+	}
+	if batcherHeapMB >= 0 {
+		m.BatcherHeapMB.Add(TimeValue{Time: t, Value: batcherHeapMB})
+	}
+	if batcherGoroutines >= 0 {
+		m.BatcherGoroutines.Add(TimeValue{Time: t, Value: batcherGoroutines})
+	}
+}
+
 // SetDepositCost records the gas cost of a deposit operation.
 func (m *MetricsStore) SetDepositCost(costRBTC float64) {
 	m.mu.Lock()
@@ -965,7 +1160,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -1006,7 +1201,42 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		compressionRatio = last.Value
 	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f\n",
+	// Prometheus-sourced metrics (new columns, 0 when not configured)
+	var derivErrs, pipeResets, seqErrs, l1Latency float64
+	var pendBlocks, pendBytes, l1BaseFee, batcherBal float64
+	var propSeqNum, propBal float64
+	if last, ok := m.DerivationErrors.Last(); ok {
+		derivErrs = last.Value
+	}
+	if last, ok := m.PipelineResets.Last(); ok {
+		pipeResets = last.Value
+	}
+	if last, ok := m.SequencingErrors.Last(); ok {
+		seqErrs = last.Value
+	}
+	if last, ok := m.L1HeadLatency.Last(); ok {
+		l1Latency = last.Value
+	}
+	if last, ok := m.BatcherPendingBlocks.Last(); ok {
+		pendBlocks = last.Value
+	}
+	if last, ok := m.BatcherPendingBytes.Last(); ok {
+		pendBytes = last.Value
+	}
+	if last, ok := m.BatcherL1BaseFee.Last(); ok {
+		l1BaseFee = last.Value
+	}
+	if last, ok := m.BatcherBalance.Last(); ok {
+		batcherBal = last.Value
+	}
+	if last, ok := m.ProposedSeqNum.Last(); ok {
+		propSeqNum = last.Value
+	}
+	if last, ok := m.ProposerBalance.Last(); ok {
+		propBal = last.Value
+	}
+
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
@@ -1031,6 +1261,16 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		batcherPostCost,
 		batcherDataSize,
 		compressionRatio,
+		derivErrs,
+		pipeResets,
+		seqErrs,
+		l1Latency,
+		pendBlocks,
+		pendBytes,
+		l1BaseFee,
+		batcherBal,
+		propSeqNum,
+		propBal,
 	)
 }
 
@@ -1076,6 +1316,34 @@ type Snapshot struct {
 	CompressionRatio []TimeValue
 	TxPoolPending    []TimeValue
 	TxPoolQueued     []TimeValue
+
+	// Prometheus-sourced time series
+	DerivationErrors       []TimeValue
+	PipelineResets         []TimeValue
+	SequencingErrors       []TimeValue
+	L1HeadLatency          []TimeValue
+	UnsafePayloadsBuffered []TimeValue
+	BatcherPendingBlocks   []TimeValue
+	BatcherPendingBytes    []TimeValue
+	BatcherChannelTimeouts []TimeValue
+	BatcherTxFailed        []TimeValue
+	BatcherGasBumps        []TimeValue
+	BatcherL1BaseFee       []TimeValue
+	BatcherBalanceTS       []TimeValue
+	ProposedSeqNum         []TimeValue
+	ProposerBalanceTS      []TimeValue
+	NodeHeapMB             []TimeValue
+	NodeGoroutines         []TimeValue
+	BatcherHeapMB          []TimeValue
+	BatcherGoroutines      []TimeValue
+
+	// Process liveness
+	NodeUp     bool
+	BatcherUp  bool
+	ProposerUp bool
+
+	// Derivation state
+	DerivationIdle bool
 
 	// Per-metric summaries (peak + avg)
 	SumTPS              SummarySnapshot
@@ -1208,6 +1476,19 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["exit_cost_rbtc"] = m.ExitCostRBTC
 	vals["txpool_pending"] = lastVal(m.TxPoolPending)
 	vals["txpool_queued"] = lastVal(m.TxPoolQueued)
+
+	// Prometheus-sourced metrics
+	vals["deriv_errors_delta"] = lastVal(m.DerivationErrors)
+	vals["pipeline_resets_delta"] = lastVal(m.PipelineResets)
+	vals["seq_errors_delta"] = lastVal(m.SequencingErrors)
+	vals["l1_head_latency_s"] = lastVal(m.L1HeadLatency)
+	vals["batcher_pending_blocks"] = lastVal(m.BatcherPendingBlocks)
+	vals["batcher_pending_bytes"] = lastVal(m.BatcherPendingBytes)
+	vals["batcher_l1_basefee_gwei"] = lastVal(m.BatcherL1BaseFee)
+	vals["batcher_balance_rbtc"] = lastVal(m.BatcherBalance)
+	vals["proposed_seq_num"] = lastVal(m.ProposedSeqNum)
+	vals["proposer_balance_rbtc"] = lastVal(m.ProposerBalance)
+
 	return vals
 }
 
@@ -1230,6 +1511,28 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		CompressionRatio:                   m.CompressionRatio.Entries(),
 		TxPoolPending:                      m.TxPoolPending.Entries(),
 		TxPoolQueued:                       m.TxPoolQueued.Entries(),
+		DerivationErrors:                   m.DerivationErrors.Entries(),
+		PipelineResets:                     m.PipelineResets.Entries(),
+		SequencingErrors:                   m.SequencingErrors.Entries(),
+		L1HeadLatency:                      m.L1HeadLatency.Entries(),
+		UnsafePayloadsBuffered:             m.UnsafePayloadsBuffered.Entries(),
+		BatcherPendingBlocks:               m.BatcherPendingBlocks.Entries(),
+		BatcherPendingBytes:                m.BatcherPendingBytes.Entries(),
+		BatcherChannelTimeouts:             m.BatcherChannelTimeouts.Entries(),
+		BatcherTxFailed:                    m.BatcherTxFailed.Entries(),
+		BatcherGasBumps:                    m.BatcherGasBumps.Entries(),
+		BatcherL1BaseFee:                   m.BatcherL1BaseFee.Entries(),
+		BatcherBalanceTS:                   m.BatcherBalance.Entries(),
+		ProposedSeqNum:                     m.ProposedSeqNum.Entries(),
+		ProposerBalanceTS:                  m.ProposerBalance.Entries(),
+		NodeHeapMB:                         m.NodeHeapMB.Entries(),
+		NodeGoroutines:                     m.NodeGoroutines.Entries(),
+		BatcherHeapMB:                      m.BatcherHeapMB.Entries(),
+		BatcherGoroutines:                  m.BatcherGoroutines.Entries(),
+		NodeUp:                             m.NodeUp,
+		BatcherUp:                          m.BatcherUp,
+		ProposerUp:                         m.ProposerUp,
+		DerivationIdle:                     m.DerivationIdle,
 		SumTPS:                             summarySnap(&m.sumTPS, false),
 		SumL2Cost:                          summarySnap(&m.sumL2Cost, true),
 		SumL2Speed:                         summarySnap(&m.sumL2Speed, true),

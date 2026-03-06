@@ -1018,7 +1018,12 @@ func (r *Runner) buildMonitorConfig() *monitor.Config {
 		TrafficAccounts:   r.sim.Accounts,
 		OnlyMonologues:    r.sim.OnlyMonologues,
 		BridgeAmountRBTC:  rbtcStr(r.sim.DepositRBTCValue.Start()),
-		BatcherMetricsURL: r.batcherMetricsURL(),
+		BatcherMetricsURL:  r.batcherMetricsURL(),
+		NodeMetricsURL:     r.target.NodeMetricsURL,
+		ProposerMetricsURL: r.target.ProposerMetricsURL,
+		NodePprofURL:       r.target.NodePprofURL,
+		BatcherPprofURL:    r.target.BatcherPprofURL,
+		ProposerPprofURL:   r.target.ProposerPprofURL,
 	}
 
 	erc20Start := r.sim.DepositERC20Value.Start()

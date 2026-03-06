@@ -108,11 +108,14 @@ func resolveConfig(cliCtx *cli.Context) (*HealthConfig, error) {
 			// Experiment config format
 			var expCfg struct {
 				Target struct {
-					L1RPC      string `toml:"l1_rpc"`
-					L2RPC      string `toml:"l2_rpc"`
-					NodeRPC    string `toml:"node_rpc"`
-					PrivateKey string `toml:"private_key"`
-					WorkDir    string `toml:"workdir"`
+					L1RPC              string `toml:"l1_rpc"`
+					L2RPC              string `toml:"l2_rpc"`
+					NodeRPC            string `toml:"node_rpc"`
+					PrivateKey         string `toml:"private_key"`
+					WorkDir            string `toml:"workdir"`
+					BatcherMetricsURL  string `toml:"batcher_metrics_url"`
+					NodeMetricsURL     string `toml:"node_metrics_url"`
+					ProposerMetricsURL string `toml:"proposer_metrics_url"`
 				} `toml:"target"`
 			}
 			if _, err := toml.Decode(string(data), &expCfg); err != nil {
@@ -123,6 +126,9 @@ func resolveConfig(cliCtx *cli.Context) (*HealthConfig, error) {
 			cfg.NodeRPC = expCfg.Target.NodeRPC
 			cfg.PrivateKey = expCfg.Target.PrivateKey
 			cfg.WorkDir = expCfg.Target.WorkDir
+			cfg.BatcherMetricsURL = expCfg.Target.BatcherMetricsURL
+			cfg.NodeMetricsURL = expCfg.Target.NodeMetricsURL
+			cfg.ProposerMetricsURL = expCfg.Target.ProposerMetricsURL
 		} else if _, ok := probe["general"]; ok {
 			// Monitor config format
 			file, err := monitor.LoadConfigFile(configPath)
@@ -134,6 +140,9 @@ func resolveConfig(cliCtx *cli.Context) (*HealthConfig, error) {
 			cfg.NodeRPC = file.General.NodeRPC
 			cfg.PrivateKey = file.General.PrivateKey
 			cfg.WorkDir = file.General.WorkDir
+			cfg.BatcherMetricsURL = file.Monitor.BatcherMetricsURL
+			cfg.NodeMetricsURL = file.Monitor.NodeMetricsURL
+			cfg.ProposerMetricsURL = file.Monitor.ProposerMetricsURL
 		} else {
 			return nil, fmt.Errorf("unrecognized config format in %s (expected [target] or [general] section)", configPath)
 		}

@@ -23,12 +23,21 @@ const (
 	labelBatcherPostCost = "Batcher Post Cost (RBTC)"
 	labelBatcherData     = "Batch Data (bytes)"
 	labelDeposits        = "Deposits & Withdrawals"
+
+	// Prometheus-sourced panels
+	labelDerivHealth     = "Derivation Health"
+	labelBatcherPipeline = "Batcher Pipeline"
+	labelL1FeePressure   = "L1 Fee Pressure"
+	labelProcessHealth   = "Process Health (MB / goroutines)"
+	labelProposerSeqNum  = "Proposer Progress"
 )
 
-// chartPanelLabels maps each chart index (0-6) to its display label.
+// chartPanelLabels maps each chart index to its display label.
 var chartPanelLabels = [numCharts]string{
 	labelTPS, labelL2TxCost, labelL2TxSpeed, labelL2TxCount,
 	labelBatcherPostCost, labelBatcherData, labelDeposits,
+	labelDerivHealth, labelBatcherPipeline, labelL1FeePressure,
+	labelProcessHealth, labelProposerSeqNum,
 }
 
 // chartFormulaEntry holds the title, formula, and description for a chart panel.
@@ -74,6 +83,31 @@ var chartFormulas = [numCharts]chartFormulaEntry{
 		Title:       "Deposits & Withdrawals",
 		Formula:     "deposits  = depositTxCount − 1\nwithdrawals = count(txs to L2ToL1MessagePasser)",
 		Description: "Deposits: number of deposit transactions in the L2 block minus 1\n(the L1-attributes system deposit is excluded).\nWithdrawals: number of transactions sent to the L2ToL1MessagePasser\npredeploy contract.",
+	},
+	{ // 7 – Derivation Health
+		Title:       "Derivation Health (errors / resets per poll)",
+		Formula:     "errors = Δ(derivation_errors_total)\nresets = Δ(pipeline_resets_total)",
+		Description: "Delta of op-node derivation error and pipeline reset counters\nper poll interval. Nonzero values indicate derivation issues.",
+	},
+	{ // 8 – Batcher Pipeline
+		Title:       "Batcher Pipeline",
+		Formula:     "pending_blocks = op_batcher pending_blocks_count\npending_bytes = op_batcher pending_blocks_bytes_current",
+		Description: "Number of L2 blocks and bytes pending in the batcher's queue.\nHigh values indicate the batcher is falling behind.",
+	},
+	{ // 9 – L1 Fee Pressure
+		Title:       "L1 Fee Pressure",
+		Formula:     "base_fee = txmgr_basefee_wei / 1e9  (gwei)\ngas_bumps = txmgr_tx_gas_bump",
+		Description: "L1 base fee (in gwei) and gas bump count from the batcher's\ntransaction manager. High bumps indicate fee contention.",
+	},
+	{ // 10 – Process Health
+		Title:       "Process Health (Memory & Goroutines)",
+		Formula:     "heap_mb = HeapInuse / 1048576\ngoroutines = count(goroutine headers)",
+		Description: "Heap memory usage (MB) and goroutine count from pprof endpoints.\nRising goroutines may indicate a leak.",
+	},
+	{ // 11 – Proposer Progress
+		Title:       "Proposer Progress",
+		Formula:     "seq_num = proposed_sequence_number",
+		Description: "Latest proposed output sequence number from the op-proposer.\nShould advance steadily over time.",
 	},
 }
 
@@ -141,7 +175,7 @@ type retryActionMsg struct {
 const defaultMaxTrafficRate = 100_000
 
 // numCharts is the number of chart panels in the TUI.
-const numCharts = 7
+const numCharts = 12
 
 // defaultTimeWindow is the default visible time window for charts.
 const defaultTimeWindow = 5 * time.Minute
@@ -202,7 +236,7 @@ type Model struct {
 	cfg     *Config
 	metrics *MetricsStore
 
-	// Charts (7 panels: deposits+withdrawals share one)
+	// Charts (12 panels: deposits+withdrawals share one)
 	chartTPS             timeserieslinechart.Model
 	chartL2TxCost        timeserieslinechart.Model
 	chartL2TxSpeed       timeserieslinechart.Model
@@ -210,6 +244,13 @@ type Model struct {
 	chartBatcherPostCost timeserieslinechart.Model
 	chartBatcherData     timeserieslinechart.Model
 	chartDeposits        timeserieslinechart.Model // has "deposits" and "withdrawals" data sets
+
+	// Prometheus-sourced charts
+	chartDerivHealth     timeserieslinechart.Model // derivation errors + pipeline resets
+	chartBatcherPipeline timeserieslinechart.Model // pending blocks + pending bytes
+	chartL1FeePressure   timeserieslinechart.Model // L1 base fee + gas bumps
+	chartProcessHealth   timeserieslinechart.Model // heap MB + goroutines
+	chartProposerSeqNum  timeserieslinechart.Model // proposed sequence number
 
 	// Terminal dimensions
 	width, height int
@@ -296,7 +337,23 @@ func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore, statsPath
 		m.chartScales[i] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
 	}
 	for i := range m.chartVisible {
-		m.chartVisible[i] = true
+		// Original 7 charts visible by default; new Prometheus charts hidden
+		// unless metrics endpoints are configured.
+		m.chartVisible[i] = i < 7
+	}
+	if cfg.NodeMetricsURL != "" {
+		m.chartVisible[7] = true  // Derivation Health
+		m.chartVisible[11] = true // Proposer Progress (if proposer URL set too)
+	}
+	if cfg.BatcherMetricsURL != "" {
+		m.chartVisible[8] = true // Batcher Pipeline
+		m.chartVisible[9] = true // L1 Fee Pressure
+	}
+	if cfg.ProposerMetricsURL != "" {
+		m.chartVisible[11] = true // Proposer Progress
+	}
+	if cfg.NodePprofURL != "" || cfg.BatcherPprofURL != "" {
+		m.chartVisible[10] = true // Process Health
 	}
 	m.initCharts(80, 40)
 	return m
@@ -399,6 +456,21 @@ func (m *Model) initCharts(w, h int) {
 	m.chartDeposits = timeserieslinechart.New(cw, ch, chartOpts("")...)
 	m.chartDeposits.SetDataSetStyle("deposits", depositColor)
 	m.chartDeposits.SetDataSetStyle("withdrawals", withdrawColor)
+
+	// Prometheus-sourced charts
+	m.chartDerivHealth = timeserieslinechart.New(cw, ch, chartOpts("")...)
+	m.chartDerivHealth.SetDataSetStyle("errors", lipgloss.NewStyle().Foreground(lipgloss.Color("196")))
+	m.chartDerivHealth.SetDataSetStyle("resets", lipgloss.NewStyle().Foreground(lipgloss.Color("214")))
+	m.chartBatcherPipeline = timeserieslinechart.New(cw, ch, chartOpts("")...)
+	m.chartBatcherPipeline.SetDataSetStyle("blocks", lipgloss.NewStyle().Foreground(lipgloss.Color("75")))
+	m.chartBatcherPipeline.SetDataSetStyle("bytes", lipgloss.NewStyle().Foreground(lipgloss.Color("215")))
+	m.chartL1FeePressure = timeserieslinechart.New(cw, ch, chartOpts("gwei")...)
+	m.chartL1FeePressure.SetDataSetStyle("basefee", lipgloss.NewStyle().Foreground(lipgloss.Color("220")))
+	m.chartL1FeePressure.SetDataSetStyle("bumps", lipgloss.NewStyle().Foreground(lipgloss.Color("196")))
+	m.chartProcessHealth = timeserieslinechart.New(cw, ch, chartOpts("MB")...)
+	m.chartProcessHealth.SetDataSetStyle("node_heap", lipgloss.NewStyle().Foreground(lipgloss.Color("75")))
+	m.chartProcessHealth.SetDataSetStyle("batcher_heap", lipgloss.NewStyle().Foreground(lipgloss.Color("215")))
+	m.chartProposerSeqNum = timeserieslinechart.New(cw, ch, chartOpts("")...)
 }
 
 // visibleChartRows returns the number of visual rows the visible charts occupy.
@@ -439,19 +511,19 @@ func (m *Model) chartSize(termW, termH int, pendingEventLines ...int) (int, int)
 	}
 
 	// Precise height budget:
-	//   header:    3 lines (block info + balances/pending + costs/maxTPS)
+	//   header:    4 lines (block info + balances/pending + process status + costs/maxTPS)
 	//   per chart row: chartH + 3 (2 border + 1 title)
 	//   log panel: logLines + 3 (2 border + 1 title)
 	//   pending events panel: eventLines (0 when empty, else N events + 3 border/title)
 	//   footer:    1 line (or 2 when suggestions shown)
-	// Total = 3 + chartRows*(chartH+3) + (logLines+3) + eventLines + 1
-	//       = chartRows*chartH + chartRows*3 + logLines + eventLines + 7
-	// Solve: chartH = (termH - chartRows*3 - logLines - eventLines - 7) / chartRows
+	// Total = 4 + chartRows*(chartH+3) + (logLines+3) + eventLines + 1
+	//       = chartRows*chartH + chartRows*3 + logLines + eventLines + 8
+	// Solve: chartH = (termH - chartRows*3 - logLines - eventLines - 8) / chartRows
 	evtLines := 0
 	if len(pendingEventLines) > 0 {
 		evtLines = pendingEventLines[0]
 	}
-	overhead := chartRows*3 + logLines + evtLines + 7
+	overhead := chartRows*3 + logLines + evtLines + 8
 	chartH := (termH - overhead) / chartRows
 	if chartH < 3 {
 		chartH = 3
@@ -1194,6 +1266,16 @@ func (m *Model) chartByIndex(i int) *timeserieslinechart.Model {
 		return &m.chartBatcherData
 	case 6:
 		return &m.chartDeposits
+	case 7:
+		return &m.chartDerivHealth
+	case 8:
+		return &m.chartBatcherPipeline
+	case 9:
+		return &m.chartL1FeePressure
+	case 10:
+		return &m.chartProcessHealth
+	case 11:
+		return &m.chartProposerSeqNum
 	default:
 		return &m.chartTPS
 	}
@@ -1239,6 +1321,11 @@ func (m *Model) refreshCharts() {
 	m.chartBatcherPostCost.Resize(cw, ch)
 	m.chartBatcherData.Resize(cw, ch)
 	m.chartDeposits.Resize(cw, ch)
+	m.chartDerivHealth.Resize(cw, ch)
+	m.chartBatcherPipeline.Resize(cw, ch)
+	m.chartL1FeePressure.Resize(cw, ch)
+	m.chartProcessHealth.Resize(cw, ch)
+	m.chartProposerSeqNum.Resize(cw, ch)
 
 	// On the first tick with data, auto-widen the time window so historical
 	// data (from CSV or chain backfill) is immediately visible.
@@ -1275,6 +1362,45 @@ func (m *Model) refreshCharts() {
 		})
 	}
 
+	// Derivation health (multi-dataset: errors + resets)
+	m.chartDerivHealth.ClearAllData()
+	for _, tv := range snap.DerivationErrors {
+		m.chartDerivHealth.PushDataSet("errors", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+	for _, tv := range snap.PipelineResets {
+		m.chartDerivHealth.PushDataSet("resets", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+
+	// Batcher pipeline (multi-dataset: blocks + bytes)
+	m.chartBatcherPipeline.ClearAllData()
+	for _, tv := range snap.BatcherPendingBlocks {
+		m.chartBatcherPipeline.PushDataSet("blocks", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+	for _, tv := range snap.BatcherPendingBytes {
+		m.chartBatcherPipeline.PushDataSet("bytes", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+
+	// L1 fee pressure (multi-dataset: base fee + gas bumps)
+	m.chartL1FeePressure.ClearAllData()
+	for _, tv := range snap.BatcherL1BaseFee {
+		m.chartL1FeePressure.PushDataSet("basefee", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+	for _, tv := range snap.BatcherGasBumps {
+		m.chartL1FeePressure.PushDataSet("bumps", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+
+	// Process health (multi-dataset: node heap + batcher heap)
+	m.chartProcessHealth.ClearAllData()
+	for _, tv := range snap.NodeHeapMB {
+		m.chartProcessHealth.PushDataSet("node_heap", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+	for _, tv := range snap.BatcherHeapMB {
+		m.chartProcessHealth.PushDataSet("batcher_heap", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+	}
+
+	// Proposer progress (single series)
+	m.replaceSeries(&m.chartProposerSeqNum, snap.ProposedSeqNum)
+
 	// Apply per-chart zoom (time window + Y-axis scaling).
 	// Pass the raw data series so Y range is computed from actual values,
 	// not the chart's internal state (which would cause a feedback loop).
@@ -1282,6 +1408,11 @@ func (m *Model) refreshCharts() {
 		snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
 		snap.BatcherPostCost, batcherData,
 		append(snap.Deposits, snap.Withdrawals...),
+		append(snap.DerivationErrors, snap.PipelineResets...),
+		append(snap.BatcherPendingBlocks, snap.BatcherPendingBytes...),
+		append(snap.BatcherL1BaseFee, snap.BatcherGasBumps...),
+		append(snap.NodeHeapMB, snap.BatcherHeapMB...),
+		snap.ProposedSeqNum,
 	}
 	for i := 0; i < numCharts; i++ {
 		m.applyChartZoom(m.chartByIndex(i), m.chartScales[i], dataSeries[i])
@@ -1454,10 +1585,13 @@ func (m Model) View() string {
 		batcherStr,
 	)
 
-	// Header line 3: costs, theoretical max TPS, compression
-	headerLine3 := renderCostLine(snap)
+	// Header line 3: process liveness + derivation state + L1 latency
+	headerLine3 := renderProcessStatus(snap)
 
-	header := headerLine1 + "\n" + headerLine2 + "\n" + headerLine3
+	// Header line 4: costs, theoretical max TPS, compression
+	headerLine4 := renderCostLine(snap)
+
+	header := headerLine1 + "\n" + headerLine2 + "\n" + headerLine3 + "\n" + headerLine4
 
 	// Render each chart panel with current value, avg, peak, and zoom indicator
 	renderPanel := func(chartIdx int, chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
@@ -1515,6 +1649,9 @@ func (m Model) View() string {
 		sum   SummarySnapshot
 		fmt0  string
 	}
+	// Empty summary for multi-dataset charts (summary not meaningful)
+	noSum := SummarySnapshot{}
+
 	specs := [numCharts]panelSpec{
 		{&m.chartTPS, labelTPS, snap.TPS, snap.SumTPS, "%.2f"},
 		{&m.chartL2TxCost, labelL2TxCost, snap.L2TxCost, snap.SumL2Cost, "%.8f"},
@@ -1522,13 +1659,21 @@ func (m Model) View() string {
 		{&m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"},
 		{&m.chartBatcherPostCost, labelBatcherPostCost, snap.BatcherPostCost, snap.SumBatcherPostCost, "%.8f"},
 		{&m.chartBatcherData, batcherDataLabel, batcherDataSeries, batcherDataSum, batcherDataFmt},
-		{}, // deposits handled specially
+		{}, // deposits handled specially (chart 6)
+		{&m.chartDerivHealth, labelDerivHealth, snap.DerivationErrors, noSum, "%.0f"},
+		{&m.chartBatcherPipeline, labelBatcherPipeline, snap.BatcherPendingBlocks, noSum, "%.0f"},
+		{&m.chartL1FeePressure, labelL1FeePressure, snap.BatcherL1BaseFee, noSum, "%.2f"},
+		{&m.chartProcessHealth, labelProcessHealth, snap.NodeHeapMB, noSum, "%.1f"},
+		{&m.chartProposerSeqNum, labelProposerSeqNum, snap.ProposedSeqNum, noSum, "%.0f"},
 	}
 
-	// Build visible regular (0-5) and deposits (6) panels.
+	// Build visible regular panels (all except chart 6 which is full-width).
 	var regularVisible []int
 	showDeposits := m.chartVisible[6]
-	for i := 0; i < 6; i++ {
+	for i := 0; i < numCharts; i++ {
+		if i == 6 {
+			continue // deposits is full-width, handled separately
+		}
 		if m.chartVisible[i] {
 			regularVisible = append(regularVisible, i)
 		}
@@ -2291,6 +2436,48 @@ func (m Model) renderLogOverlay(snap Snapshot) string {
 }
 
 // renderBatcherStatus returns a styled batcher status string for the header.
+// renderProcessStatus renders the header line showing process liveness, derivation
+// state, and L1 head latency sourced from Prometheus endpoints.
+func renderProcessStatus(snap Snapshot) string {
+	upStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))   // green
+	downStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")) // red
+	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+	fmtUp := func(name string, up bool) string {
+		if up {
+			return upStyle.Render(name + ":UP")
+		}
+		return downStyle.Render(name + ":DOWN")
+	}
+
+	var parts []string
+
+	// Only show process status when at least one Prometheus metric has been seen
+	anyProm := snap.NodeUp || snap.BatcherUp || snap.ProposerUp ||
+		len(snap.DerivationErrors) > 0 || len(snap.BatcherPendingBlocks) > 0 || len(snap.ProposedSeqNum) > 0
+	if anyProm {
+		parts = append(parts, fmtUp("node", snap.NodeUp))
+		parts = append(parts, fmtUp("batcher", snap.BatcherUp))
+		parts = append(parts, fmtUp("proposer", snap.ProposerUp))
+	}
+
+	if snap.DerivationIdle {
+		parts = append(parts, dimStyle.Render("derivation:idle"))
+	} else if len(snap.DerivationErrors) > 0 {
+		parts = append(parts, dimStyle.Render("derivation:active"))
+	}
+
+	if len(snap.L1HeadLatency) > 0 {
+		lat := snap.L1HeadLatency[len(snap.L1HeadLatency)-1].Value
+		parts = append(parts, dimStyle.Render(fmt.Sprintf("L1 lag:%.1fs", lat)))
+	}
+
+	if len(parts) == 0 {
+		return dimStyle.Render("Process status: (no Prometheus endpoints configured)")
+	}
+	return strings.Join(parts, "  ")
+}
+
 func renderBatcherStatus(snap Snapshot) string {
 	if snap.BatcherStaleness < 0 {
 		return batcherUnknownStyle.Render("Batcher: UNKNOWN (no posts detected)")

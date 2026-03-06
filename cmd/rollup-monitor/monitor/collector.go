@@ -1,12 +1,10 @@
 package monitor
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"net/http"
 	"sort"
 	"strconv"
 	"strings"
@@ -154,14 +152,24 @@ func (c *Collector) Run() {
 	l1Ticker := time.NewTicker(l1Interval)
 	defer l1Ticker.Stop()
 
+	// Prometheus metrics poll on L2 cadence (fast), pprof on 30s cadence (slow)
+	pprofInterval := 30 * time.Second
+	pprofTicker := time.NewTicker(pprofInterval)
+	defer pprofTicker.Stop()
+
 	for {
 		select {
 		case <-c.ctx.Done():
 			return
 		case <-l2Ticker.C:
 			c.pollL2()
+			c.pollNodeMetrics()
+			c.pollBatcherMetrics()
 		case <-l1Ticker.C:
 			c.pollL1()
+			c.pollProposerMetrics()
+		case <-pprofTicker.C:
+			c.pollPprof()
 		}
 	}
 }
@@ -774,54 +782,138 @@ func (c *Collector) pollTxPoolStatus() {
 	c.metrics.AddTxPoolStatus(time.Now(), float64(status.Pending), float64(status.Queued))
 }
 
-// pollBatcherMetrics scrapes the op-batcher Prometheus endpoint for compression ratio.
+// pollBatcherMetrics scrapes the op-batcher Prometheus endpoint for compression
+// ratio and additional pipeline health metrics.
 func (c *Collector) pollBatcherMetrics() {
 	if c.cfg.BatcherMetricsURL == "" {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(ctx, "GET", c.cfg.BatcherMetricsURL, nil)
+	result, err := ScrapePrometheus(c.ctx, c.cfg.BatcherMetricsURL)
 	if err != nil {
+		c.metrics.SetBatcherUp(false)
 		return
 	}
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
+	now := time.Now()
 
-	// Parse Prometheus text format for channel_compr_ratio_sum and _count.
-	// The batcher may use a namespace prefix like "op_batcher_default_" or
-	// "op_batcher_", so we match on the suffix.
-	var comprSum, comprCount float64
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.Contains(line, "channel_compr_ratio_sum") {
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				comprSum, _ = strconv.ParseFloat(parts[1], 64)
-			}
-		}
-		if strings.Contains(line, "channel_compr_ratio_count") && !strings.Contains(line, "bucket") {
-			parts := strings.Fields(line)
-			if len(parts) >= 2 {
-				comprCount, _ = strconv.ParseFloat(parts[1], 64)
-			}
-		}
+	// Process liveness
+	if up, ok := result.Get("_up"); ok {
+		c.metrics.SetBatcherUp(up == 1)
+	} else {
+		c.metrics.SetBatcherUp(true) // reachable = up
 	}
 
-	if comprCount > 0 {
+	// Compression ratio (backward-compatible with original behavior)
+	comprSum, hasSum := result.Get("channel_compr_ratio_sum")
+	comprCount, hasCount := result.Get("channel_compr_ratio_count")
+	if hasSum && hasCount && comprCount > 0 {
 		ratio := comprSum / comprCount
-		c.metrics.AddCompressionRatio(time.Now(), ratio)
+		c.metrics.AddCompressionRatio(now, ratio)
 	}
+
+	// Pipeline metrics
+	pendingBlocks, _ := result.Get("pending_blocks_count")
+	pendingBytes, _ := result.Get("pending_blocks_bytes_current")
+	channelTimeouts, _ := result.GetLabeled("channel_total", "stage", "timed_out")
+	txFailed, _ := result.GetLabeled("batcher_tx_total", "stage", "failed")
+	gasBumps, _ := result.Get("txmgr_tx_gas_bump")
+	baseFee, _ := result.Get("txmgr_basefee_wei")
+	balance, _ := result.Get("_balance")
+
+	c.metrics.RecordBatcherPipelineMetrics(now, pendingBlocks, pendingBytes, channelTimeouts, txFailed, gasBumps, baseFee, balance)
+}
+
+// pollNodeMetrics scrapes the op-node Prometheus endpoint for derivation and
+// sequencer health metrics.
+func (c *Collector) pollNodeMetrics() {
+	if c.cfg.NodeMetricsURL == "" {
+		return
+	}
+
+	result, err := ScrapePrometheus(c.ctx, c.cfg.NodeMetricsURL)
+	if err != nil {
+		c.metrics.SetNodeUp(false)
+		return
+	}
+
+	now := time.Now()
+
+	if up, ok := result.Get("_up"); ok {
+		c.metrics.SetNodeUp(up == 1)
+	} else {
+		c.metrics.SetNodeUp(true)
+	}
+
+	if idle, ok := result.Get("derivation_idle"); ok {
+		c.metrics.SetDerivationIdle(idle == 1)
+	}
+
+	derivErrs, _ := result.Get("derivation_errors_total")
+	pipelineResets, _ := result.Get("pipeline_resets_total")
+	seqErrs, _ := result.Get("sequencing_errors_total")
+	l1Latency, _ := result.GetLabeled("refs_latency", "layer", "l1", "type", "head")
+	unsafePayloads, _ := result.Get("unsafe_payloads_buffer_len")
+
+	// l1Latency is negative (seconds behind), take absolute value for display
+	if l1Latency < 0 {
+		l1Latency = -l1Latency
+	}
+
+	c.metrics.RecordNodeMetrics(now, derivErrs, pipelineResets, seqErrs, l1Latency, unsafePayloads)
+}
+
+// pollProposerMetrics scrapes the op-proposer Prometheus endpoint.
+func (c *Collector) pollProposerMetrics() {
+	if c.cfg.ProposerMetricsURL == "" {
+		return
+	}
+
+	result, err := ScrapePrometheus(c.ctx, c.cfg.ProposerMetricsURL)
+	if err != nil {
+		c.metrics.SetProposerUp(false)
+		return
+	}
+
+	now := time.Now()
+
+	if up, ok := result.Get("_up"); ok {
+		c.metrics.SetProposerUp(up == 1)
+	} else {
+		c.metrics.SetProposerUp(true)
+	}
+
+	seqNum, _ := result.Get("proposed_sequence_number")
+	balance, _ := result.Get("_balance")
+
+	c.metrics.RecordProposerMetrics(now, seqNum, balance)
+}
+
+// pollPprof fetches heap and goroutine counts from pprof endpoints.
+// Called on a slow cadence (every 30s) to avoid overhead.
+func (c *Collector) pollPprof() {
+	now := time.Now()
+	var nodeHeapMB, nodeGoroutines, batcherHeapMB, batcherGoroutines float64 = -1, -1, -1, -1
+
+	if c.cfg.NodePprofURL != "" {
+		if heap, err := ScrapePprofHeapInuse(c.ctx, c.cfg.NodePprofURL); err == nil {
+			nodeHeapMB = float64(heap) / (1024 * 1024)
+		}
+		if gr, err := ScrapePprofGoroutines(c.ctx, c.cfg.NodePprofURL); err == nil {
+			nodeGoroutines = float64(gr)
+		}
+	}
+
+	if c.cfg.BatcherPprofURL != "" {
+		if heap, err := ScrapePprofHeapInuse(c.ctx, c.cfg.BatcherPprofURL); err == nil {
+			batcherHeapMB = float64(heap) / (1024 * 1024)
+		}
+		if gr, err := ScrapePprofGoroutines(c.ctx, c.cfg.BatcherPprofURL); err == nil {
+			batcherGoroutines = float64(gr)
+		}
+	}
+
+	c.metrics.RecordPprofMetrics(now, nodeHeapMB, nodeGoroutines, batcherHeapMB, batcherGoroutines)
 }
 
 // queryTheoreticalMaxTPS queries the L2 block gas limit and computes theoretical max TPS.

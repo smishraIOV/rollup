@@ -72,6 +72,18 @@ workdir = ""
 # Default: "http://127.0.0.1:7300/metrics"
 # batcher_metrics_url = "http://127.0.0.1:7300/metrics"
 
+# Prometheus metrics endpoints for op-node and op-proposer.
+# Enables derivation health, proposer progress, and enhanced batcher pipeline
+# metrics in the live TUI and CSV output.
+# node_metrics_url = "http://127.0.0.1:7301/metrics"
+# proposer_metrics_url = "http://127.0.0.1:7302/metrics"
+
+# pprof endpoints for runtime profiling (heap memory, goroutine counts).
+# Polled on a slow cadence (every 30s) for the "Process Health" chart.
+# node_pprof_url = "http://127.0.0.1:6061"
+# batcher_pprof_url = "http://127.0.0.1:6063"
+# proposer_pprof_url = "http://127.0.0.1:6062"
+
 # ==============================================================================
 # Simulation: dynamic parameters that change during each experiment run
 # ==============================================================================

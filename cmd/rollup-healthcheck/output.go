@@ -247,6 +247,13 @@ func runOnce(ctx context.Context, cfg *HealthConfig, out io.Writer, overwrite bo
 		results = append(results, txResult)
 	}
 
+	// Phase 8: Prometheus-based health checks (process liveness, derivation, batcher pipeline, balances)
+	promResults := runPrometheusChecks(ctx, cfg)
+	for _, r := range promResults {
+		pr(r)
+	}
+	results = append(results, promResults...)
+
 	// Cleanup RPC connections
 	if l2rpc != nil {
 		l2rpc.client.Close()

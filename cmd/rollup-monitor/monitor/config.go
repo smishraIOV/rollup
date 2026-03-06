@@ -38,6 +38,15 @@ type MonitorConfig struct {
 	USDRIFTokenL2      string  `toml:"usdrif_token_l2"`
 	BridgeAmountUSDRIF string  `toml:"bridge_amount_usdrif"`
 	BatcherMetricsURL  string  `toml:"batcher_metrics_url"`
+
+	// Prometheus metrics endpoints for op-node and op-proposer
+	NodeMetricsURL     string `toml:"node_metrics_url"`
+	ProposerMetricsURL string `toml:"proposer_metrics_url"`
+
+	// pprof endpoints for runtime profiling (heap, goroutines)
+	NodePprofURL     string `toml:"node_pprof_url"`
+	BatcherPprofURL  string `toml:"batcher_pprof_url"`
+	ProposerPprofURL string `toml:"proposer_pprof_url"`
 }
 
 // ConfigFile is the full TOML file structure.
@@ -69,6 +78,11 @@ type Config struct {
 	USDRIFTokenL2      string // L2 USDRIF token address (hex)
 	BridgeAmountUSDRIF string // Amount of USDRIF for bridge operations (e.g. "0.001")
 	BatcherMetricsURL  string // Optional batcher Prometheus metrics URL for compression ratio
+	NodeMetricsURL     string // Optional op-node Prometheus metrics URL (e.g. http://127.0.0.1:7301/metrics)
+	ProposerMetricsURL string // Optional op-proposer Prometheus metrics URL (e.g. http://127.0.0.1:7302/metrics)
+	NodePprofURL       string // Optional op-node pprof base URL (e.g. http://127.0.0.1:6061)
+	BatcherPprofURL    string // Optional op-batcher pprof base URL (e.g. http://127.0.0.1:6063)
+	ProposerPprofURL   string // Optional op-proposer pprof base URL (e.g. http://127.0.0.1:6062)
 	ERC20TrafficToken  string // L2 ERC20 contract address for transfer traffic (hex)
 	ERC20TrafficRate   float64
 	ERC20TrafficValue  float64 // ERC20 transfer amount (in token units, e.g. 100)
@@ -149,6 +163,11 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 		USDRIFTokenL2:      file.Monitor.USDRIFTokenL2,
 		BridgeAmountUSDRIF: file.Monitor.BridgeAmountUSDRIF,
 		BatcherMetricsURL:  file.Monitor.BatcherMetricsURL,
+		NodeMetricsURL:     file.Monitor.NodeMetricsURL,
+		ProposerMetricsURL: file.Monitor.ProposerMetricsURL,
+		NodePprofURL:       file.Monitor.NodePprofURL,
+		BatcherPprofURL:    file.Monitor.BatcherPprofURL,
+		ProposerPprofURL:   file.Monitor.ProposerPprofURL,
 	}
 
 	// CLI flag overrides
@@ -368,6 +387,16 @@ func SaveConfigField(configPath, key, value string) error {
 		file.Monitor.BridgeAmountRBTC = value
 	case "batcher_metrics_url":
 		file.Monitor.BatcherMetricsURL = value
+	case "node_metrics_url":
+		file.Monitor.NodeMetricsURL = value
+	case "proposer_metrics_url":
+		file.Monitor.ProposerMetricsURL = value
+	case "node_pprof_url":
+		file.Monitor.NodePprofURL = value
+	case "batcher_pprof_url":
+		file.Monitor.BatcherPprofURL = value
+	case "proposer_pprof_url":
+		file.Monitor.ProposerPprofURL = value
 
 	default:
 		return fmt.Errorf("unknown config key: %s", key)
@@ -410,6 +439,16 @@ func (c *Config) SetConfigValue(key, value string) bool {
 		c.BridgeAmountRBTC = value
 	case "batcher_metrics_url":
 		c.BatcherMetricsURL = value
+	case "node_metrics_url":
+		c.NodeMetricsURL = value
+	case "proposer_metrics_url":
+		c.ProposerMetricsURL = value
+	case "node_pprof_url":
+		c.NodePprofURL = value
+	case "batcher_pprof_url":
+		c.BatcherPprofURL = value
+	case "proposer_pprof_url":
+		c.ProposerPprofURL = value
 	default:
 		return false
 	}
@@ -455,5 +494,15 @@ bridge_amount_usdrif = "0.001"
 # Batcher Prometheus metrics URL for compression ratio (leave empty to disable)
 # e.g. "http://127.0.0.1:7300/metrics"
 batcher_metrics_url = ""
+# op-node Prometheus metrics URL (leave empty to disable)
+# e.g. "http://127.0.0.1:7301/metrics"
+node_metrics_url = ""
+# op-proposer Prometheus metrics URL (leave empty to disable)
+# e.g. "http://127.0.0.1:7302/metrics"
+proposer_metrics_url = ""
+# pprof endpoints for runtime profiling (heap, goroutines). Leave empty to disable.
+# node_pprof_url = "http://127.0.0.1:6061"
+# batcher_pprof_url = "http://127.0.0.1:6063"
+# proposer_pprof_url = "http://127.0.0.1:6062"
 `
 }

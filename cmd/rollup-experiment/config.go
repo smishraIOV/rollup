@@ -92,6 +92,15 @@ type TargetConfig struct {
 	RollupNodeBin     string `toml:"rollup_node_bin"`
 	RollupNodeConfig  string `toml:"rollup_node_config"`
 	BatcherMetricsURL string `toml:"batcher_metrics_url"`
+
+	// Prometheus endpoints for op-node and op-proposer
+	NodeMetricsURL     string `toml:"node_metrics_url"`
+	ProposerMetricsURL string `toml:"proposer_metrics_url"`
+
+	// pprof endpoints for runtime profiling
+	NodePprofURL     string `toml:"node_pprof_url"`
+	BatcherPprofURL  string `toml:"batcher_pprof_url"`
+	ProposerPprofURL string `toml:"proposer_pprof_url"`
 }
 
 // ChainKnobs defines L2 chain-level parameters that can be swept.

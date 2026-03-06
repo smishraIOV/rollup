@@ -58,6 +58,11 @@ type HealthConfig struct {
 	SkipTxTest bool
 	Rollup     *monitor.RollupConfig
 	L1Addrs    monitor.L1Contracts
+
+	// Prometheus metrics endpoints (optional, enables process-level health checks)
+	NodeMetricsURL     string
+	BatcherMetricsURL  string
+	ProposerMetricsURL string
 }
 
 // rpcCheckResult holds connection details from a successful RPC check.
@@ -593,4 +598,159 @@ func weiToRBTC(wei *big.Int) float64 {
 	f.Quo(f, new(big.Float).SetFloat64(1e18))
 	r, _ := f.Float64()
 	return r
+}
+
+// --- Prometheus-based health checks ---
+
+// checkProcessLiveness scrapes a Prometheus /metrics endpoint and verifies the
+// process is up (responds + "up" gauge == 1).
+func checkProcessLiveness(ctx context.Context, name, metricsURL string) CheckResult {
+	checkName := fmt.Sprintf("%s process health", name)
+	if metricsURL == "" {
+		return CheckResult{Name: checkName, Status: StatusSkip, Message: "no metrics URL configured"}
+	}
+
+	result, err := monitor.ScrapePrometheus(ctx, metricsURL)
+	if err != nil {
+		return CheckResult{Name: checkName, Status: StatusFail, Message: fmt.Sprintf("unreachable: %v", err)}
+	}
+
+	if up, ok := result.Get("_up"); ok && up == 1 {
+		return CheckResult{Name: checkName, Status: StatusPass, Message: fmt.Sprintf("UP (%s)", metricsURL)}
+	} else if ok && up != 1 {
+		return CheckResult{Name: checkName, Status: StatusFail, Message: fmt.Sprintf("DOWN (up=%v)", up)}
+	}
+	// No "up" gauge but endpoint responded
+	return CheckResult{Name: checkName, Status: StatusPass, Message: fmt.Sprintf("reachable (%s)", metricsURL)}
+}
+
+// checkDerivationHealth scrapes op-node metrics for derivation error and pipeline
+// reset counters. Non-zero values are informational; very high counts warn.
+func checkDerivationHealth(ctx context.Context, cfg *HealthConfig) CheckResult {
+	name := "Derivation health"
+	if cfg.NodeMetricsURL == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no node metrics URL configured"}
+	}
+
+	result, err := monitor.ScrapePrometheus(ctx, cfg.NodeMetricsURL)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: fmt.Sprintf("scrape failed: %v", err)}
+	}
+
+	derivErrs, _ := result.Get("derivation_errors_total")
+	pipelineResets, _ := result.Get("pipeline_resets_total")
+	seqErrs, _ := result.Get("sequencing_errors_total")
+
+	msg := fmt.Sprintf("deriv_errors=%.0f, pipeline_resets=%.0f, seq_errors=%.0f", derivErrs, pipelineResets, seqErrs)
+
+	if derivErrs > 100 || seqErrs > 50 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg + " (high error counts)"}
+	}
+	return CheckResult{Name: name, Status: StatusPass, Message: msg}
+}
+
+// checkBatcherPipeline scrapes op-batcher metrics for channel timeouts, failed
+// transactions, and pending block backlog.
+func checkBatcherPipeline(ctx context.Context, cfg *HealthConfig) CheckResult {
+	name := "Batcher pipeline health"
+	if cfg.BatcherMetricsURL == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no batcher metrics URL configured"}
+	}
+
+	result, err := monitor.ScrapePrometheus(ctx, cfg.BatcherMetricsURL)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: fmt.Sprintf("scrape failed: %v", err)}
+	}
+
+	channelTimeouts, _ := result.GetLabeled("channel_total", "stage", "timed_out")
+	txFailed, _ := result.GetLabeled("batcher_tx_total", "stage", "failed")
+	pendingBlocks, _ := result.Get("pending_blocks_count")
+
+	msg := fmt.Sprintf("channel_timeouts=%.0f, tx_failed=%.0f, pending_blocks=%.0f", channelTimeouts, txFailed, pendingBlocks)
+
+	if txFailed > 10 {
+		return CheckResult{Name: name, Status: StatusFail, Message: msg + " (many failed submissions)"}
+	}
+	if channelTimeouts > 5 || txFailed > 0 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg}
+	}
+	return CheckResult{Name: name, Status: StatusPass, Message: msg}
+}
+
+// checkPrometheusBalance scrapes a component's Prometheus endpoint for its
+// balance gauge and checks if it's adequate.
+func checkPrometheusBalance(ctx context.Context, componentName, metricsURL string) CheckResult {
+	name := fmt.Sprintf("%s balance (Prometheus)", componentName)
+	if metricsURL == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no metrics URL configured"}
+	}
+
+	result, err := monitor.ScrapePrometheus(ctx, metricsURL)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: fmt.Sprintf("scrape failed: %v", err)}
+	}
+
+	balance, ok := result.Get("_balance")
+	if !ok {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "balance metric not found"}
+	}
+
+	msg := fmt.Sprintf("%.6f RBTC", balance)
+	if balance == 0 {
+		return CheckResult{Name: name, Status: StatusFail, Message: msg + " (empty)"}
+	}
+	if balance < 0.01 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg + " (low)"}
+	}
+	return CheckResult{Name: name, Status: StatusPass, Message: msg}
+}
+
+// checkProposerProgress scrapes op-proposer metrics for the proposed sequence
+// number and verifies it's a reasonable value (> 0).
+func checkProposerProgress(ctx context.Context, cfg *HealthConfig) CheckResult {
+	name := "Proposer progress"
+	if cfg.ProposerMetricsURL == "" {
+		return CheckResult{Name: name, Status: StatusSkip, Message: "no proposer metrics URL configured"}
+	}
+
+	result, err := monitor.ScrapePrometheus(ctx, cfg.ProposerMetricsURL)
+	if err != nil {
+		return CheckResult{Name: name, Status: StatusSkip, Message: fmt.Sprintf("scrape failed: %v", err)}
+	}
+
+	seqNum, ok := result.Get("proposed_sequence_number")
+	if !ok {
+		return CheckResult{Name: name, Status: StatusWarn, Message: "proposed_sequence_number metric not found"}
+	}
+
+	msg := fmt.Sprintf("proposed_sequence_number=%.0f", seqNum)
+	if seqNum == 0 {
+		return CheckResult{Name: name, Status: StatusWarn, Message: msg + " (no proposals yet)"}
+	}
+	return CheckResult{Name: name, Status: StatusPass, Message: msg}
+}
+
+// runPrometheusChecks runs all Prometheus-based health checks and returns results.
+func runPrometheusChecks(ctx context.Context, cfg *HealthConfig) []CheckResult {
+	var results []CheckResult
+
+	// Process liveness
+	results = append(results, checkProcessLiveness(ctx, "op-node", cfg.NodeMetricsURL))
+	results = append(results, checkProcessLiveness(ctx, "op-batcher", cfg.BatcherMetricsURL))
+	results = append(results, checkProcessLiveness(ctx, "op-proposer", cfg.ProposerMetricsURL))
+
+	// Derivation health
+	results = append(results, checkDerivationHealth(ctx, cfg))
+
+	// Batcher pipeline health
+	results = append(results, checkBatcherPipeline(ctx, cfg))
+
+	// Balance checks via Prometheus
+	results = append(results, checkPrometheusBalance(ctx, "Batcher", cfg.BatcherMetricsURL))
+	results = append(results, checkPrometheusBalance(ctx, "Proposer", cfg.ProposerMetricsURL))
+
+	// Proposer progress
+	results = append(results, checkProposerProgress(ctx, cfg))
+
+	return results
 }
