@@ -518,8 +518,18 @@ func sampleToMetricMap(s ExperimentSample) map[string]float64 {
 		"total_withdrawals":       float64(s.Measurements.TotalWithdrawals),
 		"unsafe_l2":               float64(s.Measurements.UnsafeL2),
 		"safe_l2":                 float64(s.Measurements.SafeL2),
-		"txpool_pending":          float64(s.Measurements.TxPoolPending),
-		"txpool_queued":           float64(s.Measurements.TxPoolQueued),
+		"txpool_pending":            float64(s.Measurements.TxPoolPending),
+		"txpool_queued":             float64(s.Measurements.TxPoolQueued),
+		"batcher_pending_blocks":    s.Measurements.BatcherPendingBlocks,
+		"batcher_pending_bytes":     s.Measurements.BatcherPendingBytes,
+		"batcher_l1_basefee_gwei":   s.Measurements.BatcherL1BaseFeeGwei,
+		"batcher_balance_rbtc":      s.Measurements.BatcherBalanceRBTC,
+		"batcher_channel_timeouts":  s.Measurements.BatcherChannelTimeouts,
+		"batcher_tx_failed":         s.Measurements.BatcherTxFailed,
+		"batcher_gas_bumps":         s.Measurements.BatcherGasBumps,
+		"total_batcher_posts":       float64(s.Measurements.TotalBatcherPosts),
+		"total_batcher_blocks":      float64(s.Measurements.TotalBatcherBlocks),
+		"total_batcher_cost_rbtc":   s.Measurements.TotalBatcherCostRBTC,
 	}
 }
 
@@ -590,6 +600,28 @@ var analysisPanels = []chartPanel{
 			}
 			return s.SumBatcherDataSize
 		},
+	},
+	{key: "batcher_data_size", label: "Batcher Data Size", unit: "B", format: "%.0f",
+		formula:     "bytes = len(batcherTx.data)",
+		description: "Raw calldata size of each batcher transaction posted to the\nbatch inbox on L1, in bytes.",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue { return s.BatcherDataSize },
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherDataSize },
+	},
+	{key: "batcher_pipeline", label: "Batcher Pipeline", unit: "", format: "%.0f",
+		formula:     "blocks = pending_blocks_count\nbytes  = pending_blocks_bytes_current",
+		description: "Number of L2 blocks and bytes waiting in the batcher pipeline\nto be posted to L1. Sourced from op-batcher Prometheus metrics.",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
+			return append(s.BatcherPendingBlocks, s.BatcherPendingBytes...)
+		},
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return monitor.SummarySnapshot{} },
+	},
+	{key: "l1_fee_pressure", label: "L1 Fee Pressure", unit: "gwei", format: "%.2f",
+		formula:     "basefee = txmgr_basefee_wei / 1e9\nbumps   = txmgr_tx_gas_bump",
+		description: "L1 base fee in gwei and cumulative gas bump count from the\nbatcher transaction manager. High bumps indicate fee volatility.",
+		extractFn: func(s monitor.Snapshot) []monitor.TimeValue {
+			return append(s.BatcherL1BaseFee, s.BatcherGasBumps...)
+		},
+		summaryFn: func(s monitor.Snapshot) monitor.SummarySnapshot { return monitor.SummarySnapshot{} },
 	},
 	{key: "deposits_withdrawals", label: "Deposits & Withdrawals", unit: "", format: "%.0f",
 		formula:     "deposits  = depositTxCount − 1\nwithdrawals = count(txs to L2ToL1MessagePasser)",
@@ -1065,6 +1097,42 @@ func (m *AnalysisModel) refreshCharts() {
 					})
 				}
 			}
+		} else if panel.key == "batcher_pipeline" {
+			for _, id := range runIDs {
+				snap := snapshots[id]
+				blkLabel := fmt.Sprintf("Run %d Blk", id)
+				bytLabel := fmt.Sprintf("Run %d Byt", id)
+				m.charts[panelIdx].SetDataSetStyle(blkLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("75")))
+				m.charts[panelIdx].SetDataSetStyle(bytLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("215")))
+				for _, tv := range snap.BatcherPendingBlocks {
+					m.charts[panelIdx].PushDataSet(blkLabel, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+				for _, tv := range snap.BatcherPendingBytes {
+					m.charts[panelIdx].PushDataSet(bytLabel, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+			}
+		} else if panel.key == "l1_fee_pressure" {
+			for _, id := range runIDs {
+				snap := snapshots[id]
+				feeLabel := fmt.Sprintf("Run %d Fee", id)
+				bmpLabel := fmt.Sprintf("Run %d Bmp", id)
+				m.charts[panelIdx].SetDataSetStyle(feeLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("220")))
+				m.charts[panelIdx].SetDataSetStyle(bmpLabel, lipgloss.NewStyle().Foreground(lipgloss.Color("196")))
+				for _, tv := range snap.BatcherL1BaseFee {
+					m.charts[panelIdx].PushDataSet(feeLabel, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+				for _, tv := range snap.BatcherGasBumps {
+					m.charts[panelIdx].PushDataSet(bmpLabel, timeserieslinechart.TimePoint{
+						Time: tv.Time, Value: tv.Value,
+					})
+				}
+			}
 		} else {
 			for _, id := range runIDs {
 				snap := snapshots[id]
@@ -1089,10 +1157,17 @@ func (m *AnalysisModel) refreshCharts() {
 		var allData []monitor.TimeValue
 		for _, id := range runIDs {
 			snap := snapshots[id]
-			if panel.key == "deposits_withdrawals" {
+			switch panel.key {
+			case "deposits_withdrawals":
 				allData = append(allData, snap.Deposits...)
 				allData = append(allData, snap.Withdrawals...)
-			} else {
+			case "batcher_pipeline":
+				allData = append(allData, snap.BatcherPendingBlocks...)
+				allData = append(allData, snap.BatcherPendingBytes...)
+			case "l1_fee_pressure":
+				allData = append(allData, snap.BatcherL1BaseFee...)
+				allData = append(allData, snap.BatcherGasBumps...)
+			default:
 				allData = append(allData, panel.extractFn(snap)...)
 			}
 		}
@@ -1110,6 +1185,8 @@ func (m *AnalysisModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, ru
 			snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
 			snap.BatcherPostCost, snap.BatcherDataSize, snap.CompressionRatio,
 			snap.Deposits, snap.Withdrawals,
+			snap.BatcherPendingBlocks, snap.BatcherPendingBytes,
+			snap.BatcherL1BaseFee, snap.BatcherGasBumps,
 		}
 		for _, series := range allSeries {
 			if len(series) == 0 {

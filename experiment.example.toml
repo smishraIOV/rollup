@@ -120,6 +120,12 @@ only_monologues = false
 # finer-grained curves but larger CSV files.
 sample_interval = "1s"
 
+# After the experiment finishes, sweep remaining RBTC (and ERC20) balances
+# from derived traffic accounts back to the master account. Set to false to
+# leave funds in derived accounts (useful for debugging or re-running).
+# Default: true
+# drain_on_exit = true
+
 # --- Simple L2 transactions ---
 [simulation.simple_tx]
 # Transaction rate in tx/s. This is the primary traffic driver.
@@ -378,9 +384,12 @@ enable_all = true
 #   "txs_per_block"         — Number of transactions per L2 block
 #   "batcher_post_cost"     — Cost of batcher L1 posts in RBTC
 #   "compression_ratio"     — Batcher channel compression ratio
+#   "batcher_data_size"     — Raw calldata size per batcher L1 post (bytes)
+#   "batcher_pipeline"      — Batcher pending blocks and bytes (multi-series)
+#   "l1_fee_pressure"       — L1 base fee (gwei) and gas bumps (multi-series)
 #   "deposits_withdrawals"  — Deposit and withdrawal counts (full-width)
 #
-# Default: all panels.
+# Default: all panels except batcher_data_size, batcher_pipeline, l1_fee_pressure.
 # panels = ["tps", "l2_tx_cost", "l2_tx_speed", "txs_per_block", "batcher_post_cost", "compression_ratio", "deposits_withdrawals"]
 
 # Show the action log panel below the charts.

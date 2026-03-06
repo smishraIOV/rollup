@@ -53,8 +53,18 @@ type SampleMeasurements struct {
 	BatcherPostCostRBTC  float64
 	BatcherDataSizeBytes uint64
 	CompressionRatio     float64
-	TxPoolPending        uint64
-	TxPoolQueued         uint64
+	TxPoolPending          uint64
+	TxPoolQueued           uint64
+	BatcherPendingBlocks   float64
+	BatcherPendingBytes    float64
+	BatcherL1BaseFeeGwei   float64
+	BatcherBalanceRBTC     float64
+	BatcherChannelTimeouts float64
+	BatcherTxFailed        float64
+	BatcherGasBumps        float64
+	TotalBatcherPosts      uint64
+	TotalBatcherBlocks     uint64
+	TotalBatcherCostRBTC   float64
 }
 
 // DerivedMetrics holds values computed from cumulative measurements.
@@ -129,6 +139,16 @@ func ExperimentSampleCSVHeader() []string {
 		"compression_ratio",
 		"txpool_pending",
 		"txpool_queued",
+		"batcher_pending_blocks",
+		"batcher_pending_bytes",
+		"batcher_l1_basefee_gwei",
+		"batcher_balance_rbtc",
+		"batcher_channel_timeouts",
+		"batcher_tx_failed",
+		"batcher_gas_bumps",
+		"total_batcher_posts",
+		"total_batcher_blocks",
+		"total_batcher_cost_rbtc",
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
@@ -189,6 +209,16 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.4f", s.Measurements.CompressionRatio),
 		fmt.Sprintf("%.0f", float64(s.Measurements.TxPoolPending)),
 		fmt.Sprintf("%.0f", float64(s.Measurements.TxPoolQueued)),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherPendingBlocks),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherPendingBytes),
+		fmt.Sprintf("%.4f", s.Measurements.BatcherL1BaseFeeGwei),
+		fmt.Sprintf("%.12f", s.Measurements.BatcherBalanceRBTC),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherChannelTimeouts),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherTxFailed),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherGasBumps),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TotalBatcherPosts)),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TotalBatcherBlocks)),
+		fmt.Sprintf("%.12f", s.Measurements.TotalBatcherCostRBTC),
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
@@ -226,8 +256,18 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		BatcherPostCostRBTC:  mv["batcher_post_cost_rbtc"],
 		BatcherDataSizeBytes: uint64(mv["batcher_data_size_bytes"]),
 		CompressionRatio:     mv["compression_ratio"],
-		TxPoolPending:        uint64(mv["txpool_pending"]),
-		TxPoolQueued:         uint64(mv["txpool_queued"]),
+		TxPoolPending:          uint64(mv["txpool_pending"]),
+		TxPoolQueued:           uint64(mv["txpool_queued"]),
+		BatcherPendingBlocks:   mv["batcher_pending_blocks"],
+		BatcherPendingBytes:    mv["batcher_pending_bytes"],
+		BatcherL1BaseFeeGwei:   mv["batcher_l1_basefee_gwei"],
+		BatcherBalanceRBTC:     mv["batcher_balance_rbtc"],
+		BatcherChannelTimeouts: mv["batcher_channel_timeouts"],
+		BatcherTxFailed:        mv["batcher_tx_failed"],
+		BatcherGasBumps:        mv["batcher_gas_bumps"],
+		TotalBatcherPosts:      uint64(mv["total_batcher_posts"]),
+		TotalBatcherBlocks:     uint64(mv["total_batcher_blocks"]),
+		TotalBatcherCostRBTC:   mv["total_batcher_cost_rbtc"],
 	}
 }
 
@@ -310,8 +350,18 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		BatcherPostCostRBTC:  getFloat("batcher_post_cost_rbtc"),
 		BatcherDataSizeBytes: uint64(getFloat("batcher_data_size_bytes")),
 		CompressionRatio:     getFloat("compression_ratio"),
-		TxPoolPending:        uint64(getFloat("txpool_pending")),
-		TxPoolQueued:         uint64(getFloat("txpool_queued")),
+		TxPoolPending:          uint64(getFloat("txpool_pending")),
+		TxPoolQueued:           uint64(getFloat("txpool_queued")),
+		BatcherPendingBlocks:   getFloat("batcher_pending_blocks"),
+		BatcherPendingBytes:    getFloat("batcher_pending_bytes"),
+		BatcherL1BaseFeeGwei:   getFloat("batcher_l1_basefee_gwei"),
+		BatcherBalanceRBTC:     getFloat("batcher_balance_rbtc"),
+		BatcherChannelTimeouts: getFloat("batcher_channel_timeouts"),
+		BatcherTxFailed:        getFloat("batcher_tx_failed"),
+		BatcherGasBumps:        getFloat("batcher_gas_bumps"),
+		TotalBatcherPosts:      getUint("total_batcher_posts"),
+		TotalBatcherBlocks:     getUint("total_batcher_blocks"),
+		TotalBatcherCostRBTC:   getFloat("total_batcher_cost_rbtc"),
 	}
 
 	s.Derived = DerivedMetrics{
@@ -375,6 +425,26 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return float64(s.Measurements.TxPoolPending)
 	case "txpool_queued":
 		return float64(s.Measurements.TxPoolQueued)
+	case "batcher_pending_blocks":
+		return s.Measurements.BatcherPendingBlocks
+	case "batcher_pending_bytes":
+		return s.Measurements.BatcherPendingBytes
+	case "batcher_l1_basefee_gwei":
+		return s.Measurements.BatcherL1BaseFeeGwei
+	case "batcher_balance_rbtc":
+		return s.Measurements.BatcherBalanceRBTC
+	case "batcher_channel_timeouts":
+		return s.Measurements.BatcherChannelTimeouts
+	case "batcher_tx_failed":
+		return s.Measurements.BatcherTxFailed
+	case "batcher_gas_bumps":
+		return s.Measurements.BatcherGasBumps
+	case "total_batcher_posts":
+		return float64(s.Measurements.TotalBatcherPosts)
+	case "total_batcher_blocks":
+		return float64(s.Measurements.TotalBatcherBlocks)
+	case "total_batcher_cost_rbtc":
+		return s.Measurements.TotalBatcherCostRBTC
 	case "l2_block":
 		return float64(s.Measurements.L2Block)
 	case "l1_block":

@@ -74,6 +74,33 @@ The experiment is configured via a TOML file that defines:
 			},
 		},
 		Action: runExperiment,
+		Commands: []*cli.Command{
+			{
+				Name:  "drain",
+				Usage: "Sweep remaining balances from derived traffic accounts back to the master",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:     "config",
+						Aliases:  []string{"c"},
+						Usage:    "Path to experiment TOML config file",
+						Required: true,
+						EnvVars:  []string{"EXPERIMENT_CONFIG"},
+					},
+					&cli.IntFlag{
+						Name:    "accounts",
+						Aliases: []string{"n"},
+						Usage:   "Number of derived accounts to drain (overrides TOML simulation.accounts)",
+					},
+					&cli.StringFlag{
+						Name:    "log-level",
+						Usage:   "Log level: debug, info, warn, error",
+						Value:   "info",
+						EnvVars: []string{"LOG_LEVEL"},
+					},
+				},
+				Action: runDrain,
+			},
+		},
 	}
 
 	if err := app.Run(os.Args); err != nil {
@@ -258,7 +285,7 @@ func runExperiment(cliCtx *cli.Context) error {
 	var gasChanger *GasLimitChanger
 	var currentGasLimit uint64
 	if hasGasLimitSweep {
-		gc, err := NewGasLimitChanger(logger, cfg.Target)
+		gc, err := NewGasLimitChanger(logger, cfg.Target, rollupNodeConfig)
 		if err != nil {
 			return fmt.Errorf("init gas limit changer: %w", err)
 		}
@@ -301,12 +328,20 @@ func runExperiment(cliCtx *cli.Context) error {
 		logger.Info("Live analysis TUI started")
 	}
 
+	// Scan output dir for existing CSVs to support incremental runs.
+	// When the user re-runs into the same directory, new run IDs continue
+	// past the highest existing one so previous data is preserved.
+	existingMaxRunID := MaxRunIDInDir(outputDir)
+	if existingMaxRunID > 0 {
+		logger.Info("Found existing experiment data in output dir", "max_run_id", existingMaxRunID)
+	}
+
 	// Run experiments
 	var results []*RunResult
 	var lastBlockTime uint64
 	lastGasLimit := currentGasLimit
 	for i, batcherCfg := range batcherRuns {
-		runID := i + 1
+		runID := existingMaxRunID + i + 1
 		logger.Info("=== Starting experiment run ===",
 			"run", runID,
 			"total_runs", len(batcherRuns),
@@ -413,18 +448,46 @@ generateReport:
 		close(sampleCh)
 	}
 
-	// Generate report
-	if len(results) > 0 {
+	// Drain derived accounts back to master.
+	if simCfg.DrainOnExit && cfg.Target.PrivateKey != "" && simCfg.Accounts > 1 {
+		drainCtx, drainCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		drainResult, drainErr := drainDerivedAccounts(drainCtx, logger, DrainConfig{
+			L2RPC:          cfg.Target.L2RPC,
+			PrivateKeyHex:  cfg.Target.PrivateKey,
+			NumAccounts:    simCfg.Accounts,
+			ERC20TokenAddr: simCfg.ERC20ContractL2,
+		})
+		drainCancel()
+		if drainErr != nil {
+			logger.Warn("Failed to drain derived accounts", "err", drainErr)
+		} else {
+			logger.Info("Derived accounts drained",
+				"rbtc_recovered", weiToRBTCFloat(drainResult.RBTCRecovered),
+				"erc20_recovered", drainResult.ERC20Recovered,
+				"drained", drainResult.AccountsDrained,
+				"skipped", drainResult.AccountsSkipped,
+			)
+		}
+	}
+
+	// Generate report from ALL CSVs in the output dir (current + previous runs).
+	// This allows incremental manual sweeps: each invocation adds a run and the
+	// report always reflects the full set.
+	allResults, err := CollectRunResults(outputDir)
+	if err != nil {
+		logger.Error("Failed to collect run results from CSVs", "err", err)
+	}
+	if len(allResults) > 0 {
 		reportPath := filepath.Join(outputDir, "report.md")
-		if err := GenerateReport(results, reportPath); err != nil {
+		if err := GenerateReport(allResults, reportPath); err != nil {
 			logger.Error("Failed to generate report", "err", err)
 		} else {
-			logger.Info("Report generated", "path", reportPath)
+			logger.Info("Report generated", "path", reportPath, "runs", len(allResults))
 		}
 
 		// Generate combined CSV
 		combinedPath := filepath.Join(outputDir, "combined.csv")
-		if err := CombineCSVs(results, combinedPath); err != nil {
+		if err := CombineCSVs(allResults, combinedPath); err != nil {
 			logger.Error("Failed to combine CSVs", "err", err)
 		} else {
 			logger.Info("Combined CSV generated", "path", combinedPath)
@@ -440,8 +503,67 @@ generateReport:
 	}
 
 	logger.Info("Experiment complete",
-		"total_runs", len(results),
+		"new_runs", len(results),
+		"total_runs", len(allResults),
 		"output", absOutput,
+	)
+	return nil
+}
+
+func runDrain(cliCtx *cli.Context) error {
+	logLevel := slog.LevelInfo
+	switch cliCtx.String("log-level") {
+	case "debug":
+		logLevel = slog.LevelDebug
+	case "warn":
+		logLevel = slog.LevelWarn
+	case "error":
+		logLevel = slog.LevelError
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+
+	configPath := cliCtx.String("config")
+	cfg, err := LoadExperimentConfig(configPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+
+	simCfg, err := ResolveSimulation(cfg.Simulation)
+	if err != nil {
+		return fmt.Errorf("resolve simulation: %w", err)
+	}
+
+	numAccounts := simCfg.Accounts
+	if cliCtx.IsSet("accounts") {
+		numAccounts = cliCtx.Int("accounts")
+	}
+
+	if cfg.Target.PrivateKey == "" {
+		return fmt.Errorf("target.private_key is required for drain")
+	}
+	if numAccounts <= 1 {
+		logger.Info("Nothing to drain (accounts <= 1)")
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	result, err := drainDerivedAccounts(ctx, logger, DrainConfig{
+		L2RPC:          cfg.Target.L2RPC,
+		PrivateKeyHex:  cfg.Target.PrivateKey,
+		NumAccounts:    numAccounts,
+		ERC20TokenAddr: simCfg.ERC20ContractL2,
+	})
+	if err != nil {
+		return fmt.Errorf("drain: %w", err)
+	}
+
+	logger.Info("Drain complete",
+		"rbtc_recovered_rbtc", weiToRBTCFloat(result.RBTCRecovered),
+		"erc20_recovered", result.ERC20Recovered,
+		"drained", result.AccountsDrained,
+		"skipped", result.AccountsSkipped,
 	)
 	return nil
 }

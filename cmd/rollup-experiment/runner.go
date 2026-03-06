@@ -152,6 +152,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if err != nil {
 		r.logger.Warn("Collector init failed, metrics will be limited", "err", err)
 	} else {
+		collector.BackfillL1(50) // ~25 min of RSK L1 history for batcher metrics
 		go collector.Run()
 	}
 

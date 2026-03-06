@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"os"
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -31,7 +33,13 @@ type GasLimitChanger struct {
 
 // NewGasLimitChanger creates a gas limit changer using the experiment's L1 RPC
 // and the SystemConfigProxy address from l1.json in the workdir.
-func NewGasLimitChanger(logger *slog.Logger, target TargetConfig) (*GasLimitChanger, error) {
+//
+// The SystemConfig.setGasLimit call requires the contract owner, which is the
+// address derived from master_private_key in the rollup-node config (set as
+// finalSystemOwner / systemConfigOwner during deployment). If rollupNodeConfig
+// is provided, master_private_key is read from it; otherwise the experiment's
+// target.private_key is used as a fallback.
+func NewGasLimitChanger(logger *slog.Logger, target TargetConfig, rollupNodeConfig string) (*GasLimitChanger, error) {
 	addrs, err := monitor.LoadL1Contracts(target.WorkDir)
 	if err != nil {
 		return nil, fmt.Errorf("load l1.json: %w", err)
@@ -42,8 +50,12 @@ func NewGasLimitChanger(logger *slog.Logger, target TargetConfig) (*GasLimitChan
 		return nil, fmt.Errorf("SystemConfigProxy not found in l1.json")
 	}
 
-	pk := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(target.PrivateKey), "0x"))
-	key, err := crypto.HexToECDSA(pk)
+	pkHex, err := resolveOwnerKey(target, rollupNodeConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	key, err := crypto.HexToECDSA(pkHex)
 	if err != nil {
 		return nil, fmt.Errorf("parse private key: %w", err)
 	}
@@ -59,6 +71,12 @@ func NewGasLimitChanger(logger *slog.Logger, target TargetConfig) (*GasLimitChan
 		return nil, fmt.Errorf("get L1 chain ID: %w", err)
 	}
 
+	addr := crypto.PubkeyToAddress(key.PublicKey)
+	logger.Info("Gas limit changer initialized",
+		"system_config", sysConfigAddr,
+		"owner", addr.Hex(),
+	)
+
 	return &GasLimitChanger{
 		logger:       logger,
 		l1RPC:        target.L1RPC,
@@ -66,6 +84,46 @@ func NewGasLimitChanger(logger *slog.Logger, target TargetConfig) (*GasLimitChan
 		privateKey:   key,
 		chainID:      chainID,
 	}, nil
+}
+
+// resolveOwnerKey returns the hex-encoded private key (without 0x prefix) for
+// the SystemConfig owner. It reads master_private_key from the rollup-node
+// config when available, falling back to the experiment's target.private_key.
+func resolveOwnerKey(target TargetConfig, rollupNodeConfig string) (string, error) {
+	if rollupNodeConfig != "" {
+		mk, err := readMasterKey(rollupNodeConfig)
+		if err == nil && mk != "" {
+			return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(mk), "0x")), nil
+		}
+	}
+
+	pk := target.PrivateKey
+	if pk == "" {
+		return "", fmt.Errorf("no private key available: set master_private_key in rollup-node config or target.private_key in experiment config")
+	}
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(pk), "0x")), nil
+}
+
+// rollupNodeKeyConfig is a minimal struct for extracting master_private_key
+// from a rollup-node TOML config.
+type rollupNodeKeyConfig struct {
+	MasterPrivateKey *string `toml:"master_private_key"`
+}
+
+// readMasterKey parses just the master_private_key from a rollup-node TOML.
+func readMasterKey(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read rollup-node config %s: %w", path, err)
+	}
+	var cfg rollupNodeKeyConfig
+	if err := toml.Unmarshal(data, &cfg); err != nil {
+		return "", fmt.Errorf("parse rollup-node config %s: %w", path, err)
+	}
+	if cfg.MasterPrivateKey == nil {
+		return "", nil
+	}
+	return *cfg.MasterPrivateKey, nil
 }
 
 // CurrentGasLimit queries the latest L2 block to determine the current gas limit.

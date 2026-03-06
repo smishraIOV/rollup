@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -299,4 +301,104 @@ func CombineCSVs(results []*RunResult, outputPath string) error {
 	}
 
 	return nil
+}
+
+// RunResultFromCSV reconstructs a RunResult from an experiment CSV file.
+// Knob values are taken from the first data row; final metrics from the last.
+func RunResultFromCSV(csvPath string, runID int) (*RunResult, error) {
+	f, err := os.Open(csvPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	reader := csv.NewReader(f)
+	reader.FieldsPerRecord = -1
+	records, err := reader.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("read CSV %s: %w", csvPath, err)
+	}
+	if len(records) < 2 {
+		return nil, fmt.Errorf("CSV %s has no data rows", csvPath)
+	}
+
+	header := records[0]
+	data := records[1:]
+
+	var firstSample, lastSample ExperimentSample
+	if err := firstSample.FromCSVRow(header, data[0]); err != nil {
+		return nil, fmt.Errorf("parse first row: %w", err)
+	}
+	if err := lastSample.FromCSVRow(header, data[len(data)-1]); err != nil {
+		return nil, fmt.Errorf("parse last row: %w", err)
+	}
+
+	finalMetricKeys := []string{
+		"tps", "normalized_tps", "l2_tx_cost_rbtc", "l2_tx_count",
+		"batcher_post_cost_rbtc", "batcher_data_size_bytes", "compression_ratio",
+		"total_l2_txs", "total_deposits", "total_withdrawals",
+		"safe_head_lag",
+	}
+	finalMetrics := make(map[string]float64, len(finalMetricKeys))
+	for _, key := range finalMetricKeys {
+		finalMetrics[key] = lastSample.MetricValue(key)
+	}
+
+	return &RunResult{
+		RunID: runID,
+		BatcherCfg: BatcherRunConfig{
+			MaxL1TxSize:           firstSample.Knobs.MaxL1TxSize,
+			MaxChannelDuration:    firstSample.Knobs.MaxChannelDuration,
+			MaxBlocksPerSpanBatch: firstSample.Knobs.MaxBlocksPerSpanBatch,
+			MaxPendingTx:          firstSample.Knobs.MaxPendingTx,
+			GasLimit:              firstSample.Knobs.GasLimit,
+			BlockTime:             firstSample.Knobs.BlockTime,
+		},
+		CSVPath:      csvPath,
+		RowCount:     len(data),
+		Duration:     time.Duration(lastSample.TSeconds * float64(time.Second)),
+		FinalMetrics: finalMetrics,
+	}, nil
+}
+
+// CollectRunResults scans a directory for experiment_run_*.csv files and
+// reconstructs a RunResult for each. Results are sorted by run ID.
+func CollectRunResults(dir string) ([]*RunResult, error) {
+	pattern := filepath.Join(dir, "experiment_run_*.csv")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("glob experiment CSVs: %w", err)
+	}
+	sort.Strings(matches)
+
+	var results []*RunResult
+	for _, csvPath := range matches {
+		runID, err := RunIDFromCSVPath(csvPath)
+		if err != nil {
+			continue
+		}
+		result, err := RunResultFromCSV(csvPath, runID)
+		if err != nil {
+			continue
+		}
+		results = append(results, result)
+	}
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].RunID < results[j].RunID
+	})
+	return results, nil
+}
+
+// MaxRunIDInDir returns the highest run ID found among experiment_run_*.csv
+// files in the given directory, or 0 if none exist.
+func MaxRunIDInDir(dir string) int {
+	pattern := filepath.Join(dir, "experiment_run_*.csv")
+	matches, _ := filepath.Glob(pattern)
+	maxID := 0
+	for _, m := range matches {
+		if id, err := RunIDFromCSVPath(m); err == nil && id > maxID {
+			maxID = id
+		}
+	}
+	return maxID
 }

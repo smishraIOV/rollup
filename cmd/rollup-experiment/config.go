@@ -143,6 +143,7 @@ type SimulationConfig struct {
 	Accounts       int          `toml:"accounts"`
 	OnlyMonologues bool         `toml:"only_monologues"`
 	SampleInterval string       `toml:"sample_interval"`
+	DrainOnExit    *bool        `toml:"drain_on_exit"`
 	SimpleTx       SimpleTxTOML `toml:"simple_tx"`
 	ERC20Tx        ERC20TxTOML  `toml:"erc20_tx"`
 	DepositRBTC    BridgeTxTOML `toml:"deposit_rbtc"`
@@ -625,6 +626,7 @@ type ResolvedSimConfig struct {
 	Accounts       int
 	OnlyMonologues bool
 	SampleInterval time.Duration
+	DrainOnExit    bool
 
 	TxRate             Curve
 	TxValue            Curve
@@ -706,11 +708,17 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 		erc20L2 = sim.WithdrawERC20.ERC20ContractL2
 	}
 
+	drainOnExit := true
+	if sim.DrainOnExit != nil {
+		drainOnExit = *sim.DrainOnExit
+	}
+
 	return &ResolvedSimConfig{
 		Length:             lengths,
 		Accounts:           sim.Accounts,
 		OnlyMonologues:     sim.OnlyMonologues,
 		SampleInterval:     sampleInterval,
+		DrainOnExit:        drainOnExit,
 		TxRate:             txRate,
 		TxValue:            txValue,
 		ERC20TxRate:        erc20TxRate,
