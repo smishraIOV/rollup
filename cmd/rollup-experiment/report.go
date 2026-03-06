@@ -92,10 +92,10 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 		}
 
 		fmt.Fprintf(w, "### Metrics Summary\n\n")
-		fmt.Fprintf(w, "| Metric | Min (non-zero) | Average (non-zero) | Peak | Samples |\n")
-		fmt.Fprintf(w, "|--------|----------------|--------------------|---------|---------|\n")
+		fmt.Fprintf(w, "| Metric | Min (non-zero) | Average (non-zero) | Peak | Peak At | Samples |\n")
+		fmt.Fprintf(w, "|--------|----------------|--------------------|---------|---------|---------|\n")
 		for _, m := range stats {
-			fmt.Fprintf(w, "| %s | %s | %s | %s | %d |\n", m.Name, m.MinStr, m.AvgStr, m.PeakStr, m.NonZeroCount)
+			fmt.Fprintf(w, "| %s | %s | %s | %s | %s | %d |\n", m.Name, m.MinStr, m.AvgStr, m.PeakStr, m.PeakAtStr, m.NonZeroCount)
 		}
 		fmt.Fprintf(w, "\n")
 	}
@@ -155,6 +155,8 @@ type metricStat struct {
 	Name         string
 	Peak         float64
 	PeakStr      string
+	PeakAtT      float64 // seconds into the run when peak occurred
+	PeakAtStr    string
 	Min          float64
 	MinStr       string
 	Sum          float64
@@ -214,6 +216,7 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 			s.Sum += v
 			if v > s.Peak {
 				s.Peak = v
+				s.PeakAtT = sample.TSeconds
 			}
 			if v != 0 {
 				s.NonZeroSum += v
@@ -230,6 +233,7 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 	for _, name := range metricsOfInterest {
 		s := stats[name]
 		s.PeakStr = formatMetricValue(name, s.Peak)
+		s.PeakAtStr = formatElapsedTime(s.PeakAtT)
 		if s.NonZeroCount > 0 {
 			s.AvgStr = formatMetricValue(name, s.NonZeroSum/float64(s.NonZeroCount))
 			s.MinStr = formatMetricValue(name, s.Min)
@@ -241,6 +245,17 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 	}
 
 	return result, nil
+}
+
+func formatElapsedTime(seconds float64) string {
+	totalSecs := int(seconds)
+	h := totalSecs / 3600
+	m := (totalSecs % 3600) / 60
+	s := totalSecs % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%d:%02d", m, s)
 }
 
 func formatMetricValue(name string, v float64) string {

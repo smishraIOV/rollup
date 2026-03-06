@@ -201,6 +201,11 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 	}
 
+	// Minimum number of L2 txs before computing amortized per-tx metrics.
+	// Prevents startup transient spikes when totalL2Txs is tiny but the
+	// batcher has already posted data or incurred cost.
+	const minTotalL2TxsForDerived = 50
+
 	// Data-per-tx tracking
 	var (
 		cumulBatcherDataBytes float64
@@ -405,7 +410,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			totalBatcherCost := mv["total_batcher_cost_rbtc"]
 			totalL2Txs := mv["total_l2_txs"]
 			amortizedL1Cost := float64(0)
-			if totalL2Txs > 0 && totalBatcherCost > 0 {
+			if totalL2Txs >= minTotalL2TxsForDerived && totalBatcherCost > 0 {
 				amortizedL1Cost = totalBatcherCost / totalL2Txs
 			}
 
@@ -421,22 +426,20 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			// Compute amortized compressed/raw data per L2 tx in KB
 			compressionRatio := mv["compression_ratio"]
 			var compressedPerTxKB, rawPerTxKB float64
-			if totalL2Txs > 0 && cumulBatcherDataBytes > 0 {
+			if totalL2Txs >= minTotalL2TxsForDerived && cumulBatcherDataBytes > 0 && compressionRatio > 0 {
 				compressedPerTxKB = (cumulBatcherDataBytes / totalL2Txs) / 1024.0
-				if compressionRatio > 0 {
-					rawPerTxKB = compressedPerTxKB / compressionRatio
-				}
+				rawPerTxKB = compressedPerTxKB / compressionRatio
 			}
 
 			// Compute normalized TPS (throughput efficiency ratio)
 			normalizedTPS := 0.0
-			if currentRate > 0 {
+			if currentRate >= 1.0 {
 				normalizedTPS = mv["tps"] / currentRate
 			}
 
 			// Compute data throughput: cumulative compressed bytes / elapsed wall time
 			dataThroughputBytesPerS := 0.0
-			if elapsedS := elapsed.Seconds(); elapsedS > 0 && cumulBatcherDataBytes > 0 {
+			if elapsedS := elapsed.Seconds(); elapsedS > 0 && cumulBatcherDataBytes > 0 && totalL2Txs >= minTotalL2TxsForDerived {
 				dataThroughputBytesPerS = cumulBatcherDataBytes / elapsedS
 			}
 
