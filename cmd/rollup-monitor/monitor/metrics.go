@@ -245,8 +245,9 @@ type MetricsStore struct {
 	SafeHeadLag      *RingBuffer // Blocks between unsafe and safe L2 head
 	BatcherPostCost  *RingBuffer // Cost of each batcher L1 post in RBTC
 	BatcherDataSize  *RingBuffer // Calldata size of each batcher L1 post in bytes
-	CompressionRatio *RingBuffer // Compression ratio from batcher metrics
-	TxPoolPending    *RingBuffer // L2 txpool pending (executable) transaction count
+	CompressionRatio      *RingBuffer // Compression ratio from batcher metrics (cumulative avg)
+	CompressionRatioDelta *RingBuffer // Per-channel delta compression ratio
+	TxPoolPending         *RingBuffer // L2 txpool pending (executable) transaction count
 	TxPoolQueued     *RingBuffer // L2 txpool queued (non-executable) transaction count
 
 	// --- Prometheus-sourced metrics ---
@@ -289,6 +290,8 @@ type MetricsStore struct {
 	prevSequencingErrors       float64
 	prevBatcherChannelTimeouts float64
 	prevBatcherTxFailed        float64
+	prevComprRatioSum          float64
+	prevComprRatioCount        float64
 
 	// Per-metric peak/average summaries
 	sumTPS              MetricSummary
@@ -401,8 +404,9 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		SafeHeadLag:      NewRingBuffer(historySize),
 		BatcherPostCost:  NewRingBuffer(historySize),
 		BatcherDataSize:  NewRingBuffer(historySize),
-		CompressionRatio: NewRingBuffer(historySize),
-		TxPoolPending:    NewRingBuffer(historySize),
+		CompressionRatio:      NewRingBuffer(historySize),
+		CompressionRatioDelta: NewRingBuffer(historySize),
+		TxPoolPending:         NewRingBuffer(historySize),
 		TxPoolQueued:     NewRingBuffer(historySize),
 
 		// Prometheus-sourced ring buffers
@@ -540,6 +544,12 @@ func (m *MetricsStore) LoadFromCSV(r io.Reader) (lastL2Block uint64, lastL1Block
 			if compressionRatio > 0 {
 				m.CompressionRatio.Add(TimeValue{Time: t, Value: compressionRatio})
 				m.sumCompressionRatio.record(compressionRatio, t, "csv-import")
+			}
+		}
+		if len(row) >= 25 {
+			compressionRatioDelta := parseFloat64(row[24])
+			if compressionRatioDelta > 0 {
+				m.CompressionRatioDelta.Add(TimeValue{Time: t, Value: compressionRatioDelta})
 			}
 		}
 
@@ -841,6 +851,24 @@ func (m *MetricsStore) AddCompressionRatio(t time.Time, ratio float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.CompressionRatio, &m.sumCompressionRatio, "Compression Ratio", t, ratio)
+}
+
+// AddCompressionRatioDelta computes the per-channel compression ratio from
+// cumulative Prometheus counters (channel_compr_ratio_sum / _count). On each
+// scrape it records delta_sum / delta_count, giving the average ratio of
+// channels produced since the previous scrape.
+func (m *MetricsStore) AddCompressionRatioDelta(t time.Time, sum, count float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.prevComprRatioCount > 0 {
+		dSum := sum - m.prevComprRatioSum
+		dCount := count - m.prevComprRatioCount
+		if dCount > 0 {
+			m.CompressionRatioDelta.Add(TimeValue{Time: t, Value: dSum / dCount})
+		}
+	}
+	m.prevComprRatioSum = sum
+	m.prevComprRatioCount = count
 }
 
 // AddTxPoolStatus records the current L2 txpool pending and queued counts.
@@ -1197,7 +1225,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,compression_ratio_delta,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -1237,6 +1265,10 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 	if last, ok := m.CompressionRatio.Last(); ok {
 		compressionRatio = last.Value
 	}
+	var compressionRatioDelta float64
+	if last, ok := m.CompressionRatioDelta.Last(); ok {
+		compressionRatioDelta = last.Value
+	}
 
 	// Prometheus-sourced metrics (new columns, 0 when not configured)
 	var derivErrs, pipeResets, seqErrs, l1Latency float64
@@ -1273,7 +1305,7 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		propBal = last.Value
 	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f\n",
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
@@ -1298,6 +1330,7 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		batcherPostCost,
 		batcherDataSize,
 		compressionRatio,
+		compressionRatioDelta,
 		derivErrs,
 		pipeResets,
 		seqErrs,
@@ -1350,8 +1383,9 @@ type Snapshot struct {
 	SafeHeadLag      []TimeValue
 	BatcherPostCost  []TimeValue
 	BatcherDataSize  []TimeValue
-	CompressionRatio []TimeValue
-	TxPoolPending    []TimeValue
+	CompressionRatio      []TimeValue
+	CompressionRatioDelta []TimeValue
+	TxPoolPending         []TimeValue
 	TxPoolQueued     []TimeValue
 
 	// Prometheus-sourced time series
@@ -1496,6 +1530,7 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["batcher_post_cost_rbtc"] = lastVal(m.BatcherPostCost)
 	vals["batcher_data_size_bytes"] = lastVal(m.BatcherDataSize)
 	vals["compression_ratio"] = lastVal(m.CompressionRatio)
+	vals["compression_ratio_delta"] = lastVal(m.CompressionRatioDelta)
 	vals["total_l2_txs"] = float64(m.TotalL2Txs)
 	vals["total_batcher_cost_rbtc"] = m.TotalBatcherCostRBTC
 	vals["total_batcher_posts"] = float64(m.TotalBatcherPosts)
@@ -1549,6 +1584,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		BatcherPostCost:                    m.BatcherPostCost.Entries(),
 		BatcherDataSize:                    m.BatcherDataSize.Entries(),
 		CompressionRatio:                   m.CompressionRatio.Entries(),
+		CompressionRatioDelta:              m.CompressionRatioDelta.Entries(),
 		TxPoolPending:                      m.TxPoolPending.Entries(),
 		TxPoolQueued:                       m.TxPoolQueued.Entries(),
 		DerivationErrors:                   m.DerivationErrors.Entries(),

@@ -333,7 +333,13 @@ func (ts *TrafficSimulator) loop() {
 
 	// --- Shared state ---
 
-	var sent, errCount atomic.Int64
+	var sent atomic.Int64
+	var errSign, errFunds, errGas, errSend atomic.Int64
+	totalErrs := func() int64 { return errSign.Load() + errFunds.Load() + errGas.Load() + errSend.Load() }
+	errSummary := func() string {
+		return fmt.Sprintf("errs=%d(sign=%d,funds=%d,gas=%d,send=%d)",
+			totalErrs(), errSign.Load(), errFunds.Load(), errGas.Load(), errSend.Load())
+	}
 
 	// Gas price protected by RWMutex: refresher writes, workers read.
 	var gasMu sync.RWMutex
@@ -387,18 +393,17 @@ func (ts *TrafficSimulator) loop() {
 		tx := types.NewTransaction(n, recipient, txVal, 21000, gp, nil)
 		signed, signErr := types.SignTx(tx, signer, acc.key)
 		if signErr != nil {
-			errCount.Add(1)
+			errSign.Add(1)
 			ts.metrics.AppendLog("[traffic] sign error: %v", signErr)
 			return
 		}
 
 		start := time.Now()
 		if sendErr := ts.l2.SendTransaction(ts.ctx, signed); sendErr != nil {
-			ec := errCount.Add(1)
-
 			// Detect depleted account: pause it so dispatcher skips it
 			// and the funder re-funds it.
 			if strings.Contains(sendErr.Error(), "insufficient funds") {
+				errFunds.Add(1)
 				acc.paused.Store(true)
 				// Re-sync nonce so we don't waste nonces while paused.
 				if freshNonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
@@ -412,6 +417,7 @@ func (ts *TrafficSimulator) loop() {
 			// Detect txpool-full / underpriced errors: auto-pause after threshold.
 			errMsg := sendErr.Error()
 			if strings.Contains(errMsg, "underpriced") || strings.Contains(errMsg, "txpool is full") {
+				errGas.Add(1)
 				uc := ts.consecutiveUnderpriced.Add(1)
 				if uc == 1 || uc%50 == 0 {
 					ts.metrics.AppendLog("[traffic] underpriced tx (acct=%s nonce=%d, consecutive=%d): %v",
@@ -424,6 +430,7 @@ func (ts *TrafficSimulator) loop() {
 				return
 			}
 
+			ec := errSend.Add(1)
 			if ec <= 3 || ec%50 == 0 {
 				ts.metrics.AppendLog("[traffic] send error (acct=%s nonce=%d): %v",
 					acc.addr.Hex()[:10], n, sendErr)
@@ -447,8 +454,8 @@ func (ts *TrafficSimulator) loop() {
 
 		s := sent.Add(1)
 		if s == 1 || s%100 == 0 {
-			ts.metrics.AppendLog("[traffic] sent=%d err=%d (acct=%s nonce=%d)",
-				s, errCount.Load(), acc.addr.Hex()[:10], n+1)
+			ts.metrics.AppendLog("[traffic] sent=%d %s (acct=%s nonce=%d)",
+				s, errSummary(), acc.addr.Hex()[:10], n+1)
 		}
 
 		// Guard receipt watchers with semaphore to prevent socket exhaustion.
@@ -530,7 +537,7 @@ func (ts *TrafficSimulator) loop() {
 		case <-ts.stopCh:
 			close(workCh)
 			wg.Wait()
-			ts.metrics.AppendLog("[traffic] stopped (sent=%d err=%d)", sent.Load(), errCount.Load())
+			ts.metrics.AppendLog("[traffic] stopped (sent=%d %s)", sent.Load(), errSummary())
 			return
 		case <-dispatchTicker.C:
 			ts.mu.Lock()

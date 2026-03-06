@@ -853,6 +853,7 @@ func (c *Collector) pollBatcherMetrics() {
 	if hasSum && hasCount && comprCount > 0 {
 		ratio := comprSum / comprCount
 		c.metrics.AddCompressionRatio(now, ratio)
+		c.metrics.AddCompressionRatioDelta(now, comprSum, comprCount)
 	}
 
 	// Pipeline metrics

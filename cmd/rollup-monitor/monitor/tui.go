@@ -182,8 +182,18 @@ const defaultTimeWindow = 5 * time.Minute
 
 // chartScale holds per-chart zoom state.
 type chartScale struct {
-	yZoom   float64       // 1.0 = auto; >1 = zoomed in (narrower Y range); <1 = zoomed out
-	timeWin time.Duration // visible time window
+	yZoom      float64       // 1.0 = auto; >1 = zoomed in (narrower Y range); <1 = zoomed out
+	timeWin    time.Duration // visible time window
+	normalized bool          // true = show each series as fraction of its own peak (0–1)
+}
+
+// isMultiDatasetChart returns true for chart indices that plot more than one data series.
+func isMultiDatasetChart(idx int) bool {
+	switch idx {
+	case 6, 7, 8, 9, 10:
+		return true
+	}
+	return false
 }
 
 // Styles
@@ -422,6 +432,19 @@ func adaptiveYFormatter(i int, v float64) string {
 func unitYFormatter(unit string) func(int, float64) string {
 	return func(i int, v float64) string {
 		return adaptiveYFormatter(i, v) + " " + unit
+	}
+}
+
+// normalizedYFormatter formats Y-axis labels as percentages (0–100%).
+func normalizedYFormatter(_ int, v float64) string {
+	pct := v * 100
+	switch {
+	case pct == 0:
+		return "0%"
+	case pct < 1:
+		return fmt.Sprintf("%.1f%%", pct)
+	default:
+		return fmt.Sprintf("%.0f%%", pct)
 	}
 }
 
@@ -793,6 +816,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case "f":
 			m.showFormula = true
+			return m, nil
+		case "a":
+			if isMultiDatasetChart(m.selectedChart) {
+				m.chartScales[m.selectedChart].normalized = !m.chartScales[m.selectedChart].normalized
+			}
 			return m, nil
 		case "l":
 			m.showLogOverlay = true
@@ -1348,55 +1376,62 @@ func (m *Model) refreshCharts() {
 	}
 	m.replaceSeries(&m.chartBatcherData, batcherData)
 
+	// Helper: push a slice of TimeValue into a named dataset.
+	pushDataSet := func(chart *timeserieslinechart.Model, name string, data []TimeValue) {
+		for _, tv := range data {
+			chart.PushDataSet(name, timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
+		}
+	}
+
+	// Deposits & Withdrawals (chart 6)
+	deposits, withdrawals := snap.Deposits, snap.Withdrawals
+	if m.chartScales[6].normalized {
+		deposits = normalizeTimeSeries(deposits)
+		withdrawals = normalizeTimeSeries(withdrawals)
+	}
 	m.chartDeposits.ClearAllData()
-	for _, tv := range snap.Deposits {
-		m.chartDeposits.PushDataSet("deposits", timeserieslinechart.TimePoint{
-			Time:  tv.Time,
-			Value: tv.Value,
-		})
-	}
-	for _, tv := range snap.Withdrawals {
-		m.chartDeposits.PushDataSet("withdrawals", timeserieslinechart.TimePoint{
-			Time:  tv.Time,
-			Value: tv.Value,
-		})
-	}
+	pushDataSet(&m.chartDeposits, "deposits", deposits)
+	pushDataSet(&m.chartDeposits, "withdrawals", withdrawals)
 
-	// Derivation health (multi-dataset: errors + resets)
+	// Derivation health (chart 7: errors + resets)
+	derivErrors, derivResets := snap.DerivationErrors, snap.PipelineResets
+	if m.chartScales[7].normalized {
+		derivErrors = normalizeTimeSeries(derivErrors)
+		derivResets = normalizeTimeSeries(derivResets)
+	}
 	m.chartDerivHealth.ClearAllData()
-	for _, tv := range snap.DerivationErrors {
-		m.chartDerivHealth.PushDataSet("errors", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
-	for _, tv := range snap.PipelineResets {
-		m.chartDerivHealth.PushDataSet("resets", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
+	pushDataSet(&m.chartDerivHealth, "errors", derivErrors)
+	pushDataSet(&m.chartDerivHealth, "resets", derivResets)
 
-	// Batcher pipeline (multi-dataset: blocks + bytes)
+	// Batcher pipeline (chart 8: blocks + bytes)
+	pendingBlocks, pendingBytes := snap.BatcherPendingBlocks, snap.BatcherPendingBytes
+	if m.chartScales[8].normalized {
+		pendingBlocks = normalizeTimeSeries(pendingBlocks)
+		pendingBytes = normalizeTimeSeries(pendingBytes)
+	}
 	m.chartBatcherPipeline.ClearAllData()
-	for _, tv := range snap.BatcherPendingBlocks {
-		m.chartBatcherPipeline.PushDataSet("blocks", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
-	for _, tv := range snap.BatcherPendingBytes {
-		m.chartBatcherPipeline.PushDataSet("bytes", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
+	pushDataSet(&m.chartBatcherPipeline, "blocks", pendingBlocks)
+	pushDataSet(&m.chartBatcherPipeline, "bytes", pendingBytes)
 
-	// L1 fee pressure (multi-dataset: base fee + gas bumps)
+	// L1 fee pressure (chart 9: base fee + gas bumps)
+	baseFee, gasBumps := snap.BatcherL1BaseFee, snap.BatcherGasBumps
+	if m.chartScales[9].normalized {
+		baseFee = normalizeTimeSeries(baseFee)
+		gasBumps = normalizeTimeSeries(gasBumps)
+	}
 	m.chartL1FeePressure.ClearAllData()
-	for _, tv := range snap.BatcherL1BaseFee {
-		m.chartL1FeePressure.PushDataSet("basefee", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
-	for _, tv := range snap.BatcherGasBumps {
-		m.chartL1FeePressure.PushDataSet("bumps", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
+	pushDataSet(&m.chartL1FeePressure, "basefee", baseFee)
+	pushDataSet(&m.chartL1FeePressure, "bumps", gasBumps)
 
-	// Process health (multi-dataset: node heap + batcher heap)
+	// Process health (chart 10: node heap + batcher heap)
+	nodeHeap, batcherHeap := snap.NodeHeapMB, snap.BatcherHeapMB
+	if m.chartScales[10].normalized {
+		nodeHeap = normalizeTimeSeries(nodeHeap)
+		batcherHeap = normalizeTimeSeries(batcherHeap)
+	}
 	m.chartProcessHealth.ClearAllData()
-	for _, tv := range snap.NodeHeapMB {
-		m.chartProcessHealth.PushDataSet("node_heap", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
-	for _, tv := range snap.BatcherHeapMB {
-		m.chartProcessHealth.PushDataSet("batcher_heap", timeserieslinechart.TimePoint{Time: tv.Time, Value: tv.Value})
-	}
+	pushDataSet(&m.chartProcessHealth, "node_heap", nodeHeap)
+	pushDataSet(&m.chartProcessHealth, "batcher_heap", batcherHeap)
 
 	// Proposer progress (single series)
 	m.replaceSeries(&m.chartProposerSeqNum, snap.ProposedSeqNum)
@@ -1414,8 +1449,25 @@ func (m *Model) refreshCharts() {
 		append(snap.NodeHeapMB, snap.BatcherHeapMB...),
 		snap.ProposedSeqNum,
 	}
+
+	// Original Y-axis formatters by chart index (mirrors initCharts order).
+	origFormatters := [numCharts]func(int, float64) string{
+		unitYFormatter("tx/s"), unitYFormatter("RBTC"), unitYFormatter("s"), unitYFormatter("tx"),
+		unitYFormatter("RBTC"), unitYFormatter("B"),
+		adaptiveYFormatter, adaptiveYFormatter, adaptiveYFormatter,
+		unitYFormatter("gwei"), adaptiveYFormatter, adaptiveYFormatter,
+	}
+
 	for i := 0; i < numCharts; i++ {
-		m.applyChartZoom(m.chartByIndex(i), m.chartScales[i], dataSeries[i])
+		chart := m.chartByIndex(i)
+		ds := dataSeries[i]
+		if m.chartScales[i].normalized && isMultiDatasetChart(i) {
+			ds = normalizeTimeSeries(ds)
+			chart.YLabelFormatter = normalizedYFormatter
+		} else {
+			chart.YLabelFormatter = origFormatters[i]
+		}
+		m.applyChartZoom(chart, m.chartScales[i], ds)
 	}
 }
 
@@ -1594,15 +1646,26 @@ func (m Model) View() string {
 	header := headerLine1 + "\n" + headerLine2 + "\n" + headerLine3 + "\n" + headerLine4
 
 	// Render each chart panel with current value, avg, peak, and zoom indicator
+	normStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
+
+	// chartTitleSuffix returns zoom and normalization indicators for the given chart.
+	chartTitleSuffix := func(chartIdx int) string {
+		var suffix string
+		if m.chartScales[chartIdx].normalized {
+			suffix += " " + normStyle.Render("[norm]")
+		}
+		if zi := zoomIndicator(m.chartScales[chartIdx]); zi != "" {
+			suffix += " " + statusStyle.Render(zi)
+		}
+		return suffix
+	}
+
 	renderPanel := func(chartIdx int, chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
 		chart.DrawAll()
 		last := lastValueStr(data, fmt0)
 		avgStr := avgStyle.Render(fmt.Sprintf("avg:%s", fmtSummaryVal(sum.Avg, fmt0)))
 		pkStr := peakStyle.Render(fmt.Sprintf("peak:%s", fmtSummaryVal(sum.Peak, fmt0)))
-		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr
-		if zi := zoomIndicator(m.chartScales[chartIdx]); zi != "" {
-			title += " " + statusStyle.Render(zi)
-		}
+		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr + chartTitleSuffix(chartIdx)
 		content := chart.View()
 		borderStyle := chartBorderStyle
 		if chartIdx == m.selectedChart {
@@ -1617,10 +1680,7 @@ func (m Model) View() string {
 		last := lastValueStr(data, fmt0)
 		avgStr := avgStyle.Render(fmt.Sprintf("avg:%s", fmtSummaryVal(sum.Avg, fmt0)))
 		pkStr := peakStyle.Render(fmt.Sprintf("peak:%s", fmtSummaryVal(sum.Peak, fmt0)))
-		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr
-		if zi := zoomIndicator(m.chartScales[chartIdx]); zi != "" {
-			title += " " + statusStyle.Render(zi)
-		}
+		title := chartLabelStyle.Render(fmt.Sprintf(" %s %s", label, last)) + " " + avgStr + " " + pkStr + chartTitleSuffix(chartIdx)
 		content := chart.View()
 		borderStyle := chartBorderStyle
 		if chartIdx == m.selectedChart {
@@ -1684,10 +1744,7 @@ func (m Model) View() string {
 		m.chartDeposits.DrawAll()
 		depLast := lastValueStr(snap.Deposits, "%.0f")
 		wdLast := lastValueStr(snap.Withdrawals, "%.0f")
-		depTitle := chartLabelStyle.Render(fmt.Sprintf(" %s  D:%s W:%s", labelDeposits, depLast, wdLast))
-		if zi := zoomIndicator(m.chartScales[6]); zi != "" {
-			depTitle += " " + statusStyle.Render(zi)
-		}
+		depTitle := chartLabelStyle.Render(fmt.Sprintf(" %s  D:%s W:%s", labelDeposits, depLast, wdLast)) + chartTitleSuffix(6)
 		depContent := m.chartDeposits.View()
 		depBorder := chartBorderStyle
 		if m.selectedChart == 6 {
@@ -1726,7 +1783,7 @@ func (m Model) View() string {
 			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 		}
 		footer = statusStyle.Render(fmt.Sprintf(
-			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  p: panels  ?: help  ctrl+c: quit",
+			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  p: panels  f: formula  a: normalize  ?: help  ctrl+c: quit",
 			snap.Status, trafficStr, m.pollInterval,
 		))
 	}
@@ -1881,6 +1938,7 @@ func (m Model) renderHelpOverlay() string {
 		key("?", "Toggle this help"),
 		key("p", "Show/hide panels"),
 		key("f", "Show chart formula"),
+		key("a", "Toggle normalized view (multi-dataset charts)"),
 		key("l", "Expand action log"),
 		key("Ctrl+C", "Quit"),
 		key("Tab/S-Tab", "Select chart / cycle suggestions"),
@@ -2097,7 +2155,7 @@ func (m Model) renderFormulaOverlay() string {
 	hintStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("241"))
 
-	content := strings.Join([]string{
+	lines := []string{
 		titleStyle.Render(entry.Title),
 		"",
 		sectionStyle.Render("Formula"),
@@ -2105,15 +2163,25 @@ func (m Model) renderFormulaOverlay() string {
 		"",
 		sectionStyle.Render("Description"),
 		descStyle.Render(entry.Description),
-		"",
-		hintStyle.Render("      Press any key to close"),
-	}, "\n")
+	}
+
+	if m.chartScales[m.selectedChart].normalized {
+		normHeaderStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("82"))
+		normDescStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+		lines = append(lines,
+			"",
+			normHeaderStyle.Render("[Normalized View Active]"),
+			normDescStyle.Render("Each series is divided by its own maximum value,\nmapping all series to a 0–1 range for visual comparison."),
+		)
+	}
+
+	lines = append(lines, "", hintStyle.Render("      Press any key to close"))
 
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("205")).
 		Padding(1, 3).
-		Render(content)
+		Render(strings.Join(lines, "\n"))
 	return box
 }
 
@@ -2524,6 +2592,25 @@ func fmtDuration(seconds float64) string {
 		return fmt.Sprintf("%dh%dm", s/3600, (s%3600)/60)
 	}
 	return fmt.Sprintf("%dd%dh", s/86400, (s%86400)/3600)
+}
+
+// normalizeTimeSeries scales every value in data to the range [0, 1] by dividing
+// by the series maximum. Returns the original slice unchanged when maxVal is 0.
+func normalizeTimeSeries(data []TimeValue) []TimeValue {
+	var maxVal float64
+	for _, tv := range data {
+		if tv.Value > maxVal {
+			maxVal = tv.Value
+		}
+	}
+	if maxVal == 0 {
+		return data
+	}
+	out := make([]TimeValue, len(data))
+	for i, tv := range data {
+		out[i] = TimeValue{Time: tv.Time, Value: tv.Value / maxVal}
+	}
+	return out
 }
 
 // zoomIndicator returns a short string describing the zoom state, or "" if default.

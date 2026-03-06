@@ -241,7 +241,13 @@ func (es *ERC20TrafficSimulator) loop() {
 	}
 	es.accountsMu.RUnlock()
 
-	var sent, errCount atomic.Int64
+	var sent atomic.Int64
+	var errSign, errFunds, errGas, errSend atomic.Int64
+	totalErrs := func() int64 { return errSign.Load() + errFunds.Load() + errGas.Load() + errSend.Load() }
+	errSummary := func() string {
+		return fmt.Sprintf("errs=%d(sign=%d,funds=%d,gas=%d,send=%d)",
+			totalErrs(), errSign.Load(), errFunds.Load(), errGas.Load(), errSend.Load())
+	}
 	var gasMu sync.RWMutex
 	currentGasPrice := new(big.Int).Set(gasPrice)
 
@@ -270,7 +276,7 @@ func (es *ERC20TrafficSimulator) loop() {
 
 		calldata, err := es.tokenABI.Pack("transfer", recipient, amount)
 		if err != nil {
-			errCount.Add(1)
+			errSign.Add(1)
 			es.metrics.AppendLog("[erc20-traffic] pack error: %v", err)
 			return
 		}
@@ -278,14 +284,13 @@ func (es *ERC20TrafficSimulator) loop() {
 		tx := types.NewTransaction(n, es.tokenAddr, big.NewInt(0), es.gasLimit, gp, calldata)
 		signed, signErr := types.SignTx(tx, signer, acc.key)
 		if signErr != nil {
-			errCount.Add(1)
+			errSign.Add(1)
 			return
 		}
 
 		if sendErr := es.l2.SendTransaction(es.ctx, signed); sendErr != nil {
-			ec := errCount.Add(1)
-
 			if strings.Contains(sendErr.Error(), "insufficient funds") {
+				errFunds.Add(1)
 				acc.paused.Store(true)
 				if freshNonce, nerr := es.l2.PendingNonceAt(es.ctx, acc.addr); nerr == nil {
 					acc.nonce.Store(freshNonce)
@@ -295,6 +300,7 @@ func (es *ERC20TrafficSimulator) loop() {
 
 			errMsg := sendErr.Error()
 			if strings.Contains(errMsg, "underpriced") || strings.Contains(errMsg, "txpool is full") {
+				errGas.Add(1)
 				uc := es.consecutiveUnderpriced.Add(1)
 				if uc >= underpricedPauseThreshold && !es.pausedForGas.Load() {
 					es.pausedForGas.Store(true)
@@ -303,6 +309,7 @@ func (es *ERC20TrafficSimulator) loop() {
 				return
 			}
 
+			ec := errSend.Add(1)
 			if ec <= 3 || ec%50 == 0 {
 				es.metrics.AppendLog("[erc20-traffic] send error (acct=%s nonce=%d): %v",
 					acc.addr.Hex()[:10], n, sendErr)
@@ -318,8 +325,8 @@ func (es *ERC20TrafficSimulator) loop() {
 		es.consecutiveUnderpriced.Store(0)
 		s := sent.Add(1)
 		if s == 1 || s%100 == 0 {
-			es.metrics.AppendLog("[erc20-traffic] sent=%d err=%d (acct=%s)",
-				s, errCount.Load(), acc.addr.Hex()[:10])
+			es.metrics.AppendLog("[erc20-traffic] sent=%d %s (acct=%s)",
+				s, errSummary(), acc.addr.Hex()[:10])
 		}
 	}
 
@@ -385,7 +392,7 @@ func (es *ERC20TrafficSimulator) loop() {
 		case <-es.stopCh:
 			close(workCh)
 			wg.Wait()
-			es.metrics.AppendLog("[erc20-traffic] stopped (sent=%d err=%d)", sent.Load(), errCount.Load())
+			es.metrics.AppendLog("[erc20-traffic] stopped (sent=%d %s)", sent.Load(), errSummary())
 			return
 		case <-dispatchTicker.C:
 			es.mu.Lock()
