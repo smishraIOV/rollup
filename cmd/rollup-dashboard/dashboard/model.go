@@ -285,6 +285,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.settings.Collapsed = false
 		} else {
 			m.focusedPane = paneLog
+			m.settings.Collapsed = true
 		}
 		m.layout()
 		return m, nil
