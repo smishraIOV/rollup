@@ -30,6 +30,13 @@ const (
 	labelL1FeePressure   = "L1 Fee Pressure"
 	labelProcessHealth   = "Process Health (MB / goroutines)"
 	labelProposerSeqNum  = "Proposer Progress"
+
+	// On-chain derived panels
+	labelPostingFreq      = "Posting Frequency (s)"
+	labelSafeHeadLag      = "Safe Head Lag (blocks)"
+	labelTxPoolStatus     = "TxPool Status"
+	labelL1TxCount        = "Txs / L1 Block"
+	labelL2BlocksPerBatch = "L2 Blocks per Batch"
 )
 
 // chartPanelLabels maps each chart index to its display label.
@@ -38,6 +45,8 @@ var chartPanelLabels = [numCharts]string{
 	labelBatcherPostCost, labelBatcherData, labelDeposits,
 	labelDerivHealth, labelBatcherPipeline, labelL1FeePressure,
 	labelProcessHealth, labelProposerSeqNum,
+	labelPostingFreq, labelSafeHeadLag, labelTxPoolStatus,
+	labelL1TxCount, labelL2BlocksPerBatch,
 }
 
 // chartFormulaEntry holds the title, formula, and description for a chart panel.
@@ -109,6 +118,31 @@ var chartFormulas = [numCharts]chartFormulaEntry{
 		Formula:     "seq_num = proposed_sequence_number",
 		Description: "Latest proposed output sequence number from the op-proposer.\nShould advance steadily over time.",
 	},
+	{ // 12 – Posting Frequency
+		Title:       "Posting Frequency (seconds)",
+		Formula:     "interval = batcherTx[n].blockTime − batcherTx[n-1].blockTime",
+		Description: "Seconds elapsed between consecutive batcher L1 transactions.\nLong intervals may indicate the batcher is stalled or L1 congestion.",
+	},
+	{ // 13 – Safe Head Lag
+		Title:       "Safe Head Lag (blocks)",
+		Formula:     "lag = unsafeL2 − safeL2",
+		Description: "Number of L2 blocks between the unsafe (latest) and safe (derived)\nL2 heads. High lag means the derivation pipeline is falling behind.",
+	},
+	{ // 14 – TxPool Status
+		Title:       "TxPool Status",
+		Formula:     "pending = txpool_status.pending\nqueued = txpool_status.queued",
+		Description: "Number of pending (executable) and queued (non-executable)\ntransactions in the L2 node's transaction pool.",
+	},
+	{ // 15 – L1 Tx Count
+		Title:       "Transactions per L1 Block",
+		Formula:     "count = len(block.Transactions())",
+		Description: "Total number of transactions included in each L1 block.\nIncludes all L1 activity, not just batcher transactions.",
+	},
+	{ // 16 – L2 Blocks per Batch
+		Title:       "L2 Blocks per Batch Channel",
+		Formula:     "l2_blocks = count(SingularBatch in channel)\nl1_txs = frames.len (1 frame per L1 tx)",
+		Description: "Number of L2 blocks packed into each completed batch channel,\ndecoded from batcher calldata. Also shows how many L1 txs\nwere needed to post each channel.",
+	},
 }
 
 // cmdRegistryEntry describes a single command for completion and help.
@@ -175,7 +209,7 @@ type retryActionMsg struct {
 const defaultMaxTrafficRate = 100_000
 
 // numCharts is the number of chart panels in the TUI.
-const numCharts = 12
+const numCharts = 17
 
 // defaultTimeWindow is the default visible time window for charts.
 const defaultTimeWindow = 5 * time.Minute
@@ -190,7 +224,7 @@ type chartScale struct {
 // isMultiDatasetChart returns true for chart indices that plot more than one data series.
 func isMultiDatasetChart(idx int) bool {
 	switch idx {
-	case 6, 7, 8, 9, 10:
+	case 6, 7, 8, 9, 10, 14, 16:
 		return true
 	}
 	return false
@@ -261,6 +295,13 @@ type Model struct {
 	chartL1FeePressure   timeserieslinechart.Model // L1 base fee + gas bumps
 	chartProcessHealth   timeserieslinechart.Model // heap MB + goroutines
 	chartProposerSeqNum  timeserieslinechart.Model // proposed sequence number
+
+	// On-chain derived charts
+	chartPostingFreq      timeserieslinechart.Model // batcher posting interval
+	chartSafeHeadLag      timeserieslinechart.Model // unsafe-safe L2 head gap
+	chartTxPoolStatus     timeserieslinechart.Model // pending + queued txpool counts
+	chartL1TxCount        timeserieslinechart.Model // txs per L1 block
+	chartL2BlocksPerBatch timeserieslinechart.Model // L2 blocks per completed channel
 
 	// Terminal dimensions
 	width, height int
@@ -347,10 +388,17 @@ func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore, statsPath
 		m.chartScales[i] = chartScale{yZoom: 1.0, timeWin: defaultTimeWindow}
 	}
 	for i := range m.chartVisible {
-		// Original 7 charts visible by default; new Prometheus charts hidden
-		// unless metrics endpoints are configured.
+		// Original 7 charts + on-chain panels visible by default; Prometheus
+		// charts hidden unless metrics endpoints are configured.
 		m.chartVisible[i] = i < 7
 	}
+	// On-chain derived panels (always available)
+	m.chartVisible[12] = true // Posting Frequency
+	m.chartVisible[13] = true // Safe Head Lag
+	m.chartVisible[14] = true // TxPool Status
+	m.chartVisible[15] = true // L1 Tx Count
+	m.chartVisible[16] = true // L2 Blocks per Batch
+
 	if cfg.NodeMetricsURL != "" {
 		m.chartVisible[7] = true  // Derivation Health
 		m.chartVisible[11] = true // Proposer Progress (if proposer URL set too)
@@ -494,6 +542,17 @@ func (m *Model) initCharts(w, h int) {
 	m.chartProcessHealth.SetDataSetStyle("node_heap", lipgloss.NewStyle().Foreground(lipgloss.Color("75")))
 	m.chartProcessHealth.SetDataSetStyle("batcher_heap", lipgloss.NewStyle().Foreground(lipgloss.Color("215")))
 	m.chartProposerSeqNum = timeserieslinechart.New(cw, ch, chartOpts("")...)
+
+	// On-chain derived charts
+	m.chartPostingFreq = timeserieslinechart.New(cw, ch, chartOpts("s")...)
+	m.chartSafeHeadLag = timeserieslinechart.New(cw, ch, chartOpts("blk")...)
+	m.chartTxPoolStatus = timeserieslinechart.New(cw, ch, chartOpts("")...)
+	m.chartTxPoolStatus.SetDataSetStyle("pending", lipgloss.NewStyle().Foreground(lipgloss.Color("75")))
+	m.chartTxPoolStatus.SetDataSetStyle("queued", lipgloss.NewStyle().Foreground(lipgloss.Color("215")))
+	m.chartL1TxCount = timeserieslinechart.New(cw, ch, chartOpts("tx")...)
+	m.chartL2BlocksPerBatch = timeserieslinechart.New(cw, ch, chartOpts("")...)
+	m.chartL2BlocksPerBatch.SetDataSetStyle("l2_blocks", lipgloss.NewStyle().Foreground(lipgloss.Color("82")))
+	m.chartL2BlocksPerBatch.SetDataSetStyle("l1_txs", lipgloss.NewStyle().Foreground(lipgloss.Color("214")))
 }
 
 // visibleChartRows returns the number of visual rows the visible charts occupy.
@@ -568,13 +627,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.height = msg.Height
 		cw, ch := m.chartSize(msg.Width, msg.Height)
-		m.chartTPS.Resize(cw, ch)
-		m.chartL2TxCost.Resize(cw, ch)
-		m.chartL2TxSpeed.Resize(cw, ch)
-		m.chartL2TxCount.Resize(cw, ch)
-		m.chartBatcherPostCost.Resize(cw, ch)
-		m.chartBatcherData.Resize(cw, ch)
-		m.chartDeposits.Resize(cw, ch)
+		for i := 0; i < numCharts; i++ {
+			m.chartByIndex(i).Resize(cw, ch)
+		}
 		return m, nil
 
 	case tea.KeyMsg:
@@ -1277,7 +1332,7 @@ func (m Model) cmdWithdrawUSDRIF(retryCmd, amount string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// chartByIndex returns a pointer to the chart model at the given index (0-6).
+// chartByIndex returns a pointer to the chart model at the given index.
 func (m *Model) chartByIndex(i int) *timeserieslinechart.Model {
 	switch i {
 	case 0:
@@ -1304,6 +1359,16 @@ func (m *Model) chartByIndex(i int) *timeserieslinechart.Model {
 		return &m.chartProcessHealth
 	case 11:
 		return &m.chartProposerSeqNum
+	case 12:
+		return &m.chartPostingFreq
+	case 13:
+		return &m.chartSafeHeadLag
+	case 14:
+		return &m.chartTxPoolStatus
+	case 15:
+		return &m.chartL1TxCount
+	case 16:
+		return &m.chartL2BlocksPerBatch
 	default:
 		return &m.chartTPS
 	}
@@ -1342,18 +1407,9 @@ func (m *Model) refreshCharts() {
 		evtLines = len(snap.PendingEvents) + 3
 	}
 	cw, ch := m.chartSize(m.width, m.height, evtLines)
-	m.chartTPS.Resize(cw, ch)
-	m.chartL2TxCost.Resize(cw, ch)
-	m.chartL2TxSpeed.Resize(cw, ch)
-	m.chartL2TxCount.Resize(cw, ch)
-	m.chartBatcherPostCost.Resize(cw, ch)
-	m.chartBatcherData.Resize(cw, ch)
-	m.chartDeposits.Resize(cw, ch)
-	m.chartDerivHealth.Resize(cw, ch)
-	m.chartBatcherPipeline.Resize(cw, ch)
-	m.chartL1FeePressure.Resize(cw, ch)
-	m.chartProcessHealth.Resize(cw, ch)
-	m.chartProposerSeqNum.Resize(cw, ch)
+	for i := 0; i < numCharts; i++ {
+		m.chartByIndex(i).Resize(cw, ch)
+	}
 
 	// On the first tick with data, auto-widen the time window so historical
 	// data (from CSV or chain backfill) is immediately visible.
@@ -1436,6 +1492,35 @@ func (m *Model) refreshCharts() {
 	// Proposer progress (single series)
 	m.replaceSeries(&m.chartProposerSeqNum, snap.ProposedSeqNum)
 
+	// Posting Frequency (chart 12, single series)
+	m.replaceSeries(&m.chartPostingFreq, snap.PostingFreq)
+
+	// Safe Head Lag (chart 13, single series)
+	m.replaceSeries(&m.chartSafeHeadLag, snap.SafeHeadLag)
+
+	// TxPool Status (chart 14: pending + queued)
+	txpPending, txpQueued := snap.TxPoolPending, snap.TxPoolQueued
+	if m.chartScales[14].normalized {
+		txpPending = normalizeTimeSeries(txpPending)
+		txpQueued = normalizeTimeSeries(txpQueued)
+	}
+	m.chartTxPoolStatus.ClearAllData()
+	pushDataSet(&m.chartTxPoolStatus, "pending", txpPending)
+	pushDataSet(&m.chartTxPoolStatus, "queued", txpQueued)
+
+	// L1 Tx Count (chart 15, single series)
+	m.replaceSeries(&m.chartL1TxCount, snap.L1TxCount)
+
+	// L2 Blocks per Batch (chart 16: l2_blocks + l1_txs)
+	batchL2Blocks, batchL1Txs := snap.L2BlocksPerBatch, snap.L1TxsPerBatch
+	if m.chartScales[16].normalized {
+		batchL2Blocks = normalizeTimeSeries(batchL2Blocks)
+		batchL1Txs = normalizeTimeSeries(batchL1Txs)
+	}
+	m.chartL2BlocksPerBatch.ClearAllData()
+	pushDataSet(&m.chartL2BlocksPerBatch, "l2_blocks", batchL2Blocks)
+	pushDataSet(&m.chartL2BlocksPerBatch, "l1_txs", batchL1Txs)
+
 	// Apply per-chart zoom (time window + Y-axis scaling).
 	// Pass the raw data series so Y range is computed from actual values,
 	// not the chart's internal state (which would cause a feedback loop).
@@ -1448,6 +1533,11 @@ func (m *Model) refreshCharts() {
 		append(snap.BatcherL1BaseFee, snap.BatcherGasBumps...),
 		append(snap.NodeHeapMB, snap.BatcherHeapMB...),
 		snap.ProposedSeqNum,
+		snap.PostingFreq,
+		snap.SafeHeadLag,
+		append(snap.TxPoolPending, snap.TxPoolQueued...),
+		snap.L1TxCount,
+		append(snap.L2BlocksPerBatch, snap.L1TxsPerBatch...),
 	}
 
 	// Original Y-axis formatters by chart index (mirrors initCharts order).
@@ -1456,6 +1546,8 @@ func (m *Model) refreshCharts() {
 		unitYFormatter("RBTC"), unitYFormatter("B"),
 		adaptiveYFormatter, adaptiveYFormatter, adaptiveYFormatter,
 		unitYFormatter("gwei"), adaptiveYFormatter, adaptiveYFormatter,
+		unitYFormatter("s"), unitYFormatter("blk"), adaptiveYFormatter,
+		unitYFormatter("tx"), adaptiveYFormatter,
 	}
 
 	for i := 0; i < numCharts; i++ {
@@ -1480,6 +1572,9 @@ func (m *Model) autoFitTimeWindow(snap Snapshot) {
 		snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
 		snap.BatcherPostCost, snap.BatcherDataSize, snap.CompressionRatio,
 		snap.Deposits, snap.Withdrawals,
+		snap.PostingFreq, snap.SafeHeadLag, snap.L1TxCount,
+		snap.TxPoolPending, snap.TxPoolQueued,
+		snap.L2BlocksPerBatch, snap.L1TxsPerBatch,
 	}
 
 	var earliest, latest time.Time
@@ -1725,6 +1820,11 @@ func (m Model) View() string {
 		{&m.chartL1FeePressure, labelL1FeePressure, snap.BatcherL1BaseFee, noSum, "%.2f"},
 		{&m.chartProcessHealth, labelProcessHealth, snap.NodeHeapMB, noSum, "%.1f"},
 		{&m.chartProposerSeqNum, labelProposerSeqNum, snap.ProposedSeqNum, noSum, "%.0f"},
+		{&m.chartPostingFreq, labelPostingFreq, snap.PostingFreq, snap.SumPostFreq, "%.1f"},
+		{&m.chartSafeHeadLag, labelSafeHeadLag, snap.SafeHeadLag, snap.SumSafeHeadLag, "%.0f"},
+		{&m.chartTxPoolStatus, labelTxPoolStatus, snap.TxPoolPending, noSum, "%.0f"},
+		{&m.chartL1TxCount, labelL1TxCount, snap.L1TxCount, snap.SumL1Count, "%.0f"},
+		{&m.chartL2BlocksPerBatch, labelL2BlocksPerBatch, snap.L2BlocksPerBatch, snap.SumL2BlocksPerBatch, "%.0f"},
 	}
 
 	// Build visible regular panels (all except chart 6 which is full-width).

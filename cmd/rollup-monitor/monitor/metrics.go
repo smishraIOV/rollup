@@ -250,6 +250,10 @@ type MetricsStore struct {
 	TxPoolPending         *RingBuffer // L2 txpool pending (executable) transaction count
 	TxPoolQueued     *RingBuffer // L2 txpool queued (non-executable) transaction count
 
+	// --- L2 blocks per batch (decoded from batcher L1 tx calldata) ---
+	L2BlocksPerBatch *RingBuffer // L2 blocks in each completed batch channel
+	L1TxsPerBatch    *RingBuffer // L1 txs used to post each completed batch channel
+
 	// --- Prometheus-sourced metrics ---
 
 	// Process liveness (from Prometheus "up" gauges)
@@ -307,9 +311,11 @@ type MetricsStore struct {
 	sumSafeHeadLag      MetricSummary
 	sumBatcherPostCost  MetricSummary
 	sumBatcherDataSize  MetricSummary
-	sumCompressionRatio MetricSummary
-	sumTxPoolPending    MetricSummary
-	sumTxPoolQueued     MetricSummary
+	sumCompressionRatio  MetricSummary
+	sumTxPoolPending     MetricSummary
+	sumTxPoolQueued      MetricSummary
+	sumL2BlocksPerBatch  MetricSummary
+	sumL1TxsPerBatch     MetricSummary
 
 	// Current traffic context (set by TUI when traffic state changes)
 	trafficCtx string
@@ -408,6 +414,8 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		CompressionRatioDelta: NewRingBuffer(historySize),
 		TxPoolPending:         NewRingBuffer(historySize),
 		TxPoolQueued:     NewRingBuffer(historySize),
+		L2BlocksPerBatch: NewRingBuffer(historySize),
+		L1TxsPerBatch:    NewRingBuffer(historySize),
 
 		// Prometheus-sourced ring buffers
 		DerivationErrors:       NewRingBuffer(historySize),
@@ -877,6 +885,14 @@ func (m *MetricsStore) AddTxPoolStatus(t time.Time, pending, queued float64) {
 	defer m.mu.Unlock()
 	m.addAndTrack(m.TxPoolPending, &m.sumTxPoolPending, "TxPool Pending", t, pending)
 	m.addAndTrack(m.TxPoolQueued, &m.sumTxPoolQueued, "TxPool Queued", t, queued)
+}
+
+// AddL2BlocksPerBatch records the number of L2 blocks and L1 txs for a completed batch channel.
+func (m *MetricsStore) AddL2BlocksPerBatch(t time.Time, l2Blocks, l1Txs float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.L2BlocksPerBatch, &m.sumL2BlocksPerBatch, "L2 Blocks/Batch", t, l2Blocks)
+	m.addAndTrack(m.L1TxsPerBatch, &m.sumL1TxsPerBatch, "L1 Txs/Batch", t, l1Txs)
 }
 
 // --- Prometheus-sourced metric setters ---
@@ -1388,6 +1404,10 @@ type Snapshot struct {
 	TxPoolPending         []TimeValue
 	TxPoolQueued     []TimeValue
 
+	// L2 blocks per batch (decoded from batcher L1 tx calldata)
+	L2BlocksPerBatch []TimeValue
+	L1TxsPerBatch    []TimeValue
+
 	// Prometheus-sourced time series
 	DerivationErrors       []TimeValue
 	PipelineResets         []TimeValue
@@ -1429,8 +1449,10 @@ type Snapshot struct {
 	SumBatcherPostCost  SummarySnapshot
 	SumBatcherDataSize  SummarySnapshot
 	SumCompressionRatio SummarySnapshot
-	SumTxPoolPending    SummarySnapshot
-	SumTxPoolQueued     SummarySnapshot
+	SumTxPoolPending     SummarySnapshot
+	SumTxPoolQueued      SummarySnapshot
+	SumL2BlocksPerBatch  SummarySnapshot
+	SumL1TxsPerBatch     SummarySnapshot
 
 	TotalDeposits        int64
 	TotalWithdrawals     int64
@@ -1587,6 +1609,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		CompressionRatioDelta:              m.CompressionRatioDelta.Entries(),
 		TxPoolPending:                      m.TxPoolPending.Entries(),
 		TxPoolQueued:                       m.TxPoolQueued.Entries(),
+		L2BlocksPerBatch:                   m.L2BlocksPerBatch.Entries(),
+		L1TxsPerBatch:                      m.L1TxsPerBatch.Entries(),
 		DerivationErrors:                   m.DerivationErrors.Entries(),
 		PipelineResets:                     m.PipelineResets.Entries(),
 		SequencingErrors:                   m.SequencingErrors.Entries(),
@@ -1623,6 +1647,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		SumCompressionRatio:                summarySnap(&m.sumCompressionRatio, true),
 		SumTxPoolPending:                   summarySnap(&m.sumTxPoolPending, false),
 		SumTxPoolQueued:                    summarySnap(&m.sumTxPoolQueued, false),
+		SumL2BlocksPerBatch:                summarySnap(&m.sumL2BlocksPerBatch, false),
+		SumL1TxsPerBatch:                   summarySnap(&m.sumL1TxsPerBatch, false),
 		TotalDeposits:                      m.TotalDeposits,
 		TotalWithdrawals:                   m.TotalWithdrawals,
 		TotalL2Txs:                         m.TotalL2Txs,

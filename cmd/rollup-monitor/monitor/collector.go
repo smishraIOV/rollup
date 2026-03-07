@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"sort"
 	"strconv"
@@ -16,6 +17,8 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
+	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
+	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/jurajpiar/rollup/internal/redact"
 )
 
@@ -23,6 +26,19 @@ const weiPerRBTC = 1e18
 
 // L2ToL1MessagePasser predeploy address (receives withdrawal txs).
 var l2ToL1MessagePasserAddr = common.HexToAddress("0x4200000000000000000000000000000000000016")
+
+// maxRLPBytesPerChannelBedrock is the Bedrock-era limit for decoded channel data.
+const maxRLPBytesPerChannelBedrock = 10_000_000
+
+// pendingChannel tracks frames for a channel that is being assembled across
+// one or more L1 transactions.
+type pendingChannel struct {
+	channel  *derive.Channel
+	l1Txs    int    // number of L1 txs that contributed frames
+	firstL1  uint64 // first L1 block number containing a frame
+	lastL1   uint64 // most recent L1 block containing a frame
+	openedAt time.Time
+}
 
 // Collector polls L1 and L2 for new blocks and extracts metrics.
 type Collector struct {
@@ -59,6 +75,9 @@ type Collector struct {
 	l1DiagDestCounts     map[common.Address]int // tx destination counts for diagnostics
 	l1DiagSummaryLogged  bool                   // whether the diagnostic summary has been logged
 	batcherWarningLogged bool                   // whether the "no batcher" warning has been logged
+
+	// Channel assembly for L2-blocks-per-batch decoding
+	pendingChannels map[derive.ChannelID]*pendingChannel
 }
 
 // NewCollector creates a new Collector. Dials L1 and L2 RPCs.
@@ -68,6 +87,7 @@ func NewCollector(ctx context.Context, cfg *Config, metrics *MetricsStore) (*Col
 		cfg:              cfg,
 		metrics:          metrics,
 		l1DiagDestCounts: make(map[common.Address]int),
+		pendingChannels:  make(map[derive.ChannelID]*pendingChannel),
 	}
 
 	// Dial L2
@@ -588,10 +608,16 @@ func (c *Collector) processL1Block(blockNum uint64) {
 				c.metrics.AppendLog("[batcher] L1 post cost: %.8f RBTC, data: %.0f bytes", costRBTC, dataSize)
 			}
 		}
+
+		// Parse frames from calldata and feed into channel assembler
+		c.ingestBatcherTx(tx.Data(), blockNum, blockTime)
 	}
 	if foundBatcher {
 		c.metrics.AddBatcherBlock()
 	}
+
+	// Prune stale pending channels (older than 5 minutes) to prevent memory leaks.
+	c.pruneStaleChannels()
 
 	// Enhanced diagnostics: after processing an L1 block with txs, log all unique destinations
 	if txCount > 0 && c.l1DiagBlocks < 3 {
@@ -1000,6 +1026,86 @@ func txCostFromReceipt(tx *types.Transaction, receipt *types.Receipt) *big.Int {
 		cost.Add(cost, receipt.L1Fee)
 	}
 	return cost
+}
+
+// ingestBatcherTx parses frames from a batcher calldata transaction and feeds
+// them into the channel assembler. When a channel becomes complete, it decodes
+// the batches to count L2 blocks and records the result.
+func (c *Collector) ingestBatcherTx(data []byte, l1BlockNum uint64, blockTime time.Time) {
+	if len(data) == 0 {
+		return
+	}
+
+	frames, err := derive.ParseFrames(data)
+	if err != nil {
+		return
+	}
+
+	l1Ref := eth.L1BlockRef{Number: l1BlockNum}
+
+	for _, frame := range frames {
+		pc, ok := c.pendingChannels[frame.ID]
+		if !ok {
+			ch := derive.NewChannel(frame.ID, l1Ref, false)
+			pc = &pendingChannel{
+				channel:  ch,
+				firstL1:  l1BlockNum,
+				openedAt: blockTime,
+			}
+			c.pendingChannels[frame.ID] = pc
+		}
+
+		if err := pc.channel.AddFrame(frame, l1Ref); err != nil {
+			continue
+		}
+		pc.l1Txs++
+		pc.lastL1 = l1BlockNum
+
+		if !pc.channel.IsReady() {
+			continue
+		}
+
+		l2Blocks := c.countBatchesInChannel(pc.channel)
+		if l2Blocks > 0 {
+			c.metrics.AddL2BlocksPerBatch(blockTime, float64(l2Blocks), float64(pc.l1Txs))
+			c.metrics.AppendLog("[batch] channel complete: %d L2 blocks, %d L1 txs (L1 #%d..#%d)",
+				l2Blocks, pc.l1Txs, pc.firstL1, pc.lastL1)
+		}
+		delete(c.pendingChannels, frame.ID)
+	}
+}
+
+// countBatchesInChannel decompresses and counts the number of batches (L2 blocks)
+// in a completed channel. Returns 0 on any decoding error.
+func (c *Collector) countBatchesInChannel(ch *derive.Channel) int {
+	reader := ch.Reader()
+	batchFn, err := derive.BatchReader(reader, maxRLPBytesPerChannelBedrock, false)
+	if err != nil {
+		return 0
+	}
+
+	count := 0
+	for {
+		_, err := batchFn()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
+		}
+		count++
+	}
+	return count
+}
+
+// pruneStaleChannels removes pending channels that haven't completed within 5 minutes.
+func (c *Collector) pruneStaleChannels() {
+	cutoff := time.Now().Add(-5 * time.Minute)
+	for id, pc := range c.pendingChannels {
+		if pc.openedAt.Before(cutoff) {
+			delete(c.pendingChannels, id)
+		}
+	}
 }
 
 // weiToFloat converts wei to RBTC as a float64.
