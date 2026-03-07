@@ -19,11 +19,15 @@ type HealthSnapshot struct {
 	L1Block   uint64
 	L1Latency float64
 
-	// L2
-	L2Block     uint64
+	// L2 (from optimism_syncStatus)
 	UnsafeL2    uint64
 	SafeL2      uint64
 	FinalizedL2 uint64
+
+	// High-water marks survive node restarts so the dashboard doesn't
+	// show misleading regressions while the derivation pipeline re-catches up.
+	SafeL2HWM      uint64
+	FinalizedL2HWM uint64
 
 	// Process liveness
 	NodeUp     bool
@@ -205,12 +209,10 @@ func (hc *HealthCollector) pollL2() {
 	if hc.l2 == nil {
 		return
 	}
-	num, err := hc.l2.BlockNumber(hc.ctx)
-	if err != nil {
+	if _, err := hc.l2.BlockNumber(hc.ctx); err != nil {
 		return
 	}
 	hc.health.mu.Lock()
-	hc.health.s.L2Block = num
 	hc.health.s.LastUpdated = time.Now()
 	hc.health.mu.Unlock()
 }
@@ -247,6 +249,12 @@ func (hc *HealthCollector) pollSyncStatus() {
 	hc.health.s.UnsafeL2 = status.UnsafeL2.Number
 	hc.health.s.SafeL2 = status.SafeL2.Number
 	hc.health.s.FinalizedL2 = status.FinalizedL2.Number
+	if status.SafeL2.Number > hc.health.s.SafeL2HWM {
+		hc.health.s.SafeL2HWM = status.SafeL2.Number
+	}
+	if status.FinalizedL2.Number > hc.health.s.FinalizedL2HWM {
+		hc.health.s.FinalizedL2HWM = status.FinalizedL2.Number
+	}
 	hc.health.mu.Unlock()
 }
 
@@ -475,10 +483,23 @@ func processStatusText(up bool) string {
 func RenderHealthBar(h HealthSnapshot, width int) string {
 	// Line 1: Block numbers and sync
 	var syncLag string
-	if h.UnsafeL2 > h.SafeL2 {
-		syncLag = fmt.Sprintf("lag:%d", h.UnsafeL2-h.SafeL2)
+	effectiveSafe := h.SafeL2HWM
+	if h.SafeL2 > effectiveSafe {
+		effectiveSafe = h.SafeL2
+	}
+	if h.UnsafeL2 > effectiveSafe {
+		syncLag = fmt.Sprintf("lag:%d", h.UnsafeL2-effectiveSafe)
 	} else {
 		syncLag = "synced"
+	}
+
+	safeStr := fmt.Sprintf("%d", h.SafeL2)
+	if h.SafeL2 < h.SafeL2HWM {
+		safeStr = fmt.Sprintf("%d(re-deriving, prev:%d)", h.SafeL2, h.SafeL2HWM)
+	}
+	finalStr := fmt.Sprintf("%d", h.FinalizedL2)
+	if h.FinalizedL2 < h.FinalizedL2HWM {
+		finalStr = fmt.Sprintf("%d(prev:%d)", h.FinalizedL2, h.FinalizedL2HWM)
 	}
 
 	line1 := fmt.Sprintf(
@@ -486,8 +507,8 @@ func RenderHealthBar(h HealthSnapshot, width int) string {
 		healthLabel.Render("L1:"),
 		healthOK.Render(fmt.Sprintf("#%d", h.L1Block)),
 		healthLabel.Render("L2:"),
-		healthOK.Render(fmt.Sprintf("#%d", h.L2Block)),
-		healthDim.Render(fmt.Sprintf("(unsafe:%d safe:%d final:%d)", h.UnsafeL2, h.SafeL2, h.FinalizedL2)),
+		healthOK.Render(fmt.Sprintf("#%d", h.UnsafeL2)),
+		healthDim.Render(fmt.Sprintf("(unsafe:%d safe:%s final:%s)", h.UnsafeL2, safeStr, finalStr)),
 		healthLabel.Render(syncLag),
 	)
 
