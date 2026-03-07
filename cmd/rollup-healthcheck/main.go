@@ -72,11 +72,17 @@ config formats, plus standalone CLI flags.`,
 				Value:   "info",
 				EnvVars: []string{"LOG_LEVEL"},
 			},
-			&cli.BoolFlag{
-				Name:  "skip-tx-test",
-				Usage: "Skip transaction test",
-				Value: false,
-			},
+		&cli.BoolFlag{
+			Name:  "skip-tx-test",
+			Usage: "Skip transaction test",
+			Value: false,
+		},
+		&cli.BoolFlag{
+			Name:    "no-notify",
+			Usage:   "Disable desktop notifications for new failures in watch mode",
+			Value:   false,
+			EnvVars: []string{"HEALTHCHECK_NO_NOTIFY"},
+		},
 		},
 		Action: runHealthcheck,
 	}
@@ -251,7 +257,7 @@ func runHealthcheck(cliCtx *cli.Context) error {
 				}
 			}
 		}
-		if len(newFailures) > 0 {
+		if len(newFailures) > 0 && !cliCtx.Bool("no-notify") {
 			sendNotification(newFailures)
 		}
 		prevFailing = currentFailing
