@@ -1420,19 +1420,21 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			SafeAbortNonceTooLowCount: 3,
 			FeeLimitMultiplier:        5,
 			FeeLimitThresholdGwei:     100.0,
-			MinTipCapGwei:             0, // RSK uses legacy gas pricing; tip is not meaningful
-			MinBaseFeeGwei:            0, // Let RSK's eth_gasPrice drive the fee (currently ~0.0076 gwei)
-			RebroadcastInterval:       12 * time.Second,
-			ResubmissionTimeout:       48 * time.Second,
-			NetworkTimeout:            10 * time.Second,
-			RetryInterval:             1 * time.Second,
+			MinTipCapGwei:             0,  // RSK uses legacy gas pricing; tip is not meaningful
+			MinBaseFeeGwei:            0,  // Let RSK's eth_gasPrice drive the fee (currently ~0.0076 gwei)
+			RebroadcastInterval:       35 * time.Second, // RSK ~30s blocks; no point rebroadcasting within one block
+			ResubmissionTimeout:       90 * time.Second, // ~3 RSK blocks before bumping fees
+			NetworkTimeout:            25 * time.Second,  // RSK nodes respond slower than Ethereum
+			RetryInterval:             5 * time.Second,   // back off between retries to avoid overwhelming L1 RPC
 			MaxRetries:                10,
 			TxSendTimeout:             0,
-			TxNotInMempoolTimeout:     2 * time.Minute,
-			ReceiptQueryInterval:      1 * time.Second,
+			TxNotInMempoolTimeout:     3 * time.Minute, // RSK mempool may be slow to reflect new txs
+			ReceiptQueryInterval:      5 * time.Second,  // poll receipts less aggressively
 			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
 			UseLegacyTx:               true,                 // RSK doesn't support EIP-1559 tx type
 			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
+			L1RPCRateLimit:            2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
+			L1RPCBurst:                10, // allow short bursts for fee bumps / startup
 		},
 
 		LogConfig: oplog.CLIConfig{
@@ -1546,19 +1548,21 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 			SafeAbortNonceTooLowCount: 3,
 			FeeLimitMultiplier:        5,
 			FeeLimitThresholdGwei:     100.0,
-			MinTipCapGwei:             0, // RSK uses legacy gas pricing
-			MinBaseFeeGwei:            0, // Let RSK's eth_gasPrice drive the fee
-			RebroadcastInterval:       12 * time.Second,
-			ResubmissionTimeout:       48 * time.Second,
-			NetworkTimeout:            10 * time.Second,
-			RetryInterval:             1 * time.Second,
+			MinTipCapGwei:             0,  // RSK uses legacy gas pricing
+			MinBaseFeeGwei:            0,  // Let RSK's eth_gasPrice drive the fee
+			RebroadcastInterval:       35 * time.Second, // RSK ~30s blocks; no point rebroadcasting within one block
+			ResubmissionTimeout:       90 * time.Second, // ~3 RSK blocks before bumping fees
+			NetworkTimeout:            25 * time.Second,  // RSK nodes respond slower than Ethereum
+			RetryInterval:             5 * time.Second,   // back off between retries to avoid overwhelming L1 RPC
 			MaxRetries:                10,
 			TxSendTimeout:             0,
-			TxNotInMempoolTimeout:     2 * time.Minute,
-			ReceiptQueryInterval:      1 * time.Second,
+			TxNotInMempoolTimeout:     3 * time.Minute, // RSK mempool may be slow to reflect new txs
+			ReceiptQueryInterval:      5 * time.Second,  // poll receipts less aggressively
 			GasPriceEstimatorFn:       rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
 			UseLegacyTx:               true,                 // RSK doesn't support EIP-1559 tx type
 			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
+			L1RPCRateLimit:            2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
+			L1RPCBurst:                10, // allow short bursts for fee bumps / startup
 		},
 
 		LogConfig: oplog.CLIConfig{
