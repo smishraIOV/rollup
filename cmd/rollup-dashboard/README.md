@@ -123,6 +123,53 @@ When you press `A` to apply, the dashboard:
 3. Restarts the rollup-node with the updated config
 4. Resumes health monitoring once the node is back up
 
+## Health Bar Glossary
+
+The health bar at the top of the TUI shows live rollup state. Press `?` in the dashboard for the built-in glossary.
+
+### Block heads
+
+| Label | Meaning |
+| --- | --- |
+| L1 | Latest L1 (RSK) block seen by the node |
+| L2 / unsafe | L2 chain tip -- the latest block the sequencer has produced |
+| safe | Highest L2 block fully derived from L1 batch data |
+| finalized | Highest L2 block derived from finalized L1 data |
+| lag | `unsafe - safe`: blocks sequenced but not yet confirmed via L1 |
+
+The invariant is always `finalized <= safe <= unsafe`.
+
+### Block lifecycle
+
+```text
+Sequencer produces block  ──►  unsafe head (chain tip)
+Batcher posts batch to L1 ──►  derivation re-derives it  ──►  safe head
+L1 block becomes finalized ──►  finalized head
+```
+
+### Process & pipeline
+
+| Label | Meaning |
+| --- | --- |
+| node / batcher / proposer | Process liveness (UP/DOWN) |
+| deriv | Derivation pipeline state: `active` (processing batches) or `idle` |
+| L1lag | Seconds between the latest L1 block timestamp and wall-clock time |
+
+### Batcher metrics
+
+| Label | Meaning |
+| --- | --- |
+| pending | Blocks the batcher has queued but not yet posted to L1 |
+| bumps | Gas-price bumps the batcher performed on stuck L1 transactions |
+| bal | Batcher's L1 account balance (funds the L1 tx fees) |
+
+### Proposer metrics
+
+| Label | Meaning |
+| --- | --- |
+| proposed | Latest L2 output root sequence number submitted on-chain |
+| bal | Proposer's L1 account balance |
+
 ## Health Monitoring
 
 The health bar polls the following endpoints (derived automatically from the rollup-node TOML):

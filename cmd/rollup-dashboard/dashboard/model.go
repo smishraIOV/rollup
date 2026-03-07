@@ -47,6 +47,7 @@ type Model struct {
 
 	focusedPane paneID
 	showHelp    bool
+	helpPage    int
 
 	width  int
 	height int
@@ -267,7 +268,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	case "?":
-		m.showHelp = !m.showHelp
+		if m.showHelp {
+			m.showHelp = false
+		} else {
+			m.showHelp = true
+			m.helpPage = 0
+		}
 		return m, nil
 
 	case "$":
@@ -296,6 +302,23 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.layout()
 			return m, nil
 		}
+	}
+
+	// Help overlay key handling (intercepts all keys except those handled above)
+	if m.showHelp {
+		switch key {
+		case "left", "h":
+			if m.helpPage > 0 {
+				m.helpPage--
+			}
+		case "right", "l":
+			if m.helpPage < helpPageCount-1 {
+				m.helpPage++
+			}
+		default:
+			m.showHelp = false
+		}
+		return m, nil
 	}
 
 	// Accounts popover key handling (when visible, intercept all keys)
@@ -733,12 +756,38 @@ func (m Model) renderFooter() string {
 	return strings.Join(parts, "  ")
 }
 
-func (m Model) renderHelp() string {
-	help := `
-  Rollup Dashboard — Keyboard Shortcuts
-  ═══════════════════════════════════════
+const helpPageCount = 3
 
-  General
+var helpPages = [helpPageCount]struct {
+	title string
+	body  string
+}{
+	{
+		title: "Glossary",
+		body: `  Health Bar
+  ──────────
+    L1            Latest L1 (RSK) block seen by the node
+    L2 / unsafe   L2 chain tip — latest block the sequencer produced
+    safe          Highest L2 block fully derived from L1 batch data
+    finalized     Highest L2 block derived from finalized L1 data
+    lag           unsafe − safe: sequenced but not yet confirmed
+    deriv         Derivation pipeline (active = processing batches)
+    L1lag         Seconds between L1 head and wall-clock time
+
+  Batcher
+  ───────
+    pending       Blocks queued but not yet posted to L1
+    bumps         Gas-price bumps on stuck L1 transactions
+    bal           Batcher L1 account balance (funds L1 tx fees)
+
+  Proposer
+  ────────
+    proposed      Latest L2 output root submitted on-chain
+    bal           Proposer L1 account balance`,
+	},
+	{
+		title: "Keyboard Shortcuts",
+		body: `  General
     ?           Toggle this help
     $           Accounts & balances (fund roles)
     Tab         Switch between Log / Settings pane
@@ -746,31 +795,62 @@ func (m Model) renderHelp() string {
     q / Ctrl+C  Quit (graceful; press again to force)
 
   Log Pane (when focused)
-    1-6         Toggle log level filter (Trace..Crit)
-    e/c/b/p/g   Toggle context filter (Exec/Cons/Batch/Prop/Gen)
-    j / ↓       Scroll down
-    k / ↑       Scroll up
-    PgDn/PgUp   Page scroll
-    G / End     Jump to bottom (latest)
-    Home        Jump to top (oldest)
+    1-6         Toggle log level (Trace..Crit)
+    e/c/b/p/g   Toggle context (Exec/Cons/Batch/Prop/Gen)
+    j/k ↑/↓     Scroll          PgUp/PgDn  Page scroll
+    G / End     Jump to bottom   Home       Jump to top
 
   Settings Pane (when focused)
-    ↑ / ↓       Select field
-    Enter       Edit field value
-    Space       Cycle option (for enum fields)
-    Esc         Cancel edit
-    A           Apply settings and restart node
-    Tab         Collapse and return to log pane
+    ↑ / ↓       Select field     Enter  Edit value
+    Space       Cycle option     Esc    Cancel edit
+    A           Apply + restart  Tab    Back to log pane`,
+	},
+	{
+		title: "Architecture",
+		body: `  L1 (RSK)                        L2 (op-geth)
+  ─────────                       ────────────
+  Provides data availability      Executes L2 transactions
+  and finality anchor             and maintains chain state
 
-  Press any key to close this help.
-`
+        ┌──────────────┐
+        │   Sequencer  │ ─── produces L2 blocks (unsafe)
+        └──────┬───────┘
+               │ batches
+        ┌──────▼───────┐
+        │   Batcher    │ ─── compresses & posts batches to L1
+        └──────┬───────┘
+               │ calldata on L1
+        ┌──────▼───────┐
+        │  Derivation  │ ─── re-derives L2 from L1 data (safe)
+        └──────┬───────┘
+               │
+        ┌──────▼───────┐
+        │  Proposer    │ ─── posts output roots to L1
+        └──────────────┘
+
+  Block lifecycle:  unsafe → safe → finalized
+    unsafe     Sequencer produced it, not yet on L1
+    safe       Batch data posted to L1, re-derivable
+    finalized  Derived from finalized L1 blocks`,
+	},
+}
+
+func (m Model) renderHelp() string {
+	page := helpPages[m.helpPage]
+
+	header := fmt.Sprintf("  Rollup Dashboard — %s  [%d/%d]",
+		page.title, m.helpPage+1, helpPageCount)
+	nav := "  ◀ ▶ change page    any other key to close"
+
+	content := header + "\n  " + strings.Repeat("═", len(page.title)+14) + "\n" + page.body + "\n\n" + nav
+
 	return lipgloss.Place(m.width, m.height,
 		lipgloss.Center, lipgloss.Center,
 		lipgloss.NewStyle().
 			Padding(1, 2).
 			Border(lipgloss.DoubleBorder()).
 			BorderForeground(lipgloss.Color("99")).
-			Render(help),
+			Render(content),
 		lipgloss.WithWhitespaceChars(" "),
 	)
 }
