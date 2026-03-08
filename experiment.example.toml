@@ -153,6 +153,21 @@ sample_interval = "1s"
 #   Base curve + jitter — deterministic shape with additive noise ±jitter:
 #     rate = { base = [1.0, 50.0], jitter = 5.0 }
 #
+#   Adaptive max-pressure — automatically adjusts rate to keep blocks full
+#   without flooding the mempool. Uses an AIMD feedback loop that monitors
+#   txpool_pending and ramps up/down to stay near the target:
+#     rate = "max"                                           # shorthand with defaults
+#     rate = { adaptive = true }                             # equivalent to "max"
+#     rate = { adaptive = true, target_pending = 100 }       # custom pending target
+#     rate = { adaptive = true, target_pending = 200, max_rate = 3000 }
+#
+#   Adaptive mode parameters:
+#     target_pending — desired txpool_pending count (default: 100). Keep this
+#       small enough to avoid "txpool is full" errors but large enough that
+#       the next block(s) always have work queued.
+#     max_rate — safety cap in tx/s (default: 5000). Prevents runaway if
+#       metrics collection lags behind reality.
+#
 #   Disabled:
 #     rate = 0.0
 #

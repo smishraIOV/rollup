@@ -13,6 +13,30 @@ import (
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
 )
 
+const (
+	// adaptiveSeedRate is the initial tx/s rate when adaptive mode starts up.
+	adaptiveSeedRate = 10.0
+
+	// adaptiveDefaultTargetPending is the default txpool_pending target for
+	// the adaptive rate controller.
+	adaptiveDefaultTargetPending = 100
+
+	// adaptiveDefaultMaxRate caps the adaptive controller to prevent runaway
+	// when metrics lag behind reality.
+	adaptiveDefaultMaxRate = 5000.0
+
+	// adaptiveDecisionInterval is the minimum time between AIMD rate
+	// adjustments. Aligning this with the block time prevents the controller
+	// from issuing dozens of adjustments between blocks when the pending
+	// metric is stale.
+	adaptiveDefaultDecisionInterval = 4 * time.Second
+
+	// adaptiveEMAlpha is the smoothing factor for the exponential moving
+	// average applied to txpool_pending. Lower values smooth more
+	// aggressively but react more slowly. 0.3 gives ~3-sample half-life.
+	adaptiveEMAlpha = 0.3
+)
+
 // ExperimentConfig is the top-level TOML experiment configuration.
 type ExperimentConfig struct {
 	Target      TargetConfig      `toml:"target"`
@@ -230,6 +254,15 @@ type CurveValue struct {
 	Min    float64
 	Max    float64
 	Jitter float64
+
+	Adaptive      bool
+	TargetPending int
+	MaxRate       float64
+}
+
+// IsAdaptive returns true if this curve uses the adaptive max-pressure mode.
+func (cv *CurveValue) IsAdaptive() bool {
+	return cv != nil && cv.Adaptive
 }
 
 func (cv *CurveValue) UnmarshalTOML(data interface{}) error {
@@ -239,10 +272,13 @@ func (cv *CurveValue) UnmarshalTOML(data interface{}) error {
 	case float64:
 		cv.Values = []float64{v}
 	case string:
-		// Support string form for backward compatibility, e.g. value = "0.001"
+		if v == "max" {
+			cv.Adaptive = true
+			return nil
+		}
 		f, err := strconv.ParseFloat(v, 64)
 		if err != nil {
-			return fmt.Errorf("curve string value must be a number, got %q: %w", v, err)
+			return fmt.Errorf("curve string value must be a number or \"max\", got %q: %w", v, err)
 		}
 		cv.Values = []float64{f}
 	case []interface{}:
@@ -261,6 +297,19 @@ func (cv *CurveValue) UnmarshalTOML(data interface{}) error {
 		// Table form: { random = true, min = 0, max = 100 }
 		//          or { base = [1, 50], jitter = 5 }
 		//          or { random = true, cap = 100 }
+		//          or { adaptive = true, target_pending = 100, max_rate = 5000 }
+		if a, ok := v["adaptive"]; ok {
+			if ab, ok := a.(bool); ok && ab {
+				cv.Adaptive = true
+				if tp, ok := v["target_pending"]; ok {
+					cv.TargetPending = int(toFloat(tp))
+				}
+				if mr, ok := v["max_rate"]; ok {
+					cv.MaxRate = toFloat(mr)
+				}
+				return nil
+			}
+		}
 		if r, ok := v["random"]; ok {
 			if rb, ok := r.(bool); ok && rb {
 				cv.Random = true
@@ -308,9 +357,13 @@ func (cv *CurveValue) UnmarshalTOML(data interface{}) error {
 }
 
 // ToCurve converts the CurveValue to a Curve for interpolation.
+// For adaptive mode this returns a constant seed rate; the runner overrides it.
 func (cv *CurveValue) ToCurve() Curve {
 	if cv == nil {
 		return NewConstantCurve(0)
+	}
+	if cv.Adaptive {
+		return NewConstantCurve(adaptiveSeedRate)
 	}
 	if cv.Random {
 		return NewRandomCurve(cv.Min, cv.Max)
@@ -702,6 +755,10 @@ type ResolvedSimConfig struct {
 	SampleInterval time.Duration
 	DrainOnExit    bool
 
+	TxRateAdaptive      bool
+	TxRateTargetPending int
+	TxRateMaxRate       float64
+
 	TxRate             Curve
 	TxValue            Curve
 	ERC20TxRate        Curve
@@ -740,6 +797,18 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 
 	txRate := sim.SimpleTx.Rate.ToCurve()
 	txValue := sim.SimpleTx.Value.ToCurve()
+
+	txRateAdaptive := sim.SimpleTx.Rate.IsAdaptive()
+	txRateTargetPending := sim.SimpleTx.Rate.TargetPending
+	txRateMaxRate := sim.SimpleTx.Rate.MaxRate
+	if txRateAdaptive {
+		if txRateTargetPending <= 0 {
+			txRateTargetPending = adaptiveDefaultTargetPending
+		}
+		if txRateMaxRate <= 0 {
+			txRateMaxRate = adaptiveDefaultMaxRate
+		}
+	}
 
 	erc20TxRate := sim.ERC20Tx.Rate.ToCurve()
 	erc20TxValue := sim.ERC20Tx.Value.ToCurve()
@@ -788,13 +857,16 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 	}
 
 	return &ResolvedSimConfig{
-		Length:             lengths,
-		Accounts:           sim.Accounts,
-		OnlyMonologues:     sim.OnlyMonologues,
-		SampleInterval:     sampleInterval,
-		DrainOnExit:        drainOnExit,
-		TxRate:             txRate,
-		TxValue:            txValue,
+		Length:              lengths,
+		Accounts:            sim.Accounts,
+		OnlyMonologues:      sim.OnlyMonologues,
+		SampleInterval:      sampleInterval,
+		DrainOnExit:         drainOnExit,
+		TxRateAdaptive:      txRateAdaptive,
+		TxRateTargetPending: txRateTargetPending,
+		TxRateMaxRate:       txRateMaxRate,
+		TxRate:              txRate,
+		TxValue:             txValue,
 		ERC20TxRate:        erc20TxRate,
 		ERC20TxValue:       erc20TxValue,
 		DepositRBTCRate:    depositRBTCRate,

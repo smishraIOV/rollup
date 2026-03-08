@@ -5,6 +5,7 @@ scipy
 scikit-learn
 statsmodels
 shap
+jinja2
 jupyter
 papermill
 toml

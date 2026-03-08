@@ -66,6 +66,7 @@ type SampleMeasurements struct {
 	TotalBatcherPosts      uint64
 	TotalBatcherBlocks     uint64
 	TotalBatcherCostRBTC   float64
+	TotalBatcherDataBytes  float64
 }
 
 // DerivedMetrics holds values computed from cumulative measurements.
@@ -151,6 +152,7 @@ func ExperimentSampleCSVHeader() []string {
 		"total_batcher_posts",
 		"total_batcher_blocks",
 		"total_batcher_cost_rbtc",
+		"total_batcher_data_bytes",
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
@@ -222,6 +224,7 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.0f", float64(s.Measurements.TotalBatcherPosts)),
 		fmt.Sprintf("%.0f", float64(s.Measurements.TotalBatcherBlocks)),
 		fmt.Sprintf("%.12f", s.Measurements.TotalBatcherCostRBTC),
+		fmt.Sprintf("%.0f", s.Measurements.TotalBatcherDataBytes),
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
@@ -272,6 +275,7 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		TotalBatcherPosts:      uint64(mv["total_batcher_posts"]),
 		TotalBatcherBlocks:     uint64(mv["total_batcher_blocks"]),
 		TotalBatcherCostRBTC:   mv["total_batcher_cost_rbtc"],
+		TotalBatcherDataBytes:  mv["total_batcher_data_bytes"],
 	}
 }
 
@@ -367,6 +371,7 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		TotalBatcherPosts:      getUint("total_batcher_posts"),
 		TotalBatcherBlocks:     getUint("total_batcher_blocks"),
 		TotalBatcherCostRBTC:   getFloat("total_batcher_cost_rbtc"),
+		TotalBatcherDataBytes:  getFloat("total_batcher_data_bytes"),
 	}
 
 	s.Derived = DerivedMetrics{
@@ -452,6 +457,8 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return float64(s.Measurements.TotalBatcherBlocks)
 	case "total_batcher_cost_rbtc":
 		return s.Measurements.TotalBatcherCostRBTC
+	case "total_batcher_data_bytes":
+		return s.Measurements.TotalBatcherDataBytes
 	case "l2_block":
 		return float64(s.Measurements.L2Block)
 	case "l1_block":

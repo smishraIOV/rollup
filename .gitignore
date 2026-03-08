@@ -39,3 +39,4 @@ cmd/*/rollup-*
 !experiment.example.toml
 !/analysis
 !/analysis/**
+analysis/.venv

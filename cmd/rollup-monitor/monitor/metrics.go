@@ -324,9 +324,10 @@ type MetricsStore struct {
 	TotalDeposits        int64
 	TotalWithdrawals     int64
 	TotalL2Txs           int64
-	TotalBatcherCostRBTC float64 // cumulative batcher L1 posting cost
-	TotalBatcherPosts    int64   // cumulative count of individual batcher L1 txs
-	TotalBatcherBlocks   int64   // cumulative count of L1 blocks containing at least one batcher tx
+	TotalBatcherCostRBTC  float64 // cumulative batcher L1 posting cost
+	TotalBatcherDataBytes float64 // cumulative batcher calldata bytes posted to L1
+	TotalBatcherPosts     int64   // cumulative count of individual batcher L1 txs
+	TotalBatcherBlocks    int64   // cumulative count of L1 blocks containing at least one batcher tx
 
 	// Latest block numbers
 	LatestL2Block uint64
@@ -586,6 +587,9 @@ func (m *MetricsStore) LoadFromCSV(r io.Reader) (lastL2Block uint64, lastL1Block
 			m.L1Balance = parseFloat64(lastRow[16])
 			m.L2Balance = parseFloat64(lastRow[17])
 		}
+		if len(lastRow) >= 36 {
+			m.TotalBatcherDataBytes = parseFloat64(lastRow[35])
+		}
 	}
 
 	// Set latest block numbers
@@ -713,6 +717,9 @@ func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]flo
 	}
 	if v, ok := values["total_batcher_cost_rbtc"]; ok {
 		m.TotalBatcherCostRBTC = v
+	}
+	if v, ok := values["total_batcher_data_bytes"]; ok {
+		m.TotalBatcherDataBytes = v
 	}
 }
 
@@ -852,6 +859,7 @@ func (m *MetricsStore) AddBatcherDataSize(t time.Time, bytes float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.BatcherDataSize, &m.sumBatcherDataSize, "Batcher Data Size", t, bytes)
+	m.TotalBatcherDataBytes += bytes
 }
 
 // AddCompressionRatio records a compression ratio measurement.
@@ -1241,7 +1249,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,compression_ratio_delta,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,compression_ratio_delta,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc,total_batcher_data_bytes")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -1321,7 +1329,7 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		propBal = last.Value
 	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f\n",
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f,%.0f\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
@@ -1357,6 +1365,7 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		batcherBal,
 		propSeqNum,
 		propBal,
+		m.TotalBatcherDataBytes,
 	)
 }
 
@@ -1457,9 +1466,10 @@ type Snapshot struct {
 	TotalDeposits        int64
 	TotalWithdrawals     int64
 	TotalL2Txs           int64
-	TotalBatcherCostRBTC float64
-	TotalBatcherPosts    int64
-	TotalBatcherBlocks   int64
+	TotalBatcherCostRBTC  float64
+	TotalBatcherDataBytes float64
+	TotalBatcherPosts     int64
+	TotalBatcherBlocks    int64
 
 	LatestL1Block uint64
 	LatestL2Block uint64
@@ -1555,6 +1565,7 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["compression_ratio_delta"] = lastVal(m.CompressionRatioDelta)
 	vals["total_l2_txs"] = float64(m.TotalL2Txs)
 	vals["total_batcher_cost_rbtc"] = m.TotalBatcherCostRBTC
+	vals["total_batcher_data_bytes"] = m.TotalBatcherDataBytes
 	vals["total_batcher_posts"] = float64(m.TotalBatcherPosts)
 	vals["total_batcher_blocks"] = float64(m.TotalBatcherBlocks)
 	vals["total_deposits"] = float64(m.TotalDeposits)
@@ -1653,6 +1664,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		TotalWithdrawals:                   m.TotalWithdrawals,
 		TotalL2Txs:                         m.TotalL2Txs,
 		TotalBatcherCostRBTC:               m.TotalBatcherCostRBTC,
+		TotalBatcherDataBytes:              m.TotalBatcherDataBytes,
 		TotalBatcherPosts:                  m.TotalBatcherPosts,
 		TotalBatcherBlocks:                 m.TotalBatcherBlocks,
 		LatestL1Block:                      m.LatestL1Block,

@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/big"
 	"os"
 	"strconv"
@@ -101,6 +102,11 @@ type Runner struct {
 	// fundingPrompt, when non-nil, is called instead of aborting when the L2
 	// account has insufficient balance to send traffic.
 	fundingPrompt FundingPromptFn
+
+	// Adaptive rate controller state (persists across sample ticks).
+	adaptiveLastDecision time.Time    // when the last AIMD decision was made
+	adaptivePendingEMA   float64      // exponential moving average of txpool_pending
+	adaptiveEMAInit      bool         // true after the first pending sample
 }
 
 // NewRunner creates a runner for one experiment run.
@@ -175,7 +181,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	// Initialize the traffic simulator. Fail hard if tx_rate > 0 but the
 	// simulator cannot be created (e.g. bad L2 RPC, invalid private key).
 	var traffic *monitor.TrafficSimulator
-	if monCfg.PrivateKey != "" && r.sim.TxRate.Start() > 0 {
+	if monCfg.PrivateKey != "" && (r.sim.TxRate.Start() > 0 || r.sim.TxRateAdaptive) {
 		ts, err := monitor.NewTrafficSimulator(ctx, monCfg, metrics)
 		if err != nil {
 			return nil, fmt.Errorf("traffic simulator init failed (tx_rate > 0 but cannot send): %w", err)
@@ -223,11 +229,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	const minTotalL2TxsForDerived = 50
 
 	// Data-per-tx tracking
-	var (
-		cumulBatcherDataBytes float64
-		lastBatcherDataSize   float64 // deduplicate repeated last-value reads
-		derivedMetricsReady   bool    // flips once totalL2Txs reaches the threshold
-	)
+	var derivedMetricsReady bool // flips once totalL2Txs reaches the threshold
 
 	// Start timing
 	startTime := time.Now()
@@ -251,7 +253,16 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if traffic != nil && initialRate > 0 {
 		traffic.SetNumAccounts(r.sim.Accounts)
 		traffic.Start(initialRate)
-		r.logger.Info("Traffic started", "rate", initialRate, "accounts", r.sim.Accounts)
+		if r.sim.TxRateAdaptive {
+			r.logger.Info("Traffic started (adaptive max-pressure mode)",
+				"seed_rate", initialRate,
+				"target_pending", r.sim.TxRateTargetPending,
+				"max_rate", r.sim.TxRateMaxRate,
+				"accounts", r.sim.Accounts,
+			)
+		} else {
+			r.logger.Info("Traffic started", "rate", initialRate, "accounts", r.sim.Accounts)
+		}
 	}
 
 	// Start ERC20 traffic
@@ -301,8 +312,17 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			elapsed := time.Since(startTime)
 			progress := float64(elapsed) / float64(effectiveDuration)
 
-			// Evaluate simulation curves and apply dynamic values
-			currentRate := r.sim.TxRate.AtTime(elapsed, effectiveDuration)
+			// Collect current metric values (used by adaptive controller and CSV output).
+			mv := metrics.MetricValues()
+
+			// Evaluate simulation curves and apply dynamic values.
+			// In adaptive mode, the AIMD controller overrides the curve.
+			var currentRate float64
+			if r.sim.TxRateAdaptive && traffic != nil {
+				currentRate = r.adaptiveRate(lastRate, mv, traffic)
+			} else {
+				currentRate = r.sim.TxRate.AtTime(elapsed, effectiveDuration)
+			}
 			if traffic != nil && currentRate != lastRate {
 				if currentRate > 0 && lastRate == 0 {
 					traffic.Start(currentRate)
@@ -403,9 +423,6 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				}
 			}
 
-			// Collect current metric values
-			mv := metrics.MetricValues()
-
 			// Track start values for length-based stopping
 			if startL1Block == 0 && mv["latest_l1_block"] > 0 {
 				startL1Block = uint64(mv["latest_l1_block"])
@@ -441,20 +458,13 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				amortizedL1Cost = totalBatcherCost / totalL2Txs
 			}
 
-			// Track cumulative batcher data bytes (compressed L1 calldata).
-			// batcher_data_size_bytes reports the last batcher post size;
-			// only accumulate when it changes to avoid double-counting.
-			batcherDataSize := mv["batcher_data_size_bytes"]
-			if batcherDataSize > 0 && batcherDataSize != lastBatcherDataSize {
-				cumulBatcherDataBytes += batcherDataSize
-				lastBatcherDataSize = batcherDataSize
-			}
-
 			// Compute amortized compressed/raw data per L2 tx in KB
+			// using the proper cumulative counter from MetricsStore.
+			totalBatcherDataBytes := mv["total_batcher_data_bytes"]
 			compressionRatio := mv["compression_ratio"]
 			var compressedPerTxKB, rawPerTxKB float64
-			if totalL2Txs >= minTotalL2TxsForDerived && cumulBatcherDataBytes > 0 && compressionRatio > 0 {
-				compressedPerTxKB = (cumulBatcherDataBytes / totalL2Txs) / 1024.0
+			if totalL2Txs >= minTotalL2TxsForDerived && totalBatcherDataBytes > 0 && compressionRatio > 0 {
+				compressedPerTxKB = (totalBatcherDataBytes / totalL2Txs) / 1024.0
 				rawPerTxKB = compressedPerTxKB / compressionRatio
 			}
 
@@ -466,8 +476,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 
 			// Compute data throughput: cumulative compressed bytes / elapsed wall time
 			dataThroughputBytesPerS := 0.0
-			if elapsedS := elapsed.Seconds(); elapsedS > 0 && cumulBatcherDataBytes > 0 && totalL2Txs >= minTotalL2TxsForDerived {
-				dataThroughputBytesPerS = cumulBatcherDataBytes / elapsedS
+			if elapsedS := elapsed.Seconds(); elapsedS > 0 && totalBatcherDataBytes > 0 && totalL2Txs >= minTotalL2TxsForDerived {
+				dataThroughputBytesPerS = totalBatcherDataBytes / elapsedS
 			}
 
 			// Build experiment sample
@@ -567,7 +577,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					return false, ferr
 				}
 				if funded {
-					cr := r.sim.TxRate.AtTime(elapsed, effectiveDuration)
+					cr := currentRate
+					if !r.sim.TxRateAdaptive {
+						cr = r.sim.TxRate.AtTime(elapsed, effectiveDuration)
+					}
 					if cr > 0 {
 						traffic.SetNumAccounts(r.sim.Accounts)
 						traffic.Start(cr)
@@ -655,6 +668,73 @@ done:
 	}, nil
 }
 
+// adaptiveRate implements the AIMD (additive increase, multiplicative decrease)
+// rate controller for adaptive max-pressure mode. It reads txpool_pending from
+// the current metrics and adjusts the send rate to keep the mempool near the
+// configured target without flooding it.
+//
+// To avoid oscillations caused by the sample interval being much shorter than
+// the block time, the AIMD decision is throttled to fire at most once per
+// adaptiveDefaultDecisionInterval. Between decisions the previous rate is held.
+// The raw pending signal is smoothed with an EMA to dampen stale-metric noise.
+//
+// When the traffic simulator is auto-paused due to underpriced errors, the
+// controller backs off immediately (bypassing the throttle) and automatically
+// resumes with a bumped gas price.
+func (r *Runner) adaptiveRate(prevRate float64, mv map[string]float64, traffic *monitor.TrafficSimulator) float64 {
+	target := float64(r.sim.TxRateTargetPending)
+	maxRate := r.sim.TxRateMaxRate
+	rawPending := mv["txpool_pending"]
+
+	rate := prevRate
+	if rate <= 0 {
+		rate = adaptiveSeedRate
+	}
+
+	// Handle gas-pause immediately (bypasses throttle).
+	if traffic != nil && traffic.IsPausedForGas() {
+		rate = math.Max(rate*0.3, 1)
+		mul := traffic.GasMultiplier()
+		traffic.SetGasMultiplier(mul * 1.1)
+		traffic.ResumeFromGasPause()
+		r.logger.Info("Adaptive: auto-resumed from gas pause",
+			"new_rate", fmt.Sprintf("%.1f", rate),
+			"gas_multiplier", fmt.Sprintf("%.2f", mul*1.1),
+		)
+		return rate
+	}
+
+	// Update the EMA of pending on every tick (even when we skip the decision).
+	if !r.adaptiveEMAInit {
+		r.adaptivePendingEMA = rawPending
+		r.adaptiveEMAInit = true
+	} else {
+		r.adaptivePendingEMA = adaptiveEMAlpha*rawPending + (1-adaptiveEMAlpha)*r.adaptivePendingEMA
+	}
+
+	// Throttle: only make an AIMD decision once per decision interval.
+	now := time.Now()
+	if !r.adaptiveLastDecision.IsZero() && now.Sub(r.adaptiveLastDecision) < adaptiveDefaultDecisionInterval {
+		return rate
+	}
+	r.adaptiveLastDecision = now
+
+	pending := r.adaptivePendingEMA
+
+	switch {
+	case pending < target*0.5:
+		rate = math.Min(rate*1.3, maxRate)
+	case pending < target:
+		rate = math.Min(rate*1.1, maxRate)
+	case pending > target*2:
+		rate = math.Max(rate*0.5, 1)
+	case pending > target:
+		rate = math.Max(rate*0.8, 1)
+	}
+
+	return rate
+}
+
 // estimateDuration returns a conservative estimate of the run duration based
 // on the configured stopping conditions. Used for pre-funding calculations.
 func (r *Runner) estimateDuration() time.Duration {
@@ -717,6 +797,9 @@ func (r *Runner) prefundForRun(ctx context.Context, monCfg *monitor.Config, metr
 
 	// Conservative estimate: peak_rate × duration × (gas_per_tx + tx_value) × 1.5 buffer.
 	peakRate := r.sim.TxRate.PeakValue()
+	if r.sim.TxRateAdaptive {
+		peakRate = r.sim.TxRateMaxRate
+	}
 	if peakRate <= 0 {
 		return nil
 	}
