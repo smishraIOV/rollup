@@ -264,6 +264,39 @@ value = 0.001
 # erc20_contract_l2 = "0x..."
 
 # ==============================================================================
+# Chain: L2 chain-level parameters that can be swept.
+# These are separate from batcher knobs because they affect the chain itself
+# rather than batcher behaviour.
+# ==============================================================================
+[chain]
+# L2 gas limit, changed at runtime via SystemConfig.setGasLimit() on L1.
+# Requires target.workdir to be set (for the SystemConfigProxy address in
+# l1.json) and a funded owner key (master_private_key from the rollup-node
+# config, or target.private_key as fallback).
+#
+# Single value (set once at start):
+#   gas_limit = 30000000
+#
+# Array (sweep — one run per value, combined with batcher knobs):
+#   gas_limit = [15000000, 30000000, 60000000]
+#
+# 0 or omitted = leave the current on-chain gas limit unchanged.
+# gas_limit = 30000000
+
+# L2 block time in seconds. Changing this requires editing rollup.json and
+# restarting the rollup-node, which the experiment tool handles automatically
+# when --rollup-node-config is provided.
+#
+# Single value:
+#   block_time = 2
+#
+# Array (sweep):
+#   block_time = [1, 2, 4]
+#
+# 0 or omitted = keep the current block time.
+# block_time = 2
+
+# ==============================================================================
 # Batcher: knobs that are FIXED per experiment run.
 # Array values trigger a parameter sweep — one run per combination.
 #

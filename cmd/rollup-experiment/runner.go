@@ -128,6 +128,14 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	// Build a monitor.Config for the collector and traffic simulator
 	monCfg := r.buildMonitorConfig()
 
+	// Resolve chain parameters from rollup.json when not set by the experiment config,
+	// so the CSV always records the actual runtime values.
+	resolvedBlockTime := r.batcher.BlockTime
+	if resolvedBlockTime == 0 && monCfg.Rollup != nil && monCfg.Rollup.BlockTime > 0 {
+		resolvedBlockTime = monCfg.Rollup.BlockTime
+		r.logger.Info("Resolved block_time from rollup.json", "block_time", resolvedBlockTime)
+	}
+
 	// Create metrics store
 	metrics := monitor.NewMetricsStore(10000) // large buffer for experiments
 
@@ -483,8 +491,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					MaxChannelDuration:    r.batcher.MaxChannelDuration,
 					MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
 					MaxPendingTx:          r.batcher.MaxPendingTx,
-					GasLimit:              r.batcher.GasLimit,
-					BlockTime:             r.batcher.BlockTime,
+				GasLimit:              r.batcher.GasLimit,
+				BlockTime:             resolvedBlockTime,
 				},
 				Derived: DerivedMetrics{
 					AmortizedL1CostPerL2Tx:  amortizedL1Cost,
@@ -635,9 +643,11 @@ done:
 	finalMetrics := metrics.MetricValues()
 	duration := time.Since(startTime)
 
+	resolvedCfg := r.batcher
+	resolvedCfg.BlockTime = resolvedBlockTime
 	return &RunResult{
 		RunID:        r.runID,
-		BatcherCfg:   r.batcher,
+		BatcherCfg:   resolvedCfg,
 		CSVPath:      csvPath,
 		RowCount:     rowCount,
 		Duration:     duration,

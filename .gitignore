@@ -30,6 +30,10 @@ go.work.sum
 # Additionally ignore debug binaries
 __debug_*
 
+# Ignore compiled Go binaries in cmd/
+cmd/*/rollup-*
+!cmd/*/*.go
+
 !RSK_COMPATIBILITY_BLOCKERS.md
 !rollup-node.example.toml
 !experiment.example.toml
