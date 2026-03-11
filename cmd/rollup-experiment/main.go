@@ -99,6 +99,25 @@ The experiment is configured via a TOML file that defines:
 				},
 				Action: runDrain,
 			},
+			{
+				Name:      "remove-runs",
+				Usage:     "Remove data for specific experiment runs and regenerate report",
+				ArgsUsage: "<run_ids...>",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:     "dir",
+						Aliases:  []string{"d"},
+						Usage:    "Experiment output directory containing CSV files",
+						Required: true,
+					},
+					&cli.BoolFlag{
+						Name:    "dry-run",
+						Aliases: []string{"n"},
+						Usage:   "Show what would be deleted without actually deleting",
+					},
+				},
+				Action: runRemoveRuns,
+			},
 		},
 	}
 
@@ -649,4 +668,89 @@ func fillBatcherFromNodeConfig(cliCtx *cli.Context, cfg *ExperimentConfig, logge
 	}
 	cfg.Batcher.FillFromNodeConfig(nodeKnobs)
 	logger.Info("Batcher knobs filled from running batcher config", "path", rnc)
+}
+
+// runRemoveRuns handles the remove-runs subcommand.
+func runRemoveRuns(cliCtx *cli.Context) error {
+	dir := cliCtx.String("dir")
+	dryRun := cliCtx.Bool("dry-run")
+
+	if cliCtx.NArg() == 0 {
+		return fmt.Errorf("no run IDs specified; usage: remove-runs --dir <dir> <run_id> [run_id...]")
+	}
+
+	// Parse run IDs from arguments
+	var runIDs []int
+	for _, arg := range cliCtx.Args().Slice() {
+		var id int
+		if _, err := fmt.Sscanf(arg, "%d", &id); err != nil {
+			return fmt.Errorf("invalid run ID %q: must be a number", arg)
+		}
+		runIDs = append(runIDs, id)
+	}
+
+	// Find CSV files to delete
+	var toDelete []string
+	for _, id := range runIDs {
+		csvPath := filepath.Join(dir, fmt.Sprintf("experiment_run_%d.csv", id))
+		if _, err := os.Stat(csvPath); err == nil {
+			toDelete = append(toDelete, csvPath)
+		} else {
+			fmt.Printf("Warning: run %d not found (%s)\n", id, csvPath)
+		}
+	}
+
+	if len(toDelete) == 0 {
+		fmt.Println("No matching run files found.")
+		return nil
+	}
+
+	// Show what will be deleted
+	fmt.Printf("Will delete %d run file(s):\n", len(toDelete))
+	for _, f := range toDelete {
+		fmt.Printf("  - %s\n", f)
+	}
+
+	if dryRun {
+		fmt.Println("\nDry run - no files deleted.")
+		return nil
+	}
+
+	// Delete the files
+	for _, f := range toDelete {
+		if err := os.Remove(f); err != nil {
+			fmt.Printf("Error deleting %s: %v\n", f, err)
+		} else {
+			fmt.Printf("Deleted: %s\n", f)
+		}
+	}
+
+	// Regenerate combined.csv and report.md
+	fmt.Println("\nRegenerating combined.csv and report.md...")
+
+	results, err := CollectRunResults(dir)
+	if err != nil {
+		return fmt.Errorf("collect remaining runs: %w", err)
+	}
+
+	if len(results) == 0 {
+		fmt.Println("No runs remaining. Removing combined.csv and report.md.")
+		os.Remove(filepath.Join(dir, "combined.csv"))
+		os.Remove(filepath.Join(dir, "report.md"))
+		return nil
+	}
+
+	combinedPath := filepath.Join(dir, "combined.csv")
+	if err := CombineCSVs(results, combinedPath); err != nil {
+		return fmt.Errorf("regenerate combined.csv: %w", err)
+	}
+	fmt.Printf("Regenerated: %s (%d runs)\n", combinedPath, len(results))
+
+	reportPath := filepath.Join(dir, "report.md")
+	if err := GenerateReport(results, reportPath); err != nil {
+		return fmt.Errorf("regenerate report: %w", err)
+	}
+	fmt.Printf("Regenerated: %s\n", reportPath)
+
+	return nil
 }
