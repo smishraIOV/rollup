@@ -417,3 +417,40 @@ func MaxRunIDInDir(dir string) int {
 	}
 	return maxID
 }
+
+// NextRunIDInDir returns the next run ID to use based on the given strategy.
+// Strategies:
+//   - "max" (default): returns MaxRunIDInDir(dir) + 1, continuing past the highest existing ID
+//   - "min": returns the smallest unused positive integer (fills gaps)
+func NextRunIDInDir(dir string, strategy string) int {
+	pattern := filepath.Join(dir, "experiment_run_*.csv")
+	matches, _ := filepath.Glob(pattern)
+
+	if len(matches) == 0 {
+		return 1
+	}
+
+	// Collect existing IDs
+	existing := make(map[int]bool)
+	maxID := 0
+	for _, m := range matches {
+		if id, err := RunIDFromCSVPath(m); err == nil {
+			existing[id] = true
+			if id > maxID {
+				maxID = id
+			}
+		}
+	}
+
+	switch strategy {
+	case "min":
+		// Find smallest unused ID starting from 1
+		for i := 1; ; i++ {
+			if !existing[i] {
+				return i
+			}
+		}
+	default: // "max" or unrecognized
+		return maxID + 1
+	}
+}

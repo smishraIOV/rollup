@@ -45,23 +45,28 @@
 # ==============================================================================
 [target]
 # L1 RPC endpoint (RSK testnet or regtest)
+# Required — no default
 l1_rpc = "https://public-node.testnet.rsk.co"
 # l1_rpc = "http://127.0.0.1:7777"
 
 # L2 execution engine RPC (op-geth)
+# Default: "http://127.0.0.1:8545"
 l2_rpc = "http://127.0.0.1:8545"
 
 # op-node consensus RPC (for safe/unsafe head tracking via optimism_syncStatus)
+# Default: "http://127.0.0.1:9545"
 node_rpc = "http://127.0.0.1:9545"
 
 # Private key (hex) used for traffic generation and bridge operations.
 # Can include or omit the 0x prefix. Also accepted via env EXPERIMENT_PRIVATE_KEY.
 # This account must be funded on both L1 and L2.
+# Required — no default
 private_key = ""
 
 # Deployment working directory containing rollup.json and l1.json.
 # These files are needed for batcher detection, batch inbox address, and
 # bridge contract addresses. Typically a path like "./33_04_02_2026_300146".
+# Required for bridge operations and batcher validation — no default
 workdir = ""
 
 # Prometheus metrics endpoint of the op-batcher.
@@ -70,7 +75,7 @@ workdir = ""
 # "Compression Ratio" chart falls back to showing raw calldata byte sizes,
 # which can be misleading (values in the thousands instead of 0–1).
 # Default: "http://127.0.0.1:7300/metrics"
-# batcher_metrics_url = "http://127.0.0.1:7300/metrics"
+batcher_metrics_url = "http://127.0.0.1:7300/metrics"
 
 # Batcher admin RPC endpoint for controlling the batcher via RPC.
 # When set (and no batcher binary is specified), the experiment controls the
@@ -90,11 +95,13 @@ workdir = ""
 # Prometheus metrics endpoints for op-node and op-proposer.
 # Enables derivation health, proposer progress, and enhanced batcher pipeline
 # metrics in the live TUI and CSV output.
+# Default: not set
 # node_metrics_url = "http://127.0.0.1:7301/metrics"
 # proposer_metrics_url = "http://127.0.0.1:7302/metrics"
 
 # pprof endpoints for runtime profiling (heap memory, goroutine counts).
 # Polled on a slow cadence (every 30s) for the "Process Health" chart.
+# Default: not set
 # node_pprof_url = "http://127.0.0.1:6061"
 # batcher_pprof_url = "http://127.0.0.1:6063"
 # proposer_pprof_url = "http://127.0.0.1:6062"
@@ -123,23 +130,26 @@ length = "10m"
 # to avoid single-account nonce bottlenecks at high rates.
 # Each account is deterministically derived from the master private key and
 # auto-funded from the master before traffic begins.
+# Default: 1
 accounts = 10
 
 # If true, all simple txs use the sender as the recipient (self-transfers).
 # This is the cheapest tx type (21000 gas) and isolates L2 throughput
 # measurement from contract execution overhead.
+# Default: false
 only_monologues = false
 
 # How often to snapshot metrics and write a CSV row.
 # This is the temporal resolution of the output data. Shorter intervals give
 # finer-grained curves but larger CSV files.
-sample_interval = "1s"
+# Default: "2s"
+sample_interval = "2s"
 
 # After the experiment finishes, sweep remaining RBTC (and ERC20) balances
 # from derived traffic accounts back to the master account. Set to false to
 # leave funds in derived accounts (useful for debugging or re-running).
 # Default: true
-# drain_on_exit = true
+drain_on_exit = true
 
 # --- Simple L2 transactions ---
 [simulation.simple_tx]
@@ -184,9 +194,10 @@ sample_interval = "1s"
 #       metrics collection lags behind reality.
 #
 #   Disabled:
-#     rate = 0.0
+#     rate = 0
 #
-rate = [1.0, 10.0, 50.0]
+# Default: 0 (disabled)
+rate = 1.0
 
 # Value per transaction in RBTC.
 # 0 sends zero-value self-transfers (cheapest, 21000 gas).
@@ -198,8 +209,10 @@ rate = [1.0, 10.0, 50.0]
 #   value = [0.001, 0.01]                         # ramp from 0.001 to 0.01 RBTC
 #   value = { random = true, min = 0, max = 0.01 }  # random value per tick
 #   value = { base = 0.005, jitter = 0.002 }      # 0.005 ± 0.002 RBTC
-#   value = "0.001"                                # string form also accepted
-value = { random = true, min = 0.01, max = 0.001 }
+#   value = "0.001"                               # string form also accepted
+#
+# Default: 0
+value = 0
 
 # Calldata size in bytes to attach to each simple transaction.
 # When 0 (default), transactions carry no calldata (plain value transfers,
@@ -207,7 +220,8 @@ value = { random = true, min = 0.01, max = 0.001 }
 # the gas limit is computed per EVM rules (21000 + 16 per non-zero byte +
 # 4 per zero byte). Useful for measuring compression efficiency with
 # realistic data payloads.
-# calldata_size = 0
+# Default: 0
+calldata_size = 0
 
 # --- RBTC deposits (L1 -> L2 via OptimismPortal) ---
 [simulation.deposit_rbtc]
@@ -228,6 +242,7 @@ value = { random = true, min = 0.01, max = 0.001 }
 #   Base curve + jitter:
 #     rate = { base = 0.1, jitter = 0.05 }
 #
+# Default: 0 (disabled)
 rate = 0
 
 # Amount of RBTC per deposit. The master account on L1 must have sufficient
@@ -238,19 +253,20 @@ rate = 0
 #   value = [0.001, 0.01, 0.05]                     # ramp up over time
 #   value = { random = true, min = 0.001, max = 0.1 } # random per deposit
 #   value = { base = 0.01, jitter = 0.005 }          # 0.01 ± 0.005
-# Default: 0.001 RBTC = 67775 USD/RBTC * 0.001 RBTC = $67.775 per rate point
+#
+# Default: 0.001 RBTC
 value = 0.001
 
 # --- ERC20 deposits (L1 -> L2 via L1StandardBridge) ---
 [simulation.deposit_erc20]
 # Rate: deposits per second. Supports the same curve syntax as deposit_rbtc rate.
-# 0 = disabled.
+# Default: 0 (disabled)
 rate = 0
 
 # Amount of ERC20 tokens per deposit (in token units, e.g. 0.001).
 # This is going to be USDRIF, so the value is in USDRIF units.
 # Supports the same curve syntax as other value fields.
-# Default: 0.001 = 1 USD/USDRIF * 0.001 USDRIF = $0.001 per rate point
+# Default: 0.001
 value = 0.001
 
 # L1 ERC20 contract address. Leave empty to use a mock ERC20 from OpenZeppelin.
@@ -263,7 +279,6 @@ value = 0.001
 # --- RBTC withdrawals (L2 -> L1 via L2ToL1MessagePasser + OptimismPortal) ---
 [simulation.withdraw_rbtc]
 # Rate: withdrawals per second. Supports the same curve syntax as deposit rate.
-# 0 = disabled.
 #
 # Note: withdrawals are long-running operations (initiate on L2, then prove +
 # finalize on L1 after the dispute game resolves). The rate controls how often
@@ -278,6 +293,7 @@ value = 0.001
 #   Base curve + jitter:
 #     rate = { base = 0.02, jitter = 0.01 }
 #
+# Default: 0 (disabled)
 rate = 0
 
 # Amount of RBTC per withdrawal.
@@ -288,7 +304,7 @@ value = 0.001
 # --- ERC20 withdrawals (L2 -> L1 via L2StandardBridge) ---
 [simulation.withdraw_erc20]
 # Rate: withdrawals per second. Supports the same curve syntax as withdraw_rbtc rate.
-# 0 = disabled.
+# Default: 0 (disabled)
 rate = 0
 
 # Amount of ERC20 tokens per withdrawal (in token units).
@@ -318,8 +334,8 @@ value = 0.001
 # Array (sweep — one run per value, combined with batcher knobs):
 #   gas_limit = [15000000, 30000000, 60000000]
 #
-# 0 or omitted = leave the current on-chain gas limit unchanged.
-# gas_limit = 30000000
+# Default: 0 (leave the current on-chain gas limit unchanged)
+gas_limit = 0
 
 # L2 block time in seconds. Changing this requires editing rollup.json and
 # restarting the rollup-node, which the experiment tool handles automatically
@@ -331,13 +347,29 @@ value = 0.001
 # Array (sweep):
 #   block_time = [1, 2, 4]
 #
-# 0 or omitted = keep the current block time.
-# block_time = 2
+# Default: 0 (keep the current block time)
+block_time = 0
 
 # ==============================================================================
 # Run Start Conditions: thresholds that must be met before starting each run.
 # This ensures consistent initial state across runs by waiting for the batcher
 # to drain its queue before beginning a new run.
+
+# ==============================================================================
+# Run ID Strategy
+# ==============================================================================
+# How to assign run IDs when adding new experiment runs to an existing directory.
+#
+#   "max" (default): Continue past the highest existing run ID.
+#                    If runs 1,2,3,7,8 exist, next run is 9.
+#
+#   "min": Fill gaps by using the smallest unused positive integer.
+#          If runs 1,2,3,7,8 exist, next run is 4.
+#
+# This is useful after using `remove-runs` to delete specific runs and wanting
+# to fill the gaps rather than continue numbering.
+next_run_strategy = "max"
+
 # ==============================================================================
 [run_start_conditions]
 # Maximum pending blocks in the batcher queue before starting a run.
@@ -348,7 +380,7 @@ pending_blocks = 500
 
 # Maximum safe head lag (unsafe L2 head - safe L2 head) before starting a run.
 # Set to a number to wait until safe_lag <= this value.
-# Set to "any" to disable this condition (default).
+# Set to "any" to disable this condition.
 # Default: "any"
 safe_lag = "any"
 
@@ -361,6 +393,19 @@ timeout = "5m"
 # Set to true if you want to ensure the batcher is in a good state before starting.
 # Default: false (only check between runs, not before the first one)
 on_first_run = false
+
+# Pause the sequencer while waiting for conditions to be met.
+# This stops L2 block production, allowing the batcher to catch up without
+# new blocks being added to its queue. The sequencer is automatically
+# restarted when conditions are met or on timeout.
+# Default: false
+pause_sequencer = false
+
+# Periodically call admin_flushBatcher while waiting for conditions.
+# This forces the batcher to post pending data immediately rather than
+# waiting for channels to fill. Flushes every 30 seconds during the wait.
+# Default: false
+flush_batcher = false
 
 # ==============================================================================
 # Batcher: knobs that are FIXED per experiment run.
@@ -382,20 +427,23 @@ on_first_run = false
 # This is the main driver for L1 posting cost vs latency tradeoff.
 # Larger values pack more L2 data per L1 tx but cost more gas per post.
 # Default: 120000 (120 KB). Array = sweep across values.
-max_l1_tx_size = [60000, 120000]
+max_l1_tx_size = 120000
 
 # Maximum L1 blocks to keep a channel open before it is sealed and posted.
 # 0 = unlimited (channel stays open until full). Setting this lower forces
 # more frequent L1 posts but reduces L2-to-L1 data latency.
+# Default: 0
 max_channel_duration = 0
 
 # Maximum number of L2 blocks that can be packed into a single span batch.
 # 0 = unlimited. Relevant only when batch_type = 1 (SpanBatch).
 # Has no effect when batch_type = 0 (SingularBatch).
+# Default: 0
 max_blocks_per_span_batch = 0
 
 # Maximum number of L1 transactions that can be in-flight simultaneously.
 # Higher values allow parallel L1 posting but risk nonce conflicts.
+# Default: 1
 max_pending_tx = 1
 
 # Batch type: 0 = SingularBatch, 1 = SpanBatch.
@@ -403,6 +451,7 @@ max_pending_tx = 1
 # the Delta upgrade to be active (fork order: Regolith > Canyon > Delta).
 # Runs with unsupported batch_type are automatically skipped based on
 # the rollup.json fork schedule.
+# Default: 0 (SingularBatch)
 batch_type = 0
 
 # Compression algorithm for channel data.
@@ -412,12 +461,14 @@ batch_type = 0
 # (fork order: Regolith > Canyon > Delta > Ecotone > Fjord).
 # Runs with unsupported compression_algo are automatically skipped based on
 # the rollup.json fork schedule.
+# Default: "zlib"
 compression_algo = "zlib"
 
 # Safety margin in L1 blocks subtracted from the channel timeout.
 # Ensures the channel is sealed early enough to be included on L1
 # before the timeout expires.
-# sub_safety_margin = 10
+# Default: 10
+sub_safety_margin = 10
 
 # ==============================================================================
 # Measurements: which metrics to collect
@@ -427,6 +478,7 @@ compression_algo = "zlib"
 # ==============================================================================
 [measurements]
 # Enable all measurements (overrides individual flags below).
+# Default: false (individual measurements must be enabled)
 enable_all = true
 
 # Or selectively enable specific measurements:
@@ -488,29 +540,29 @@ enable_all = true
 #   "l1_fee_pressure"       — L1 base fee (gwei) and gas bumps (multi-series)
 #   "deposits_withdrawals"  — Deposit and withdrawal counts (full-width)
 #
-# Default: all panels except batcher_data_size, batcher_pipeline, l1_fee_pressure.
+# Default: all available panels
 # panels = ["tps", "l2_tx_cost", "l2_tx_speed", "txs_per_block", "batcher_post_cost", "compression_ratio", "deposits_withdrawals"]
 
 # Show the action log panel below the charts.
 # The action log displays experiment progress, warnings, and errors.
 # Default: true
-# show_log = true
+show_log = true
 
 # Number of visible log lines in the compact action log panel.
 # The full log is always accessible via the 'l' key overlay.
 # Default: 3
-# log_lines = 3
+log_lines = 3
 
 # Maximum number of log entries kept in the ring buffer.
 # Older entries are discarded when the buffer is full.
 # Default: 200
-# log_buffer_size = 200
+log_buffer_size = 200
 
 # Default time window for chart X-axis (Go duration syntax).
 # Charts auto-fit to data on first load, but this sets the initial window
 # and the baseline for zoom reset (0 key).
 # Default: "5m"
-# time_window = "5m"
+time_window = "5m"
 
 # Automatically exit the process when all experiment runs complete.
 # When false (default), the live TUI stays open after runs finish so you
@@ -518,4 +570,4 @@ enable_all = true
 # When true, the process exits immediately after generating the report,
 # which is useful for unattended or scripted runs.
 # Default: false
-# auto_quit = false
+auto_quit = false

@@ -375,11 +375,16 @@ func runExperiment(cliCtx *cli.Context) error {
 	}
 
 	// Scan output dir for existing CSVs to support incremental runs.
-	// When the user re-runs into the same directory, new run IDs continue
-	// past the highest existing one so previous data is preserved.
+	// Determine run ID strategy: "max" continues past highest, "min" fills gaps.
+	runStrategy := cfg.NextRunStrategy
+	if runStrategy == "" {
+		runStrategy = "max"
+	}
 	existingMaxRunID := MaxRunIDInDir(outputDir)
 	if existingMaxRunID > 0 {
-		logger.Info("Found existing experiment data in output dir", "max_run_id", existingMaxRunID)
+		logger.Info("Found existing experiment data in output dir",
+			"max_run_id", existingMaxRunID,
+			"next_run_strategy", runStrategy)
 	}
 
 	// Run experiments
@@ -387,7 +392,13 @@ func runExperiment(cliCtx *cli.Context) error {
 	var lastBlockTime uint64
 	lastGasLimit := currentGasLimit
 	for i, batcherCfg := range batcherRuns {
-		runID := existingMaxRunID + i + 1
+		// Determine run ID based on strategy
+		var runID int
+		if runStrategy == "min" {
+			runID = NextRunIDInDir(outputDir, "min")
+		} else {
+			runID = existingMaxRunID + i + 1
+		}
 		logger.Info("=== Starting experiment run ===",
 			"run", runID,
 			"total_runs", len(batcherRuns),

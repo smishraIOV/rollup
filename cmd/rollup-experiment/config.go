@@ -39,13 +39,14 @@ const (
 
 // ExperimentConfig is the top-level TOML experiment configuration.
 type ExperimentConfig struct {
-	Target      TargetConfig         `toml:"target"`
-	Simulation  SimulationConfig     `toml:"simulation"`
-	Batcher     BatcherKnobs         `toml:"batcher"`
-	Chain       ChainKnobs           `toml:"chain"`
-	Measurement MeasurementConfig    `toml:"measurements"`
-	Live        LiveConfig           `toml:"live"`
-	RunStart    RunStartConditions   `toml:"run_start_conditions"`
+	Target          TargetConfig         `toml:"target"`
+	Simulation      SimulationConfig     `toml:"simulation"`
+	Batcher         BatcherKnobs         `toml:"batcher"`
+	Chain           ChainKnobs           `toml:"chain"`
+	Measurement     MeasurementConfig    `toml:"measurements"`
+	Live            LiveConfig           `toml:"live"`
+	RunStart        RunStartConditions   `toml:"run_start_conditions"`
+	NextRunStrategy string               `toml:"next_run_strategy"`
 }
 
 // LiveConfig configures the analysis TUI shown in --live mode.
@@ -90,10 +91,12 @@ func (tv *ThresholdValue) UnmarshalTOML(data interface{}) error {
 // RunStartConditions defines thresholds that must be met before starting each
 // experiment run. This ensures consistent initial state across runs.
 type RunStartConditions struct {
-	PendingBlocks ThresholdValue `toml:"pending_blocks"`
-	SafeLag       ThresholdValue `toml:"safe_lag"`
-	Timeout       string         `toml:"timeout"`
-	OnFirstRun    *bool          `toml:"on_first_run"`
+	PendingBlocks   ThresholdValue `toml:"pending_blocks"`
+	SafeLag         ThresholdValue `toml:"safe_lag"`
+	Timeout         string         `toml:"timeout"`
+	OnFirstRun      *bool          `toml:"on_first_run"`
+	PauseSequencer  *bool          `toml:"pause_sequencer"`
+	FlushBatcher    *bool          `toml:"flush_batcher"`
 }
 
 // ResolvedRunStartConditions holds the parsed run start conditions with defaults applied.
@@ -104,6 +107,8 @@ type ResolvedRunStartConditions struct {
 	SafeLagAny       bool
 	Timeout          time.Duration
 	OnFirstRun       bool
+	PauseSequencer   bool
+	FlushBatcher     bool
 }
 
 // ResolveRunStartConditions applies defaults and returns resolved conditions.
@@ -138,6 +143,14 @@ func ResolveRunStartConditions(rsc RunStartConditions) ResolvedRunStartCondition
 
 	if rsc.OnFirstRun != nil {
 		r.OnFirstRun = *rsc.OnFirstRun
+	}
+
+	if rsc.PauseSequencer != nil {
+		r.PauseSequencer = *rsc.PauseSequencer
+	}
+
+	if rsc.FlushBatcher != nil {
+		r.FlushBatcher = *rsc.FlushBatcher
 	}
 
 	return r
