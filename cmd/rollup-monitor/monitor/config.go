@@ -38,6 +38,7 @@ type MonitorConfig struct {
 	USDRIFTokenL2      string  `toml:"usdrif_token_l2"`
 	BridgeAmountUSDRIF string  `toml:"bridge_amount_usdrif"`
 	BatcherMetricsURL  string  `toml:"batcher_metrics_url"`
+	ScanKeys           []string `toml:"scan_keys"` // Private keys for derived account scanning
 
 	// Prometheus metrics endpoints for op-node and op-proposer
 	NodeMetricsURL     string `toml:"node_metrics_url"`
@@ -87,6 +88,7 @@ type Config struct {
 	ERC20TrafficRate   float64
 	ERC20TrafficValue  float64 // ERC20 transfer amount (in token units, e.g. 100)
 	TxCalldataSize     int     // Bytes of random calldata to attach to simple txs (0 = none)
+	ScanKeys           []string // Private keys for derived account scanning
 
 	Rollup  *RollupConfig
 	L1Addrs L1Contracts
@@ -169,6 +171,7 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 		NodePprofURL:       file.Monitor.NodePprofURL,
 		BatcherPprofURL:    file.Monitor.BatcherPprofURL,
 		ProposerPprofURL:   file.Monitor.ProposerPprofURL,
+		ScanKeys:           normalizeScanKeys(file.Monitor.ScanKeys),
 	}
 
 	// CLI flag overrides
@@ -246,6 +249,18 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 // NormalizePrivateKey strips 0x prefix and whitespace.
 func NormalizePrivateKey(pk string) string {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(pk), "0x"))
+}
+
+// normalizeScanKeys normalizes an array of private keys.
+func normalizeScanKeys(keys []string) []string {
+	var result []string
+	for _, k := range keys {
+		normalized := NormalizePrivateKey(k)
+		if normalized != "" {
+			result = append(result, normalized)
+		}
+	}
+	return result
 }
 
 // --- Rollup config loading (from workdir) ---

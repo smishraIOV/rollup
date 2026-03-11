@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +11,9 @@ import (
 	"github.com/NimbleMarkets/ntcharts/linechart/timeserieslinechart"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/jurajpiar/rollup/internal/keyderive"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -167,6 +171,7 @@ var cmdRegistry = []cmdRegistryEntry{
 	{"zoom reset", "Reset zoom on selected chart"},
 	{"set", "Set config value"},
 	{"info", "Show connection details & balances"},
+	{"scan", "Scan derived accounts (all configured or :scan <key>)"},
 	{"events clear", "Clear completed/failed events"},
 	{"help", "Show help"},
 	{"quit", "Quit"},
@@ -274,6 +279,14 @@ var (
 	batcherUnknownStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))            // dim grey
 )
 
+// DerivedAccountBalance holds balance info for a derived account.
+type DerivedAccountBalance struct {
+	Role    string
+	Address string
+	L1Bal   float64
+	L2Bal   float64
+}
+
 // Model is the Bubble Tea model for the monitor TUI.
 type Model struct {
 	ctx     context.Context
@@ -337,6 +350,13 @@ type Model struct {
 
 	// Info overlay
 	showInfo bool
+
+	// Derived accounts panel (inside info overlay)
+	derivedKeyInput       string                  // hex key input buffer
+	derivedKeyInputActive bool                    // input field focused
+	derivedAccounts       []DerivedAccountBalance // cached scan results
+	derivedAccountsScroll int                     // scroll offset for results list
+	derivedAccountsLoading bool                   // scanning in progress
 
 	// Formula overlay (shows calculation for the selected chart)
 	showFormula bool
@@ -756,13 +776,73 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 
-		// When info overlay is visible, dismiss on Esc or any key.
+		// When info overlay is visible, handle derived accounts input and navigation.
 		if m.showInfo {
-			switch msg.String() {
-			case "ctrl+c":
+			key := msg.String()
+			switch {
+			case key == "ctrl+c":
 				return m, tea.Quit
+			case key == "tab":
+				m.derivedKeyInputActive = !m.derivedKeyInputActive
+				return m, nil
+			case m.derivedKeyInputActive:
+				switch key {
+				case "enter":
+					if m.derivedKeyInput != "" {
+						m.derivedAccountsLoading = true
+						m.derivedKeyInputActive = false
+						// If showing "(N configured keys)", scan all; otherwise scan the entered key
+						if strings.HasPrefix(m.derivedKeyInput, "(") && strings.HasSuffix(m.derivedKeyInput, "configured keys)") {
+							return m, m.scanDerivedAccountsCmd("") // Empty = scan all
+						}
+						return m, m.scanDerivedAccountsCmd(m.derivedKeyInput)
+					}
+					return m, nil
+				case "esc":
+					m.derivedKeyInput = ""
+					m.derivedKeyInputActive = false
+					return m, nil
+				case "backspace":
+					if len(m.derivedKeyInput) > 0 {
+						m.derivedKeyInput = m.derivedKeyInput[:len(m.derivedKeyInput)-1]
+					}
+					return m, nil
+				default:
+					// Accept pasted content: filter to hex characters only
+					for _, c := range key {
+						if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == 'x' {
+							m.derivedKeyInput += string(c)
+						}
+					}
+					return m, nil
+				}
+			case key == "j", key == "down":
+				maxScroll := len(m.derivedAccounts) - 8
+				if maxScroll < 0 {
+					maxScroll = 0
+				}
+				if m.derivedAccountsScroll < maxScroll {
+					m.derivedAccountsScroll++
+				}
+				return m, nil
+			case key == "k", key == "up":
+				if m.derivedAccountsScroll > 0 {
+					m.derivedAccountsScroll--
+				}
+				return m, nil
+			case key == "esc":
+				m.showInfo = false
+				m.derivedKeyInput = ""
+				m.derivedKeyInputActive = false
+				m.derivedAccounts = nil
+				m.derivedAccountsScroll = 0
+				return m, nil
 			default:
 				m.showInfo = false
+				m.derivedKeyInput = ""
+				m.derivedKeyInputActive = false
+				m.derivedAccounts = nil
+				m.derivedAccountsScroll = 0
 				return m, nil
 			}
 		}
@@ -971,6 +1051,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case retryActionMsg:
 		return m.executeCommand(msg.key)
+
+	case derivedAccountsScanMsg:
+		m.derivedAccountsLoading = false
+		if msg.err != nil {
+			m.metrics.AppendLog("[info] derived accounts scan failed: %v", msg.err)
+		} else {
+			m.derivedAccounts = msg.accounts
+			m.derivedAccountsScroll = 0
+		}
+		return m, nil
 
 	case tickMsg:
 		m.refreshCharts()
@@ -1215,7 +1305,42 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 
 	case "info":
 		m.showInfo = true
+		// Auto-populate with configured keys info if not already set
+		if m.derivedKeyInput == "" {
+			allKeys := len(m.cfg.ScanKeys)
+			if m.cfg.PrivateKey != "" {
+				allKeys++
+			}
+			if allKeys > 0 {
+				m.derivedKeyInput = fmt.Sprintf("(%d configured keys)", allKeys)
+			}
+		}
 		return m, nil
+
+	// --- Scan derived accounts ---
+
+	case "scan":
+		var keyToScan string
+		if len(args) > 0 {
+			// Specific key provided
+			keyToScan = strings.TrimPrefix(args[0], "0x")
+			m.derivedKeyInput = keyToScan
+		} else {
+			// Scan all configured keys
+			allKeys := len(m.cfg.ScanKeys)
+			if m.cfg.PrivateKey != "" {
+				allKeys++
+			}
+			if allKeys == 0 {
+				m.metrics.AppendLog("[cmd] no keys configured (set private_key or scan_keys)")
+				return m, nil
+			}
+			m.derivedKeyInput = fmt.Sprintf("(%d configured keys)", allKeys)
+			keyToScan = "" // Empty means scan all
+		}
+		m.derivedAccountsLoading = true
+		m.showInfo = true
+		return m, m.scanDerivedAccountsCmd(keyToScan)
 
 	// --- Events ---
 
@@ -2133,90 +2258,191 @@ func (m Model) renderInfoOverlay(snap Snapshot) string {
 		return labelStyle.Render(label) + valStyle.Render(value)
 	}
 
-	var lines []string
-	lines = append(lines, titleStyle.Render("Connection & Account Info"))
-	lines = append(lines, "")
+	// Left column: existing connection info
+	var leftLines []string
 
 	// Balances
-	lines = append(lines, sectionStyle.Render("Balances"))
-	lines = append(lines, row("L1 RBTC:", fmt.Sprintf("%.6f", snap.L1Balance)))
-	lines = append(lines, row("L2 RBTC:", fmt.Sprintf("%.6f", snap.L2Balance)))
-	lines = append(lines, row("L1 USDRIF:", fmt.Sprintf("%.6f", snap.L1USDRIFBalance)))
-	lines = append(lines, row("L2 USDRIF:", fmt.Sprintf("%.6f", snap.L2USDRIFBalance)))
-	lines = append(lines, "")
+	leftLines = append(leftLines, sectionStyle.Render("Balances"))
+	leftLines = append(leftLines, row("L1 RBTC:", fmt.Sprintf("%.6f", snap.L1Balance)))
+	leftLines = append(leftLines, row("L2 RBTC:", fmt.Sprintf("%.6f", snap.L2Balance)))
+	leftLines = append(leftLines, row("L1 USDRIF:", fmt.Sprintf("%.6f", snap.L1USDRIFBalance)))
+	leftLines = append(leftLines, row("L2 USDRIF:", fmt.Sprintf("%.6f", snap.L2USDRIFBalance)))
+	leftLines = append(leftLines, "")
 
 	// RPCs
-	lines = append(lines, sectionStyle.Render("RPCs"))
-	lines = append(lines, row("L1 RPC:", redactURL(m.cfg.L1RPC)))
-	lines = append(lines, row("L2 RPC:", redactURL(m.cfg.L2RPC)))
-	lines = append(lines, row("op-node RPC:", redactURL(m.cfg.NodeRPC)))
-	lines = append(lines, "")
+	leftLines = append(leftLines, sectionStyle.Render("RPCs"))
+	leftLines = append(leftLines, row("L1 RPC:", redactURL(m.cfg.L1RPC)))
+	leftLines = append(leftLines, row("L2 RPC:", redactURL(m.cfg.L2RPC)))
+	leftLines = append(leftLines, row("op-node RPC:", redactURL(m.cfg.NodeRPC)))
+	leftLines = append(leftLines, "")
 
 	// Chain IDs
-	lines = append(lines, sectionStyle.Render("Chain IDs"))
+	leftLines = append(leftLines, sectionStyle.Render("Chain IDs"))
 	if m.cfg.Rollup != nil {
-		lines = append(lines, row("L1 Chain ID:", fmt.Sprintf("%d", m.cfg.Rollup.L1ChainID)))
-		lines = append(lines, row("L2 Chain ID:", fmt.Sprintf("%d", m.cfg.Rollup.L2ChainID)))
+		leftLines = append(leftLines, row("L1 Chain ID:", fmt.Sprintf("%d", m.cfg.Rollup.L1ChainID)))
+		leftLines = append(leftLines, row("L2 Chain ID:", fmt.Sprintf("%d", m.cfg.Rollup.L2ChainID)))
 	} else {
-		lines = append(lines, row("L1 Chain ID:", "(unknown)"))
-		lines = append(lines, row("L2 Chain ID:", "(unknown)"))
+		leftLines = append(leftLines, row("L1 Chain ID:", "(unknown)"))
+		leftLines = append(leftLines, row("L2 Chain ID:", "(unknown)"))
 	}
-	lines = append(lines, "")
+	leftLines = append(leftLines, "")
 
 	// Contracts
-	lines = append(lines, sectionStyle.Render("Key Contracts"))
+	leftLines = append(leftLines, sectionStyle.Render("Key Contracts"))
 	if m.cfg.L1Addrs != nil {
-		lines = append(lines, row("OptimismPortal:", m.cfg.L1Addrs.OptimismPortal().Hex()))
-		lines = append(lines, row("L1StandardBridge:", m.cfg.L1Addrs.L1StandardBridge().Hex()))
-		lines = append(lines, row("DisputeGameFactory:", m.cfg.L1Addrs.DisputeGameFactory().Hex()))
+		leftLines = append(leftLines, row("OptimismPortal:", m.cfg.L1Addrs.OptimismPortal().Hex()))
+		leftLines = append(leftLines, row("L1StandardBridge:", m.cfg.L1Addrs.L1StandardBridge().Hex()))
+		leftLines = append(leftLines, row("DisputeGameFactory:", m.cfg.L1Addrs.DisputeGameFactory().Hex()))
 	}
 	if m.cfg.Rollup != nil {
-		lines = append(lines, row("BatchInbox:", m.cfg.Rollup.BatchInbox().Hex()))
-		lines = append(lines, row("DepositContract:", m.cfg.Rollup.DepositContract().Hex()))
+		leftLines = append(leftLines, row("BatchInbox:", m.cfg.Rollup.BatchInbox().Hex()))
+		leftLines = append(leftLines, row("DepositContract:", m.cfg.Rollup.DepositContract().Hex()))
 	}
-	lines = append(lines, "")
+	leftLines = append(leftLines, "")
 
 	// Account
-	lines = append(lines, sectionStyle.Render("Account"))
+	leftLines = append(leftLines, sectionStyle.Render("Account"))
 	if m.l1Sender != nil {
-		lines = append(lines, row("EOA:", m.l1Sender.Address().Hex()))
+		leftLines = append(leftLines, row("EOA:", m.l1Sender.Address().Hex()))
 	} else if m.cfg.PrivateKey != "" {
-		lines = append(lines, row("EOA:", "(sender not initialized)"))
+		leftLines = append(leftLines, row("EOA:", "(sender not initialized)"))
 	} else {
-		lines = append(lines, row("EOA:", "(no private key set)"))
+		leftLines = append(leftLines, row("EOA:", "(no private key set)"))
 	}
-	lines = append(lines, "")
+	leftLines = append(leftLines, "")
 
 	// Config
-	lines = append(lines, sectionStyle.Render("Config"))
-	lines = append(lines, row("Workdir:", m.cfg.WorkDir))
-	lines = append(lines, row("Bridge RBTC:", m.cfg.BridgeAmountRBTC))
-	lines = append(lines, row("Bridge USDRIF:", m.cfg.BridgeAmountUSDRIF))
+	leftLines = append(leftLines, sectionStyle.Render("Config"))
+	leftLines = append(leftLines, row("Workdir:", m.cfg.WorkDir))
+	leftLines = append(leftLines, row("Bridge RBTC:", m.cfg.BridgeAmountRBTC))
+	leftLines = append(leftLines, row("Bridge USDRIF:", m.cfg.BridgeAmountUSDRIF))
 	if m.cfg.USDRIFTokenL1 != "" {
-		lines = append(lines, row("USDRIF Token L1:", m.cfg.USDRIFTokenL1))
+		leftLines = append(leftLines, row("USDRIF Token L1:", m.cfg.USDRIFTokenL1))
 	}
 	if m.cfg.USDRIFTokenL2 != "" {
-		lines = append(lines, row("USDRIF Token L2:", m.cfg.USDRIFTokenL2))
+		leftLines = append(leftLines, row("USDRIF Token L2:", m.cfg.USDRIFTokenL2))
 	}
-	lines = append(lines, row("Poll Interval:", m.pollInterval.String()))
+	leftLines = append(leftLines, row("Poll Interval:", m.pollInterval.String()))
 
 	// Batcher
 	if m.cfg.Rollup != nil {
-		lines = append(lines, "")
-		lines = append(lines, sectionStyle.Render("Batcher"))
-		lines = append(lines, row("Batcher Address:", m.cfg.Rollup.BatcherAddress().Hex()))
+		leftLines = append(leftLines, "")
+		leftLines = append(leftLines, sectionStyle.Render("Batcher"))
+		leftLines = append(leftLines, row("Batcher Address:", m.cfg.Rollup.BatcherAddress().Hex()))
 	}
 
-	lines = append(lines, "")
-	lines = append(lines, hintStyle.Render("      Press any key to close"))
+	leftContent := strings.Join(leftLines, "\n")
+	leftColumn := lipgloss.NewStyle().Width(50).Render(leftContent)
 
-	content := strings.Join(lines, "\n")
+	// Right column: derived accounts panel
+	rightContent := m.renderDerivedAccountsPanel()
+	rightColumn := lipgloss.NewStyle().
+		Width(42).
+		BorderLeft(true).
+		BorderStyle(lipgloss.NormalBorder()).
+		BorderForeground(lipgloss.Color("241")).
+		PaddingLeft(2).
+		Render(rightContent)
+
+	// Combine columns
+	columns := lipgloss.JoinHorizontal(lipgloss.Top, leftColumn, rightColumn)
+
+	// Build final content with title and hints
+	var finalLines []string
+	finalLines = append(finalLines, titleStyle.Render("Connection & Account Info"))
+	finalLines = append(finalLines, "")
+	finalLines = append(finalLines, columns)
+	finalLines = append(finalLines, "")
+	finalLines = append(finalLines, hintStyle.Render("Tab: edit key  Enter: scan  j/k: scroll  Esc: close  (or :scan <key>)"))
+
+	content := strings.Join(finalLines, "\n")
 	box := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("205")).
-		Padding(1, 3).
+		Padding(1, 2).
 		Render(content)
 	return box
+}
+
+// renderDerivedAccountsPanel renders the right-side panel for derived account balances.
+func (m Model) renderDerivedAccountsPanel() string {
+	sectionStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	labelStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("99"))
+	valStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	dimStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+	inputActiveStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("205"))
+	inputInactiveStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+
+	var lines []string
+	lines = append(lines, sectionStyle.Render("Derived Accounts"))
+	lines = append(lines, "")
+
+	// Input field
+	inputLabel := "Key: "
+	inputVal := m.derivedKeyInput
+	if len(inputVal) > 20 {
+		inputVal = inputVal[:8] + "..." + inputVal[len(inputVal)-8:]
+	}
+	if inputVal == "" {
+		inputVal = "(paste hex key)"
+	}
+
+	if m.derivedKeyInputActive {
+		lines = append(lines, labelStyle.Render(inputLabel)+inputActiveStyle.Render("["+inputVal+"]"))
+	} else {
+		lines = append(lines, labelStyle.Render(inputLabel)+inputInactiveStyle.Render("["+inputVal+"]"))
+	}
+	lines = append(lines, "")
+
+	// Results
+	if m.derivedAccountsLoading {
+		lines = append(lines, dimStyle.Render("Scanning..."))
+	} else if len(m.derivedAccounts) == 0 {
+		lines = append(lines, dimStyle.Render("No accounts scanned yet"))
+		lines = append(lines, dimStyle.Render("Tab to edit, paste, Enter"))
+		lines = append(lines, dimStyle.Render("or use :scan <key>"))
+	} else {
+		// Show accounts with scrolling
+		const visibleRows = 8
+		total := len(m.derivedAccounts)
+		start := m.derivedAccountsScroll
+		end := start + visibleRows
+		if end > total {
+			end = total
+		}
+
+		if m.derivedAccountsScroll > 0 {
+			lines = append(lines, dimStyle.Render(fmt.Sprintf("  ^ %d more above", m.derivedAccountsScroll)))
+		}
+
+		for i := start; i < end; i++ {
+			acc := m.derivedAccounts[i]
+			addrShort := acc.Address
+			if len(addrShort) > 14 {
+				addrShort = addrShort[:8] + ".." + addrShort[len(addrShort)-4:]
+			}
+			lines = append(lines, labelStyle.Render(acc.Role)+" "+dimStyle.Render(addrShort))
+
+			balStr := ""
+			if acc.L1Bal > 0 {
+				balStr += fmt.Sprintf("L1:%.4f ", acc.L1Bal)
+			}
+			if acc.L2Bal > 0 {
+				balStr += fmt.Sprintf("L2:%.4f", acc.L2Bal)
+			}
+			lines = append(lines, "  "+valStyle.Render(balStr))
+		}
+
+		remaining := total - end
+		if remaining > 0 {
+			lines = append(lines, dimStyle.Render(fmt.Sprintf("  v %d more below", remaining)))
+		}
+
+		lines = append(lines, "")
+		lines = append(lines, dimStyle.Render(fmt.Sprintf("Total: %d accounts", total)))
+	}
+
+	return strings.Join(lines, "\n")
 }
 
 // redactURL masks credentials in a URL for display.
@@ -2779,4 +3005,171 @@ func (m *Model) maxTrafficRate() float64 {
 		return snap.TheoreticalMaxTPS
 	}
 	return defaultMaxTrafficRate
+}
+
+// derivedAccountsScanMsg is sent when the derived accounts scan completes.
+type derivedAccountsScanMsg struct {
+	accounts []DerivedAccountBalance
+	err      error
+}
+
+// scanDerivedAccountsCmd returns a tea.Cmd that scans for derived accounts with non-zero balances.
+// If keyHex is empty, scans all configured keys (ScanKeys + PrivateKey).
+func (m *Model) scanDerivedAccountsCmd(keyHex string) tea.Cmd {
+	return func() tea.Msg {
+		var keys []string
+		if keyHex != "" {
+			keys = []string{keyHex}
+		} else {
+			// Collect all configured keys
+			if m.cfg.PrivateKey != "" {
+				keys = append(keys, m.cfg.PrivateKey)
+			}
+			keys = append(keys, m.cfg.ScanKeys...)
+		}
+
+		if len(keys) == 0 {
+			return derivedAccountsScanMsg{err: fmt.Errorf("no keys configured")}
+		}
+
+		accounts, err := scanMultipleKeys(m.ctx, keys, m.cfg.L1RPC, m.cfg.L2RPC)
+		return derivedAccountsScanMsg{accounts: accounts, err: err}
+	}
+}
+
+// scanMultipleKeys scans derived accounts for multiple master keys.
+func scanMultipleKeys(ctx context.Context, keys []string, l1RPC, l2RPC string) ([]DerivedAccountBalance, error) {
+	var allResults []DerivedAccountBalance
+	for i, keyHex := range keys {
+		results, err := scanDerivedAccounts(ctx, keyHex, l1RPC, l2RPC, i+1, len(keys) > 1)
+		if err != nil {
+			continue // Skip invalid keys
+		}
+		allResults = append(allResults, results...)
+	}
+	if len(allResults) == 0 {
+		return nil, fmt.Errorf("no accounts with non-zero balance found")
+	}
+	return allResults, nil
+}
+
+// scanDerivedAccounts scans role accounts and traffic accounts for non-zero balances.
+// keyIdx is the 1-based index of this key (for labeling when multiple keys are scanned).
+// addPrefix indicates whether to prefix roles with the key index.
+func scanDerivedAccounts(ctx context.Context, keyHex, l1RPC, l2RPC string, keyIdx int, addPrefix bool) ([]DerivedAccountBalance, error) {
+	keyHex = strings.TrimPrefix(keyHex, "0x")
+	masterKey, err := crypto.HexToECDSA(keyHex)
+	if err != nil {
+		return nil, fmt.Errorf("invalid private key: %w", err)
+	}
+
+	var l1Client, l2Client *ethclient.Client
+	if l1RPC != "" {
+		c, err := ethclient.DialContext(ctx, l1RPC)
+		if err == nil {
+			l1Client = c
+			defer c.Close()
+		}
+	}
+	if l2RPC != "" {
+		c, err := ethclient.DialContext(ctx, l2RPC)
+		if err == nil {
+			l2Client = c
+			defer c.Close()
+		}
+	}
+
+	if l1Client == nil && l2Client == nil {
+		return nil, fmt.Errorf("no RPC connections available")
+	}
+
+	// Helper to add key prefix if multiple keys
+	roleLabel := func(role string) string {
+		if addPrefix {
+			return fmt.Sprintf("[%d] %s", keyIdx, role)
+		}
+		return role
+	}
+
+	var results []DerivedAccountBalance
+
+	// Check master account
+	masterAddr := crypto.PubkeyToAddress(masterKey.PublicKey)
+	{
+		var l1Bal, l2Bal float64
+		if l1Client != nil {
+			if bal, err := l1Client.BalanceAt(ctx, masterAddr, nil); err == nil {
+				l1Bal = weiToRBTC(bal)
+			}
+		}
+		if l2Client != nil {
+			if bal, err := l2Client.BalanceAt(ctx, masterAddr, nil); err == nil {
+				l2Bal = weiToRBTC(bal)
+			}
+		}
+		if l1Bal > 0 || l2Bal > 0 {
+			results = append(results, DerivedAccountBalance{
+				Role:    roleLabel("Master"),
+				Address: masterAddr.Hex(),
+				L1Bal:   l1Bal,
+				L2Bal:   l2Bal,
+			})
+		}
+	}
+
+	// Check role accounts (batcher, proposer)
+	for _, role := range []string{keyderive.RoleBatcher, keyderive.RoleProposer} {
+		_, addr, err := keyderive.DeriveKey(keyHex, role)
+		if err != nil {
+			continue
+		}
+		var l1Bal, l2Bal float64
+		if l1Client != nil {
+			if bal, err := l1Client.BalanceAt(ctx, addr, nil); err == nil {
+				l1Bal = weiToRBTC(bal)
+			}
+		}
+		if l2Client != nil {
+			if bal, err := l2Client.BalanceAt(ctx, addr, nil); err == nil {
+				l2Bal = weiToRBTC(bal)
+			}
+		}
+		if l1Bal > 0 || l2Bal > 0 {
+			roleName := strings.ToUpper(role[:1]) + role[1:]
+			results = append(results, DerivedAccountBalance{
+				Role:    roleLabel(roleName),
+				Address: addr.Hex(),
+				L1Bal:   l1Bal,
+				L2Bal:   l2Bal,
+			})
+		}
+	}
+
+	// Check traffic accounts (indices 0-999, L2 only)
+	for i := 0; i < 1000; i++ {
+		_, addr := DeriveTrafficKey(masterKey, i)
+		if l2Client != nil {
+			if bal, err := l2Client.BalanceAt(ctx, addr, nil); err == nil && bal.Sign() > 0 {
+				results = append(results, DerivedAccountBalance{
+					Role:    roleLabel(fmt.Sprintf("Traffic#%d", i)),
+					Address: addr.Hex(),
+					L1Bal:   0,
+					L2Bal:   weiToRBTC(bal),
+				})
+			}
+		}
+	}
+
+	return results, nil
+}
+
+// weiToRBTC converts wei to RBTC (float64).
+func weiToRBTC(wei *big.Int) float64 {
+	if wei == nil {
+		return 0
+	}
+	f := new(big.Float).SetInt(wei)
+	f.Quo(f, big.NewFloat(1e18))
+	result, _ := f.Float64()
+	return result
 }
