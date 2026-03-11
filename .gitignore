@@ -37,6 +37,3 @@ cmd/*/rollup-*
 !RSK_COMPATIBILITY_BLOCKERS.md
 !rollup-node.example.toml
 !experiment.example.toml
-!/analysis
-!/analysis/**
-analysis/.venv
