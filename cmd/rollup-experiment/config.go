@@ -54,6 +54,7 @@ type LiveConfig struct {
 	LogLines      int      `toml:"log_lines"`
 	LogBufferSize int      `toml:"log_buffer_size"`
 	TimeWindow    string   `toml:"time_window"`
+	AutoQuit      *bool    `toml:"auto_quit"`
 }
 
 // AllPanelNames returns the full ordered list of available TUI panel keys.
@@ -73,6 +74,7 @@ type ResolvedLiveConfig struct {
 	LogLines      int
 	LogBufferSize int
 	TimeWindow    time.Duration
+	AutoQuit      bool
 }
 
 // ResolveLiveConfig applies defaults and parses the LiveConfig.
@@ -94,6 +96,9 @@ func ResolveLiveConfig(lc LiveConfig) ResolvedLiveConfig {
 	}
 	if r.LogBufferSize <= 0 {
 		r.LogBufferSize = 200
+	}
+	if lc.AutoQuit != nil {
+		r.AutoQuit = *lc.AutoQuit
 	}
 	if lc.TimeWindow != "" {
 		if d, err := time.ParseDuration(lc.TimeWindow); err == nil && d > 0 {
@@ -181,8 +186,9 @@ type SimulationConfig struct {
 // SimpleTxTOML defines simple transaction traffic parameters.
 // Both rate and value support the full curve syntax (constant, array, random, jitter).
 type SimpleTxTOML struct {
-	Rate  CurveValue `toml:"rate"`
-	Value CurveValue `toml:"value"`
+	Rate         CurveValue `toml:"rate"`
+	Value        CurveValue `toml:"value"`
+	CalldataSize int        `toml:"calldata_size"`
 }
 
 // ERC20TxTOML defines L2 ERC20 transfer traffic parameters.
@@ -759,8 +765,9 @@ type ResolvedSimConfig struct {
 	TxRateTargetPending int
 	TxRateMaxRate       float64
 
-	TxRate             Curve
-	TxValue            Curve
+	TxRate         Curve
+	TxValue        Curve
+	TxCalldataSize int
 	ERC20TxRate        Curve
 	ERC20TxValue       Curve
 	DepositRBTCRate    Curve
@@ -867,6 +874,7 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 		TxRateMaxRate:       txRateMaxRate,
 		TxRate:              txRate,
 		TxValue:             txValue,
+		TxCalldataSize:      sim.SimpleTx.CalldataSize,
 		ERC20TxRate:        erc20TxRate,
 		ERC20TxValue:       erc20TxValue,
 		DepositRBTCRate:    depositRBTCRate,

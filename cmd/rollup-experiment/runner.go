@@ -1139,6 +1139,7 @@ func (r *Runner) buildMonitorConfig() *monitor.Config {
 		TrafficWorkers:    64,
 		TrafficAccounts:   r.sim.Accounts,
 		OnlyMonologues:    r.sim.OnlyMonologues,
+		TxCalldataSize:    r.sim.TxCalldataSize,
 		BridgeAmountRBTC:  rbtcStr(r.sim.DepositRBTCValue.Start()),
 		BatcherMetricsURL:  r.batcherMetricsURL(),
 		NodeMetricsURL:     r.target.NodeMetricsURL,

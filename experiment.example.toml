@@ -186,6 +186,14 @@ rate = [1.0, 10.0, 50.0]
 #   value = "0.001"                                # string form also accepted
 value = { random = true, min = 0.01, max = 0.001 }
 
+# Calldata size in bytes to attach to each simple transaction.
+# When 0 (default), transactions carry no calldata (plain value transfers,
+# 21000 gas). When > 0, each tx includes N bytes of random calldata and
+# the gas limit is computed per EVM rules (21000 + 16 per non-zero byte +
+# 4 per zero byte). Useful for measuring compression efficiency with
+# realistic data payloads.
+# calldata_size = 0
+
 # --- RBTC deposits (L1 -> L2 via OptimismPortal) ---
 [simulation.deposit_rbtc]
 # Rate: deposits per second. Supports the same curve syntax as simple_tx rate.
@@ -460,3 +468,11 @@ enable_all = true
 # and the baseline for zoom reset (0 key).
 # Default: "5m"
 # time_window = "5m"
+
+# Automatically exit the process when all experiment runs complete.
+# When false (default), the live TUI stays open after runs finish so you
+# can inspect charts interactively; press q to exit.
+# When true, the process exits immediately after generating the report,
+# which is useful for unattended or scripted runs.
+# Default: false
+# auto_quit = false

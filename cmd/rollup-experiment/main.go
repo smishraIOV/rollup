@@ -28,11 +28,10 @@ The experiment is configured via a TOML file that defines:
   - measurements: which metrics to collect`,
 		Flags: []cli.Flag{
 			&cli.StringFlag{
-				Name:     "config",
-				Aliases:  []string{"c"},
-				Usage:    "Path to experiment TOML config file",
-				Required: true,
-				EnvVars:  []string{"EXPERIMENT_CONFIG"},
+				Name:    "config",
+				Aliases: []string{"c"},
+				Usage:   "Path to experiment TOML config file",
+				EnvVars: []string{"EXPERIMENT_CONFIG"},
 			},
 			&cli.StringFlag{
 				Name:    "output",
@@ -122,6 +121,9 @@ func runExperiment(cliCtx *cli.Context) error {
 	}
 	// Load experiment config
 	configPath := cliCtx.String("config")
+	if configPath == "" {
+		return fmt.Errorf("--config / -c is required")
+	}
 	cfg, err := LoadExperimentConfig(configPath)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -500,11 +502,16 @@ generateReport:
 		}
 	}
 
-	// Wait for the live TUI to exit (user presses q).
+	// Wait for the live TUI to exit (user presses q), or quit immediately
+	// if auto_quit is enabled in the [live] config.
 	if waitTUI != nil {
-		logger.Info("Experiment complete. Live analysis TUI still running — press q to exit.")
-		if err := waitTUI(); err != nil {
-			logger.Warn("Analysis TUI error", "err", err)
+		if liveCfg.AutoQuit {
+			logger.Info("Experiment complete. auto_quit enabled — exiting.")
+		} else {
+			logger.Info("Experiment complete. Live analysis TUI still running — press q to exit.")
+			if err := waitTUI(); err != nil {
+				logger.Warn("Analysis TUI error", "err", err)
+			}
 		}
 	}
 
