@@ -2897,17 +2897,94 @@ func renderProcessStatus(snap Snapshot) string {
 }
 
 func renderBatcherStatus(snap Snapshot) string {
+	var statusStr string
 	if snap.BatcherStaleness < 0 {
-		return batcherUnknownStyle.Render("Batcher: UNKNOWN (no posts detected)")
+		statusStr = batcherUnknownStyle.Render("Batcher: UNKNOWN")
+	} else {
+		secs := snap.BatcherStaleness
+		if secs < 120 {
+			statusStr = batcherOKStyle.Render(fmt.Sprintf("Batcher: OK (%.0fs)", secs))
+		} else if secs < 300 {
+			statusStr = batcherWarnStyle.Render(fmt.Sprintf("Batcher: SLOW (%.0fs)", secs))
+		} else {
+			statusStr = batcherErrStyle.Render(fmt.Sprintf("Batcher: STALE (%.0fs)", secs))
+		}
 	}
-	secs := snap.BatcherStaleness
-	if secs < 120 {
-		return batcherOKStyle.Render(fmt.Sprintf("Batcher: OK (last post %.0fs ago)", secs))
+
+	// Add pending blocks and ETA if available
+	etaStr := calcBatcherETA(snap)
+	if etaStr != "" {
+		statusStr += "  " + etaStr
 	}
-	if secs < 300 {
-		return batcherWarnStyle.Render(fmt.Sprintf("Batcher: SLOW (no posts in %.0fs)", secs))
+
+	return statusStr
+}
+
+// calcBatcherETA calculates estimated time for batcher to process pending blocks.
+func calcBatcherETA(snap Snapshot) string {
+	// Get current pending blocks
+	if len(snap.BatcherPendingBlocks) == 0 {
+		return ""
 	}
-	return batcherErrStyle.Render(fmt.Sprintf("Batcher: STALE (no posts in %.0fs)", secs))
+	pendingBlocks := snap.BatcherPendingBlocks[len(snap.BatcherPendingBlocks)-1].Value
+	if pendingBlocks <= 0 {
+		return lipgloss.NewStyle().Foreground(lipgloss.Color("82")).Render("Pending: 0")
+	}
+
+	// Calculate processing rate from L2BlocksPerBatch and PostingFreq
+	var avgBlocksPerBatch, avgPostingFreq float64
+
+	// Average L2 blocks per batch (use last N values)
+	if len(snap.L2BlocksPerBatch) > 0 {
+		sum := 0.0
+		count := 0
+		for i := len(snap.L2BlocksPerBatch) - 1; i >= 0 && count < 10; i-- {
+			sum += snap.L2BlocksPerBatch[i].Value
+			count++
+		}
+		if count > 0 {
+			avgBlocksPerBatch = sum / float64(count)
+		}
+	}
+
+	// Average posting frequency
+	if len(snap.PostingFreq) > 0 {
+		sum := 0.0
+		count := 0
+		for i := len(snap.PostingFreq) - 1; i >= 0 && count < 10; i-- {
+			sum += snap.PostingFreq[i].Value
+			count++
+		}
+		if count > 0 {
+			avgPostingFreq = sum / float64(count)
+		}
+	}
+
+	// Calculate rate and ETA
+	pendingStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("215"))
+	if avgBlocksPerBatch > 0 && avgPostingFreq > 0 {
+		blocksPerSecond := avgBlocksPerBatch / avgPostingFreq
+		if blocksPerSecond > 0 {
+			etaSeconds := pendingBlocks / blocksPerSecond
+			etaStr := formatDuration(etaSeconds)
+			return pendingStyle.Render(fmt.Sprintf("Pending: %.0f blks (ETA: %s)", pendingBlocks, etaStr))
+		}
+	}
+
+	return pendingStyle.Render(fmt.Sprintf("Pending: %.0f blks", pendingBlocks))
+}
+
+// formatDuration formats seconds into a human-readable duration string.
+func formatDuration(seconds float64) string {
+	if seconds < 60 {
+		return fmt.Sprintf("%.0fs", seconds)
+	}
+	if seconds < 3600 {
+		mins := seconds / 60
+		return fmt.Sprintf("%.1fm", mins)
+	}
+	hours := seconds / 3600
+	return fmt.Sprintf("%.1fh", hours)
 }
 
 // lastValueStr returns the formatted last value from a series, or "-" if empty.

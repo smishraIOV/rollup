@@ -1347,31 +1347,13 @@ type gasPriceSuggester interface {
 
 // rskGasPriceEstimator is a custom gas price estimator for RSK (PoW chain).
 // RSK doesn't support EIP-1559 (no baseFee in headers) or EIP-4844 (no blobs).
-// This estimator uses eth_gasPrice as the base fee, with a minimal tip, so
-// the txmgr's DynamicFeeTx has gasFeeCap ~= 2 * gasPrice (safe overhead).
+// This estimator returns a hardcoded gas price for RSK to avoid extra L1 RPC calls.
+// RSK testnet minimum is ~0.0074 gwei (7.4M wei). We use 7.5M wei for safety margin.
+// The txmgr computes gasFeeCap = baseFee*2 + tip, giving ~2x headroom.
 func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.Int, *big.Int, *big.Int, error) {
-	// Get gas price from eth_gasPrice (legacy gas pricing)
-	var gasPrice *big.Int = big.NewInt(0) // default to ~0.065 gwei (RSK minimum gas price)
-	// if gps, ok := backend.(gasPriceSuggester); ok {
-	// 	var err error
-	// 	gasPrice, err = gps.SuggestGasPrice(ctx)
-	// 	if err != nil {
-	// 		return nil, nil, nil, fmt.Errorf("eth_gasPrice failed: %w", err)
-	// 	}
-	// } else {
-	// 	// Fallback: use a reasonable default for RSK testnet
-	// 	gasPrice = big.NewInt(65_164_000) // ~0.065 gwei (RSK minimum gas price)
-	// 	log.Warn("Backend doesn't support SuggestGasPrice, using default", "gasPrice", gasPrice)
-	// }
-
-	// Use gasPrice as baseFee and a minimal tip (1 wei).
-	// The txmgr computes gasFeeCap = baseFee*2 + tip, which gives us ~2x gasPrice headroom.
+	gasPrice := big.NewInt(7_500_000) // ~0.0075 gwei - just above RSK testnet minimum
 	tip := big.NewInt(1)
-
-	log.Debug("RSK gas price estimate", "gasPrice", gasPrice, "tip", tip)
-
 	// Return zero blob base fee - RSK doesn't support EIP-4844.
-	// Must be non-nil to avoid panic in upstream txmgr metrics (RecordBlobBaseFee).
 	return tip, gasPrice, big.NewInt(0), nil
 }
 
