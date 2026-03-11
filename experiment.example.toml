@@ -72,6 +72,21 @@ workdir = ""
 # Default: "http://127.0.0.1:7300/metrics"
 # batcher_metrics_url = "http://127.0.0.1:7300/metrics"
 
+# Batcher admin RPC endpoint for controlling the batcher via RPC.
+# When set (and no batcher binary is specified), the experiment controls the
+# batcher via admin_startBatcher/admin_stopBatcher/admin_flushBatcher RPC calls
+# instead of spawning a subprocess. This is useful when the batcher runs
+# embedded in the rollup-node.
+# Default: not set (subprocess mode if batcher_bin is provided)
+# batcher_rpc_url = "http://127.0.0.1:8548"
+
+# Path to batcher config file (TOML). Used with batcher_rpc_url to write
+# batcher parameters before starting. The experiment updates the [batcher]
+# section with run-specific values (max_l1_tx_size, max_channel_duration, etc.)
+# NOTE: Standard op-batcher does NOT reload config on admin_startBatcher.
+# This is useful if you have a modified batcher that reloads, or for logging.
+# batcher_config_path = "/path/to/rollup-node.toml"
+
 # Prometheus metrics endpoints for op-node and op-proposer.
 # Enables derivation health, proposer progress, and enhanced batcher pipeline
 # metrics in the live TUI and CSV output.

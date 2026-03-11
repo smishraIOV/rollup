@@ -215,6 +215,18 @@ type TargetConfig struct {
 	RollupNodeConfig  string `toml:"rollup_node_config"`
 	BatcherMetricsURL string `toml:"batcher_metrics_url"`
 
+	// BatcherRPCURL is the admin RPC endpoint for controlling the batcher.
+	// When set (and batcher_bin is empty), the experiment controls the batcher
+	// via admin_startBatcher/admin_stopBatcher RPC calls instead of spawning
+	// a subprocess. This is useful when the batcher runs embedded in rollup-node.
+	BatcherRPCURL string `toml:"batcher_rpc_url"`
+
+	// BatcherConfigPath is the path to the batcher config file (TOML).
+	// When using RPC mode, the experiment writes batcher parameters to this file
+	// before calling admin_startBatcher. This allows changing batcher config
+	// between runs if the batcher reloads config on start.
+	BatcherConfigPath string `toml:"batcher_config_path"`
+
 	// Prometheus endpoints for op-node and op-proposer
 	NodeMetricsURL     string `toml:"node_metrics_url"`
 	ProposerMetricsURL string `toml:"proposer_metrics_url"`

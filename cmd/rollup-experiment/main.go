@@ -269,22 +269,30 @@ func runExperiment(cliCtx *cli.Context) error {
 		subprocLogDir = outputDir
 	}
 
-	// Setup batcher process manager
+	// Setup batcher controller (subprocess or RPC mode)
 	noBatcher := cliCtx.Bool("no-batcher")
-	var batcherProc *BatcherProcess
+	var batcherCtrl BatcherController
 	if !noBatcher {
 		if batcherBin != "" {
+			// Subprocess mode: spawn batcher binary
 			resolved, err := ResolveBatcherBinary(batcherBin)
 			if err != nil {
 				return fmt.Errorf("resolve batcher binary: %w", err)
 			}
-			batcherProc = NewBatcherProcess(logger, resolved, subprocLogDir, cfg.Target.BatcherMetricsURL, defaultBatcherRPCURL)
-			logger.Info("Batcher process manager initialized",
+			batcherCtrl = NewBatcherProcess(logger, resolved, subprocLogDir, cfg.Target.BatcherMetricsURL, defaultBatcherRPCURL)
+			logger.Info("Batcher process manager initialized (subprocess mode)",
 				"binary", resolved,
 				"metrics_url", cfg.Target.BatcherMetricsURL,
 			)
+		} else if cfg.Target.BatcherRPCURL != "" {
+			// RPC mode: control existing batcher via admin RPC
+			batcherCtrl = NewBatcherRPC(logger, cfg.Target.BatcherRPCURL, cfg.Target.BatcherConfigPath)
+			logger.Info("Batcher RPC controller initialized",
+				"rpc_url", cfg.Target.BatcherRPCURL,
+				"config_path", cfg.Target.BatcherConfigPath,
+			)
 		} else {
-			logger.Info("No batcher binary specified; batcher management disabled (use --batcher-bin, target.batcher_bin, or --no-batcher)")
+			logger.Info("No batcher binary or RPC URL specified; batcher management disabled (use --batcher-bin, target.batcher_bin, target.batcher_rpc_url, or --no-batcher)")
 			noBatcher = true
 		}
 	}
@@ -398,15 +406,15 @@ func runExperiment(cliCtx *cli.Context) error {
 
 		// Wait for run start conditions (external batcher case: batcher keeps running)
 		// For managed batcher, this is done before stopping at end of previous run.
-		if batcherProc == nil && (i > 0 || runStartCond.OnFirstRun) {
+		if batcherCtrl == nil && (i > 0 || runStartCond.OnFirstRun) {
 			if err := waitForRunStartConditions(ctx, logger, cfg.Target, runStartCond); err != nil {
 				logger.Warn("Run start conditions not met", "err", err)
 			}
 		}
 
 		// Start batcher with this run's config (includes health check)
-		if batcherProc != nil {
-			if err := batcherProc.Start(ctx, cfg.Target, batcherCfg); err != nil {
+		if batcherCtrl != nil {
+			if err := batcherCtrl.Start(ctx, cfg.Target, batcherCfg); err != nil {
 				logger.Error("Failed to start batcher", "err", err)
 				return fmt.Errorf("start batcher for run %d: %w", runID, err)
 			}
@@ -435,16 +443,23 @@ func runExperiment(cliCtx *cli.Context) error {
 			)
 		}
 
-		// Wait for batcher to drain before stopping (for consistent next-run state)
-		if batcherProc != nil && i < len(batcherRuns)-1 {
+		// Flush and wait for batcher to drain before stopping (for consistent next-run state)
+		if batcherCtrl != nil && i < len(batcherRuns)-1 {
+			// Flush pending data if batcher supports it
+			if flusher, ok := batcherCtrl.(BatcherFlusher); ok {
+				if err := flusher.Flush(ctx); err != nil {
+					logger.Warn("Error flushing batcher", "err", err)
+				}
+			}
+			// Wait for drain conditions
 			if err := waitForRunStartConditions(ctx, logger, cfg.Target, runStartCond); err != nil {
 				logger.Warn("Batcher drain conditions not met before stopping", "err", err)
 			}
 		}
 
 		// Stop batcher between runs
-		if batcherProc != nil {
-			if err := batcherProc.Stop(); err != nil {
+		if batcherCtrl != nil {
+			if err := batcherCtrl.Stop(); err != nil {
 				logger.Warn("Error stopping batcher", "err", err)
 			}
 			if i < len(batcherRuns)-1 {
@@ -467,9 +482,9 @@ func runExperiment(cliCtx *cli.Context) error {
 
 generateReport:
 	// Clean up subprocesses on all exit paths (including Ctrl+C cancellation).
-	if batcherProc != nil {
-		batcherProc.Stop()
-		batcherProc.RestartEmbedded()
+	if batcherCtrl != nil {
+		batcherCtrl.Stop()
+		batcherCtrl.RestartEmbedded()
 	}
 	if nodeProc != nil {
 		if err := nodeProc.Stop(); err != nil {
