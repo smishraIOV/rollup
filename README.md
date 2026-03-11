@@ -5,6 +5,8 @@ A complete solution for deploying and running Optimism-style rollups using RSK a
 - **`deploy-rollup`**: A Go CLI tool for deploying OP Stack contracts to RSK
 - **`rollup-node`**: A unified binary that runs both execution (op-geth) and consensus (op-node) layers
 - **`rollup-healthcheck`**: Preflight health checker for running rollups (RPC, block production, batcher, funding)
+- **`rollup-monitor`**: Real-time TUI dashboard for monitoring rollup health, metrics, and traffic simulation
+- **`rollup-experiment`**: Automated experiment runner for benchmarking batcher configurations
 - **`op-geth/rsk`**: RSK-specific trie and RLP validation using the gorsk library
 
 ## Table of Contents
@@ -13,6 +15,8 @@ A complete solution for deploying and running Optimism-style rollups using RSK a
 - [Quick Start](#quick-start)
 - [Deployment](#deployment)
 - [Running the Rollup](#running-the-rollup)
+- [Monitoring](#monitoring)
+- [Experiments](#experiments)
 - [Testing](#testing)
 - [Endpoints Reference](#endpoints-reference)
 - [Troubleshooting](#troubleshooting)
@@ -51,6 +55,10 @@ go build -o bin/deploy-rollup ./cmd/deploy-rollup
 
 # Build rollup-node
 go build -o bin/rollup-node ./cmd/rollup-node
+
+# Build monitoring tools (optional)
+go build -o bin/rollup-monitor ./cmd/rollup-monitor
+go build -o bin/rollup-experiment ./cmd/rollup-experiment
 ```
 
 ### 2. Deploy to RSK Testnet
@@ -203,6 +211,134 @@ The `rollup-node` combines op-geth (execution) and op-node (consensus) into a si
 | `--l2-http-port` | `8545` | L2 HTTP RPC port |
 | `--l2-ws-port` | `8546` | L2 WebSocket RPC port |
 | `--op-node-rpc-port` | `9545` | Op-node RPC port |
+
+## Monitoring
+
+The `rollup-monitor` tool provides a real-time TUI dashboard for monitoring rollup health and metrics.
+
+```bash
+go build -o bin/rollup-monitor ./cmd/rollup-monitor
+
+./bin/rollup-monitor \
+  --l1-rpc=https://public-node.testnet.rsk.co \
+  --l2-rpc=http://127.0.0.1:8545 \
+  --node-rpc=http://127.0.0.1:9545 \
+  --workdir=./WORKDIR
+```
+
+### Features
+
+- Real-time charts: TPS, gas usage, compression ratio, posting frequency
+- Batcher pipeline monitoring: pending blocks, L1 fee pressure
+- Safe/unsafe head tracking with ETA for sync completion
+- Traffic simulation for load testing
+- CSV export of all metrics
+
+### Traffic Simulation
+
+Generate test traffic directly from the monitor:
+
+```bash
+./bin/rollup-monitor \
+  --l2-rpc=http://127.0.0.1:8545 \
+  --private-key=$PRIVATE_KEY \
+  --traffic-rate=10  # tx/sec
+```
+
+## Experiments
+
+The `rollup-experiment` tool runs automated benchmarks across different batcher configurations.
+
+```bash
+go build -o bin/rollup-experiment ./cmd/rollup-experiment
+
+./bin/rollup-experiment --config experiment.toml --output ./results
+```
+
+### Configuration
+
+Create an experiment config (see `experiment.example.toml`):
+
+```toml
+[target]
+l1_rpc = "https://public-node.testnet.rsk.co"
+l2_rpc = "http://127.0.0.1:8545"
+node_rpc = "http://127.0.0.1:9545"
+private_key = "your_private_key"
+
+# Control batcher via RPC (recommended for embedded batcher)
+batcher_rpc_url = "http://127.0.0.1:8548"
+
+[simulation]
+length = "20m"
+accounts = 10
+
+[simulation.simple_tx]
+rate = 100  # tx/sec
+
+[batcher]
+max_l1_tx_size = [60000, 120000]  # sweep these values
+max_channel_duration = 0
+
+[run_start_conditions]
+pending_blocks = 500  # wait for batcher to drain before each run
+safe_lag = "any"
+timeout = "5m"
+```
+
+### Batcher Control Modes
+
+**RPC Mode** (recommended): Control an existing batcher via admin RPC:
+
+```toml
+[target]
+batcher_rpc_url = "http://127.0.0.1:8548"
+batcher_config_path = "/path/to/rollup-node.toml"  # optional: write config before start
+```
+
+**Subprocess Mode**: Spawn a standalone batcher binary:
+
+```toml
+[target]
+batcher_bin = "./bin/batcher"
+```
+
+### Run Start Conditions
+
+Ensure consistent state between runs by waiting for conditions:
+
+```toml
+[run_start_conditions]
+pending_blocks = 500   # wait until batcher queue <= 500 blocks
+safe_lag = "any"       # or set a number to wait for safe head
+timeout = "5m"
+on_first_run = false   # also check before first run
+```
+
+### Subcommands
+
+**Remove specific runs:**
+
+```bash
+# Delete runs 3 and 5, regenerate report
+rollup-experiment remove-runs --dir ./results 3 5
+
+# Dry run (preview only)
+rollup-experiment remove-runs --dir ./results -n 3 5
+```
+
+**Drain derived accounts:**
+
+```bash
+rollup-experiment drain --config experiment.toml
+```
+
+### Output
+
+Each experiment produces:
+- `experiment_run_N.csv` - Per-run metrics
+- `combined.csv` - All runs merged
+- `report.md` - Markdown summary with statistics
 
 ## Testing
 
@@ -389,16 +525,19 @@ For detailed information on all compatibility blockers and their solutions, see 
 ```
 .
 ├── cmd/
-│   ├── deploy-rollup/     # Contract deployment tool
-│   ├── rollup-node/       # Unified rollup node
+│   ├── deploy-rollup/      # Contract deployment tool
+│   ├── rollup-node/        # Unified rollup node
 │   ├── rollup-healthcheck/ # Preflight health checker
-│   ├── batcher/           # Standalone batcher
-│   └── bridge-test/       # Bridge testing utility
-├── op-geth/               # Execution layer (submodule, RSK-modified)
-│   └── rsk/               # RSK-specific trie validation
-├── optimism/              # Optimism monorepo (submodule, RSK-modified)
-├── gorsk/                 # RSK Go library (submodule)
-└── docs/                  # Additional documentation
+│   ├── rollup-monitor/     # Real-time TUI dashboard
+│   ├── rollup-experiment/  # Automated experiment runner
+│   ├── batcher/            # Standalone batcher
+│   └── bridge-test/        # Bridge testing utility
+├── analysis/               # Jupyter notebooks and charts
+├── op-geth/                # Execution layer (submodule, RSK-modified)
+│   └── rsk/                # RSK-specific trie validation
+├── optimism/               # Optimism monorepo (submodule, RSK-modified)
+├── gorsk/                  # RSK Go library (submodule)
+└── docs/                   # Additional documentation
 ```
 
 ## License
