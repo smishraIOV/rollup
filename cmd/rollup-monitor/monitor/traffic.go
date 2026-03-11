@@ -51,6 +51,7 @@ type TrafficSimulator struct {
 	gasMultiplier  float64  // multiplier applied to SuggestGasPrice (default 1.0)
 	txValue        *big.Int // per-tx send value (default 0 = self-transfer)
 	onlyMonologues bool     // when true, always send to self; when false, send to random other account
+	calldataSize   int      // bytes of random calldata per tx (0 = plain transfer)
 	stopCh         chan struct{}
 
 	// Underpriced error tracking: auto-pause when txpool is full.
@@ -102,6 +103,11 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 	}
 	master.funded.Store(true)
 
+	// Sync master nonce immediately to handle restarts where on-chain nonce > 0.
+	if nonce, err := l2.PendingNonceAt(ctx, master.addr); err == nil {
+		master.nonce.Store(nonce)
+	}
+
 	numAccounts := cfg.TrafficAccounts
 	if numAccounts <= 0 {
 		numAccounts = 1
@@ -115,6 +121,7 @@ func NewTrafficSimulator(ctx context.Context, cfg *Config, metrics *MetricsStore
 		rate:           cfg.TrafficRate,
 		gasMultiplier:  1.0,
 		onlyMonologues: cfg.OnlyMonologues,
+		calldataSize:   cfg.TxCalldataSize,
 		accounts:       []*trafficAccount{master},
 	}
 	ts.targetAccounts.Store(int32(numAccounts))
@@ -326,6 +333,8 @@ func (ts *TrafficSimulator) loop() {
 		if acc.funded.Load() {
 			if nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
 				acc.nonce.Store(nonce)
+			} else {
+				ts.metrics.AppendLog("[traffic] nonce sync failed for %s: %v", acc.addr.Hex()[:10], nerr)
 			}
 		}
 	}
@@ -390,7 +399,22 @@ func (ts *TrafficSimulator) loop() {
 			activeAcctsMu.RUnlock()
 			recipient = ts.randomRecipient(acc, snap)
 		}
-		tx := types.NewTransaction(n, recipient, txVal, 21000, gp, nil)
+		var data []byte
+		gasLimit := uint64(21000)
+		if ts.calldataSize > 0 {
+			data = make([]byte, ts.calldataSize)
+			for i := range data {
+				data[i] = byte(rand.Intn(256))
+			}
+			for _, b := range data {
+				if b == 0 {
+					gasLimit += 4
+				} else {
+					gasLimit += 16
+				}
+			}
+		}
+		tx := types.NewTransaction(n, recipient, txVal, gasLimit, gp, data)
 		signed, signErr := types.SignTx(tx, signer, acc.key)
 		if signErr != nil {
 			errSign.Add(1)
@@ -688,11 +712,14 @@ func (ts *TrafficSimulator) fundPendingAccounts(
 		}
 
 		// Re-sync nonce and unpause.
-		if nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
-			acc.nonce.Store(nonce)
+		nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr)
+		if nerr != nil {
+			ts.metrics.AppendLog("[traffic] nonce sync failed after re-fund for %s: %v", acc.addr.Hex()[:10], nerr)
+			return // retry next tick
 		}
+		acc.nonce.Store(nonce)
 		acc.paused.Store(false)
-		ts.metrics.AppendLog("[traffic] account %s re-funded and unpaused", acc.addr.Hex()[:10])
+		ts.metrics.AppendLog("[traffic] account %s re-funded and unpaused (nonce=%d)", acc.addr.Hex()[:10], nonce)
 	}
 }
 
@@ -728,12 +755,15 @@ func (ts *TrafficSimulator) fundOneAccount(
 	minBalance := new(big.Int).Mul(perTxCost, big.NewInt(10000))
 
 	if bal.Cmp(minBalance) >= 0 {
-		// Already has sufficient balance.
-		if nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr); nerr == nil {
-			acc.nonce.Store(nonce)
+		// Already has sufficient balance. Sync nonce from chain.
+		nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr)
+		if nerr != nil {
+			ts.metrics.AppendLog("[traffic] failed to sync nonce for %s: %v", acc.addr.Hex()[:10], nerr)
+			return false // retry later
 		}
-		ts.metrics.AppendLog("[traffic] account %s already funded (bal=%s)",
-			acc.addr.Hex()[:10], bal.String())
+		acc.nonce.Store(nonce)
+		ts.metrics.AppendLog("[traffic] account %s already funded (bal=%s nonce=%d)",
+			acc.addr.Hex()[:10], bal.String(), nonce)
 		return true
 	}
 
@@ -790,6 +820,14 @@ func (ts *TrafficSimulator) fundOneAccount(
 		}
 		receipt, rErr := ts.l2.TransactionReceipt(ts.ctx, hash)
 		if rErr == nil && receipt != nil {
+			// Sync child account nonce (may have txs from previous runs).
+			nonce, nerr := ts.l2.PendingNonceAt(ts.ctx, acc.addr)
+			if nerr != nil {
+				ts.metrics.AppendLog("[traffic] failed to sync nonce for %s after funding: %v", acc.addr.Hex()[:10], nerr)
+				return false
+			}
+			acc.nonce.Store(nonce)
+			ts.metrics.AppendLog("[traffic] funded %s (nonce=%d)", acc.addr.Hex()[:10], nonce)
 			return true
 		}
 	}

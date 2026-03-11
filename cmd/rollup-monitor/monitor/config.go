@@ -86,6 +86,7 @@ type Config struct {
 	ERC20TrafficToken  string // L2 ERC20 contract address for transfer traffic (hex)
 	ERC20TrafficRate   float64
 	ERC20TrafficValue  float64 // ERC20 transfer amount (in token units, e.g. 100)
+	TxCalldataSize     int     // Bytes of random calldata to attach to simple txs (0 = none)
 
 	Rollup  *RollupConfig
 	L1Addrs L1Contracts

@@ -110,6 +110,11 @@ func NewERC20TrafficSimulator(ctx context.Context, cfg *Config, metrics *Metrics
 	}
 	master.funded.Store(true)
 
+	// Sync master nonce immediately to handle restarts where on-chain nonce > 0.
+	if nonce, err := l2.PendingNonceAt(ctx, master.addr); err == nil {
+		master.nonce.Store(nonce)
+	}
+
 	numAccounts := cfg.TrafficAccounts
 	if numAccounts <= 0 {
 		numAccounts = 1
@@ -236,6 +241,8 @@ func (es *ERC20TrafficSimulator) loop() {
 		if acc.funded.Load() {
 			if nonce, nerr := es.l2.PendingNonceAt(es.ctx, acc.addr); nerr == nil {
 				acc.nonce.Store(nonce)
+			} else {
+				es.metrics.AppendLog("[erc20-traffic] nonce sync failed for %s: %v", acc.addr.Hex()[:10], nerr)
 			}
 		}
 	}
@@ -539,10 +546,14 @@ func (es *ERC20TrafficSimulator) fundPendingAccounts(
 		if !es.fundOneAccount(acc, master, signer, gasMu, currentGasPrice, done) {
 			return
 		}
-		if nonce, nerr := es.l2.PendingNonceAt(es.ctx, acc.addr); nerr == nil {
-			acc.nonce.Store(nonce)
+		nonce, nerr := es.l2.PendingNonceAt(es.ctx, acc.addr)
+		if nerr != nil {
+			es.metrics.AppendLog("[erc20-traffic] nonce sync failed after re-fund for %s: %v", acc.addr.Hex()[:10], nerr)
+			return // retry next tick
 		}
+		acc.nonce.Store(nonce)
 		acc.paused.Store(false)
+		es.metrics.AppendLog("[erc20-traffic] account %s re-funded and unpaused (nonce=%d)", acc.addr.Hex()[:10], nonce)
 	}
 }
 
@@ -605,6 +616,14 @@ func (es *ERC20TrafficSimulator) fundOneAccount(
 	txVal := es.getTxValue()
 	minTokenBal := new(big.Int).Mul(txVal, big.NewInt(5000))
 	if accTokenBal.Cmp(minTokenBal) >= 0 {
+		// Already has sufficient tokens. Sync nonce from chain.
+		nonce, nerr := es.l2.PendingNonceAt(es.ctx, acc.addr)
+		if nerr != nil {
+			es.metrics.AppendLog("[erc20-traffic] failed to sync nonce for %s: %v", acc.addr.Hex()[:10], nerr)
+			return false // retry later
+		}
+		acc.nonce.Store(nonce)
+		es.metrics.AppendLog("[erc20-traffic] account %s already funded (nonce=%d)", acc.addr.Hex()[:10], nonce)
 		return true
 	}
 
@@ -644,6 +663,14 @@ func (es *ERC20TrafficSimulator) fundOneAccount(
 		}
 		receipt, rErr := es.l2.TransactionReceipt(es.ctx, hash)
 		if rErr == nil && receipt != nil {
+			// Sync child account nonce (may have txs from previous runs).
+			nonce, nerr := es.l2.PendingNonceAt(es.ctx, acc.addr)
+			if nerr != nil {
+				es.metrics.AppendLog("[erc20-traffic] failed to sync nonce for %s after funding: %v", acc.addr.Hex()[:10], nerr)
+				return false
+			}
+			acc.nonce.Store(nonce)
+			es.metrics.AppendLog("[erc20-traffic] funded %s (nonce=%d)", acc.addr.Hex()[:10], nonce)
 			return true
 		}
 	}
