@@ -91,6 +91,19 @@ func (l *experimentLog) Entries() []monitor.LogEntry {
 	return out
 }
 
+// filterErrorEntries returns only log entries that contain error-related keywords.
+func filterErrorEntries(entries []monitor.LogEntry) []monitor.LogEntry {
+	var errors []monitor.LogEntry
+	for _, e := range entries {
+		msg := strings.ToLower(e.Message)
+		if strings.Contains(msg, "error") || strings.Contains(msg, "failed") ||
+			strings.Contains(msg, "auto-paused") {
+			errors = append(errors, e)
+		}
+	}
+	return errors
+}
+
 // tuiLogHandler implements slog.Handler, routing log records to the TUI action log.
 type tuiLogHandler struct {
 	log   *experimentLog
@@ -740,6 +753,12 @@ type AnalysisModel struct {
 	showHelp         bool
 	showFormula      bool
 
+	// Error log overlay state
+	showErrorOverlay   bool
+	errorOverlayOffset int
+	lastErrorCount     int
+	errorsDismissed    bool
+
 	// Panel config overlay (toggle panel visibility at runtime)
 	panelVisible      []bool // indexed by analysisPanels position
 	showPanelConfig   bool
@@ -966,6 +985,36 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
+		if m.showErrorOverlay {
+			switch msg.String() {
+			case "e", "esc", "q":
+				m.showErrorOverlay = false
+				m.errorsDismissed = true
+			case "j", "down":
+				if m.errorOverlayOffset > 0 {
+					m.errorOverlayOffset--
+				}
+			case "k", "up":
+				m.errorOverlayOffset++
+			case "pgdown":
+				m.errorOverlayOffset -= 10
+				if m.errorOverlayOffset < 0 {
+					m.errorOverlayOffset = 0
+				}
+			case "pgup":
+				m.errorOverlayOffset += 10
+			case "g":
+				if m.actionLog != nil {
+					errors := filterErrorEntries(m.actionLog.Entries())
+					m.errorOverlayOffset = len(errors) - 1
+				}
+			case "G":
+				m.errorOverlayOffset = 0
+			case "ctrl+c":
+				return m, tea.Quit
+			}
+			return m, nil
+		}
 		if m.showPanelConfig {
 			switch msg.String() {
 			case "ctrl+c":
@@ -1018,6 +1067,10 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "l":
 			m.showLogOverlay = true
 			m.logOverlayOffset = 0
+			return m, nil
+		case "e":
+			m.showErrorOverlay = true
+			m.errorOverlayOffset = 0
 			return m, nil
 		case "p":
 			m.showPanelConfig = true
@@ -1082,6 +1135,17 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case analysisTickMsg:
 		m.refreshCharts()
+
+		// Auto-show error overlay when new errors detected
+		if m.actionLog != nil && !m.errorsDismissed {
+			errors := filterErrorEntries(m.actionLog.Entries())
+			if len(errors) > m.lastErrorCount {
+				m.showErrorOverlay = true
+				m.errorOverlayOffset = 0
+			}
+			m.lastErrorCount = len(errors)
+		}
+
 		return m, tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
 			return analysisTickMsg(t)
 		})
@@ -1463,7 +1527,7 @@ func (m AnalysisModel) View() string {
 
 	// Footer
 	footer := anStatusStyle.Render(
-		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  p: panels  f: formula  a: normalize  l: log  ?: help",
+		"q: quit  Tab: chart  ←→↑↓: zoom  0: reset  p: panels  f: formula  a: normalize  l: log  e: errors  ?: help",
 	)
 	parts = append(parts, footer)
 
@@ -1494,6 +1558,13 @@ func (m AnalysisModel) View() string {
 		return lipgloss.Place(m.width, m.height,
 			lipgloss.Center, lipgloss.Center,
 			m.renderLogOverlay(),
+			lipgloss.WithWhitespaceChars(" "),
+		)
+	}
+	if m.showErrorOverlay {
+		return lipgloss.Place(m.width, m.height,
+			lipgloss.Center, lipgloss.Center,
+			m.renderErrorOverlay(),
 			lipgloss.WithWhitespaceChars(" "),
 		)
 	}
@@ -1757,6 +1828,69 @@ func (m AnalysisModel) renderLogOverlay() string {
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(lipgloss.Color("205")).
+		Padding(1, 3).
+		Width(boxWidth).
+		Render(content)
+}
+
+func (m AnalysisModel) renderErrorOverlay() string {
+	if m.actionLog == nil {
+		return ""
+	}
+	entries := filterErrorEntries(m.actionLog.Entries())
+	total := len(entries)
+
+	visibleLines := m.height - 9
+	if visibleLines < 3 {
+		visibleLines = 3
+	}
+
+	end := total - m.errorOverlayOffset
+	if end < 0 {
+		end = 0
+	}
+	start := end - visibleLines
+	if start < 0 {
+		start = 0
+	}
+
+	var lines []string
+	for _, entry := range entries[start:end] {
+		ts := anLogTimeStyle.Render(entry.Time.Format("15:04:05"))
+		msg := entry.Message
+		lines = append(lines, fmt.Sprintf("%s %s", ts, anLogErrorStyle.Render(msg)))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, anLogTimeStyle.Render("  (no errors)"))
+	}
+	for len(lines) < visibleLines {
+		lines = append(lines, "")
+	}
+
+	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196")).Align(lipgloss.Center)
+	hintStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
+
+	titleText := fmt.Sprintf("Errors [%d]", total)
+	if m.errorOverlayOffset > 0 {
+		showing := end - start
+		titleText = fmt.Sprintf("Errors [%d-%d of %d]", start+1, start+showing, total)
+	}
+
+	content := strings.Join([]string{
+		titleStyle.Render(titleText),
+		"",
+		strings.Join(lines, "\n"),
+		"",
+		hintStyle.Render("j/k: scroll  PgUp/PgDn: page  e/Esc: close"),
+	}, "\n")
+
+	boxWidth := m.width - 6
+	if boxWidth < 40 {
+		boxWidth = 40
+	}
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(lipgloss.Color("196")).
 		Padding(1, 3).
 		Width(boxWidth).
 		Render(content)
