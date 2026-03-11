@@ -39,12 +39,13 @@ const (
 
 // ExperimentConfig is the top-level TOML experiment configuration.
 type ExperimentConfig struct {
-	Target      TargetConfig      `toml:"target"`
-	Simulation  SimulationConfig  `toml:"simulation"`
-	Batcher     BatcherKnobs      `toml:"batcher"`
-	Chain       ChainKnobs        `toml:"chain"`
-	Measurement MeasurementConfig `toml:"measurements"`
-	Live        LiveConfig        `toml:"live"`
+	Target      TargetConfig         `toml:"target"`
+	Simulation  SimulationConfig     `toml:"simulation"`
+	Batcher     BatcherKnobs         `toml:"batcher"`
+	Chain       ChainKnobs           `toml:"chain"`
+	Measurement MeasurementConfig    `toml:"measurements"`
+	Live        LiveConfig           `toml:"live"`
+	RunStart    RunStartConditions   `toml:"run_start_conditions"`
 }
 
 // LiveConfig configures the analysis TUI shown in --live mode.
@@ -55,6 +56,96 @@ type LiveConfig struct {
 	LogBufferSize int      `toml:"log_buffer_size"`
 	TimeWindow    string   `toml:"time_window"`
 	AutoQuit      *bool    `toml:"auto_quit"`
+}
+
+// ThresholdValue represents a condition threshold that can be either a numeric
+// value or "any" (disabled). Used in RunStartConditions.
+type ThresholdValue struct {
+	Disabled bool
+	Value    int
+}
+
+func (tv *ThresholdValue) UnmarshalTOML(data interface{}) error {
+	switch v := data.(type) {
+	case string:
+		if v == "any" {
+			tv.Disabled = true
+			return nil
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("threshold must be a number or \"any\", got %q", v)
+		}
+		tv.Value = n
+	case int64:
+		tv.Value = int(v)
+	case float64:
+		tv.Value = int(v)
+	default:
+		return fmt.Errorf("threshold must be a number or \"any\", got %T", data)
+	}
+	return nil
+}
+
+// RunStartConditions defines thresholds that must be met before starting each
+// experiment run. This ensures consistent initial state across runs.
+type RunStartConditions struct {
+	PendingBlocks ThresholdValue `toml:"pending_blocks"`
+	SafeLag       ThresholdValue `toml:"safe_lag"`
+	Timeout       string         `toml:"timeout"`
+	OnFirstRun    *bool          `toml:"on_first_run"`
+}
+
+// ResolvedRunStartConditions holds the parsed run start conditions with defaults applied.
+type ResolvedRunStartConditions struct {
+	PendingBlocks    int
+	PendingBlocksAny bool
+	SafeLag          int
+	SafeLagAny       bool
+	Timeout          time.Duration
+	OnFirstRun       bool
+}
+
+// ResolveRunStartConditions applies defaults and returns resolved conditions.
+func ResolveRunStartConditions(rsc RunStartConditions) ResolvedRunStartConditions {
+	r := ResolvedRunStartConditions{
+		PendingBlocks:    500,
+		PendingBlocksAny: false,
+		SafeLag:          0,
+		SafeLagAny:       true,
+		Timeout:          5 * time.Minute,
+		OnFirstRun:       false,
+	}
+
+	if rsc.PendingBlocks.Disabled {
+		r.PendingBlocksAny = true
+	} else if rsc.PendingBlocks.Value > 0 {
+		r.PendingBlocks = rsc.PendingBlocks.Value
+	}
+
+	if rsc.SafeLag.Disabled {
+		r.SafeLagAny = true
+	} else if rsc.SafeLag.Value > 0 {
+		r.SafeLag = rsc.SafeLag.Value
+		r.SafeLagAny = false
+	}
+
+	if rsc.Timeout != "" {
+		if d, err := time.ParseDuration(rsc.Timeout); err == nil && d > 0 {
+			r.Timeout = d
+		}
+	}
+
+	if rsc.OnFirstRun != nil {
+		r.OnFirstRun = *rsc.OnFirstRun
+	}
+
+	return r
+}
+
+// HasConditions returns true if any run start condition is enabled.
+func (r ResolvedRunStartConditions) HasConditions() bool {
+	return !r.PendingBlocksAny || !r.SafeLagAny
 }
 
 // AllPanelNames returns the full ordered list of available TUI panel keys.

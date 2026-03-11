@@ -159,6 +159,17 @@ func runExperiment(cliCtx *cli.Context) error {
 		"deposit_erc20_value", simCfg.DepositERC20Value.Describe(),
 	)
 
+	// Resolve run start conditions
+	runStartCond := ResolveRunStartConditions(cfg.RunStart)
+	if runStartCond.HasConditions() {
+		logger.Info("Run start conditions configured",
+			"pending_blocks", formatThreshold(runStartCond.PendingBlocks, runStartCond.PendingBlocksAny),
+			"safe_lag", formatThreshold(runStartCond.SafeLag, runStartCond.SafeLagAny),
+			"timeout", runStartCond.Timeout,
+			"on_first_run", runStartCond.OnFirstRun,
+		)
+	}
+
 	// When the experiment doesn't manage the batcher (--no-batcher or no
 	// batcher binary), fill unconfigured batcher knobs from the rollup-node
 	// TOML so the experiment records the actual running batcher's parameters
@@ -385,6 +396,14 @@ func runExperiment(cliCtx *cli.Context) error {
 			lastGasLimit = batcherCfg.GasLimit
 		}
 
+		// Wait for run start conditions (external batcher case: batcher keeps running)
+		// For managed batcher, this is done before stopping at end of previous run.
+		if batcherProc == nil && (i > 0 || runStartCond.OnFirstRun) {
+			if err := waitForRunStartConditions(ctx, logger, cfg.Target, runStartCond); err != nil {
+				logger.Warn("Run start conditions not met", "err", err)
+			}
+		}
+
 		// Start batcher with this run's config (includes health check)
 		if batcherProc != nil {
 			if err := batcherProc.Start(ctx, cfg.Target, batcherCfg); err != nil {
@@ -416,18 +435,25 @@ func runExperiment(cliCtx *cli.Context) error {
 			)
 		}
 
+		// Wait for batcher to drain before stopping (for consistent next-run state)
+		if batcherProc != nil && i < len(batcherRuns)-1 {
+			if err := waitForRunStartConditions(ctx, logger, cfg.Target, runStartCond); err != nil {
+				logger.Warn("Batcher drain conditions not met before stopping", "err", err)
+			}
+		}
+
 		// Stop batcher between runs
 		if batcherProc != nil {
 			if err := batcherProc.Stop(); err != nil {
 				logger.Warn("Error stopping batcher", "err", err)
 			}
-		if i < len(batcherRuns)-1 {
-			logger.Info("Cooling down between runs...", "cooldown", "5s")
-			select {
-			case <-ctx.Done():
-			case <-time.After(5 * time.Second):
+			if i < len(batcherRuns)-1 {
+				logger.Info("Cooling down between runs...", "cooldown", "5s")
+				select {
+				case <-ctx.Done():
+				case <-time.After(5 * time.Second):
+				}
 			}
-		}
 		}
 
 		// Check if cancelled

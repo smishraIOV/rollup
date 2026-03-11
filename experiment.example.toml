@@ -320,6 +320,34 @@ value = 0.001
 # block_time = 2
 
 # ==============================================================================
+# Run Start Conditions: thresholds that must be met before starting each run.
+# This ensures consistent initial state across runs by waiting for the batcher
+# to drain its queue before beginning a new run.
+# ==============================================================================
+[run_start_conditions]
+# Maximum pending blocks in the batcher queue before starting a run.
+# Set to a number to wait until pending_blocks_count <= this value.
+# Set to "any" to disable this condition.
+# Default: 500
+pending_blocks = 500
+
+# Maximum safe head lag (unsafe L2 head - safe L2 head) before starting a run.
+# Set to a number to wait until safe_lag <= this value.
+# Set to "any" to disable this condition (default).
+# Default: "any"
+safe_lag = "any"
+
+# Timeout for waiting for conditions to be met.
+# If conditions are not met within this duration, the run starts anyway with a warning.
+# Default: "5m"
+timeout = "5m"
+
+# Whether to check conditions before the first run.
+# Set to true if you want to ensure the batcher is in a good state before starting.
+# Default: false (only check between runs, not before the first one)
+on_first_run = false
+
+# ==============================================================================
 # Batcher: knobs that are FIXED per experiment run.
 # Array values trigger a parameter sweep — one run per combination.
 #
