@@ -34,6 +34,16 @@ type HealthSnapshot struct {
 	BatcherUp  bool
 	ProposerUp bool
 
+	// Component active state (running vs paused)
+	SequencerActive bool
+	BatcherActive   bool
+	ProposerActive  bool
+
+	// Pending action state (for visual feedback during toggle)
+	SequencerPending bool
+	BatcherPending   bool
+	ProposerPending  bool
+
 	// Derivation
 	DerivationIdle   bool
 	DerivationErrors float64
@@ -97,8 +107,13 @@ type HealthCollector struct {
 
 func NewHealthCollector(cfg Config) *HealthCollector {
 	return &HealthCollector{
-		cfg:    cfg,
-		health: &HealthData{s: HealthSnapshot{BatcherStaleness: "UNKNOWN"}},
+		cfg: cfg,
+		health: &HealthData{s: HealthSnapshot{
+			BatcherStaleness: "UNKNOWN",
+			SequencerActive:  true, // assume active until we know otherwise
+			BatcherActive:    true,
+			ProposerActive:   true,
+		}},
 	}
 }
 
@@ -189,6 +204,7 @@ func (hc *HealthCollector) pollLoop() {
 			hc.pollBatcherMetrics()
 			hc.pollProposerMetrics()
 			hc.pollRPCLiveness()
+			hc.pollComponentActiveState()
 		case <-l1Ticker.C:
 			hc.pollL1()
 		}
@@ -203,6 +219,7 @@ func (hc *HealthCollector) poll() {
 	hc.pollBatcherMetrics()
 	hc.pollProposerMetrics()
 	hc.pollRPCLiveness()
+	hc.pollComponentActiveState()
 }
 
 func (hc *HealthCollector) pollL2() {
@@ -434,6 +451,129 @@ func (hc *HealthCollector) ensureRPCConnections() {
 	}
 }
 
+// pollComponentActiveState queries the active/paused state of components.
+// Only sequencer has an admin RPC for this (admin_sequencerActive).
+// Batcher/proposer state is tracked locally when toggled via dashboard.
+func (hc *HealthCollector) pollComponentActiveState() {
+	// Sequencer active state - only component with a status RPC
+	if hc.nodeRPC != nil {
+		var active bool
+		if err := hc.nodeRPC.CallContext(hc.ctx, &active, "admin_sequencerActive"); err == nil {
+			hc.health.mu.Lock()
+			hc.health.s.SequencerActive = active
+			hc.health.mu.Unlock()
+		}
+	}
+	// Note: Batcher and proposer don't expose status RPC methods.
+	// Their state is tracked locally via SetActiveState() when toggled.
+}
+
+// StopSequencer pauses L2 block production via admin RPC.
+func (hc *HealthCollector) StopSequencer(ctx context.Context) error {
+	if hc.nodeRPC == nil {
+		return fmt.Errorf("op-node RPC not connected")
+	}
+	var hash string
+	return hc.nodeRPC.CallContext(ctx, &hash, "admin_stopSequencer")
+}
+
+// StartSequencer resumes L2 block production via admin RPC.
+// It requires the hash of the last unsafe L2 block as a safety check.
+func (hc *HealthCollector) StartSequencer(ctx context.Context, unsafeHeadHash string) error {
+	if hc.nodeRPC == nil {
+		return fmt.Errorf("op-node RPC not connected")
+	}
+	return hc.nodeRPC.CallContext(ctx, nil, "admin_startSequencer", unsafeHeadHash)
+}
+
+// GetUnsafeHeadHash returns the hash of the current unsafe L2 head.
+func (hc *HealthCollector) GetUnsafeHeadHash(ctx context.Context) (string, error) {
+	if hc.nodeRPC == nil {
+		return "", fmt.Errorf("op-node RPC not connected")
+	}
+	var raw json.RawMessage
+	if err := hc.nodeRPC.CallContext(ctx, &raw, "optimism_syncStatus"); err != nil {
+		return "", err
+	}
+	var status struct {
+		UnsafeL2 struct {
+			Hash string `json:"hash"`
+		} `json:"unsafe_l2"`
+	}
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return "", err
+	}
+	return status.UnsafeL2.Hash, nil
+}
+
+// StopBatcher pauses batch submission via admin RPC.
+func (hc *HealthCollector) StopBatcher(ctx context.Context) error {
+	if hc.batcherRPC == nil {
+		return fmt.Errorf("batcher RPC not connected")
+	}
+	return hc.batcherRPC.CallContext(ctx, nil, "admin_stopBatcher")
+}
+
+// StartBatcher resumes batch submission via admin RPC.
+func (hc *HealthCollector) StartBatcher(ctx context.Context) error {
+	if hc.batcherRPC == nil {
+		return fmt.Errorf("batcher RPC not connected")
+	}
+	return hc.batcherRPC.CallContext(ctx, nil, "admin_startBatcher")
+}
+
+// FlushBatcher forces immediate posting of pending batch data.
+func (hc *HealthCollector) FlushBatcher(ctx context.Context) error {
+	if hc.batcherRPC == nil {
+		return fmt.Errorf("batcher RPC not connected")
+	}
+	return hc.batcherRPC.CallContext(ctx, nil, "admin_flushBatcher")
+}
+
+// StopProposer pauses output root proposal submission.
+func (hc *HealthCollector) StopProposer(ctx context.Context) error {
+	if hc.proposerRPC == nil {
+		return fmt.Errorf("proposer RPC not connected")
+	}
+	return hc.proposerRPC.CallContext(ctx, nil, "admin_stopProposer")
+}
+
+// StartProposer resumes output root proposal submission.
+func (hc *HealthCollector) StartProposer(ctx context.Context) error {
+	if hc.proposerRPC == nil {
+		return fmt.Errorf("proposer RPC not connected")
+	}
+	return hc.proposerRPC.CallContext(ctx, nil, "admin_startProposer")
+}
+
+// SetPending marks a component as having a pending action (for UI feedback).
+func (hc *HealthCollector) SetPending(component string, pending bool) {
+	hc.health.mu.Lock()
+	defer hc.health.mu.Unlock()
+	switch component {
+	case "sequencer":
+		hc.health.s.SequencerPending = pending
+	case "batcher":
+		hc.health.s.BatcherPending = pending
+	case "proposer":
+		hc.health.s.ProposerPending = pending
+	}
+}
+
+// SetActiveState updates the active state of a component immediately after a successful action.
+func (hc *HealthCollector) SetActiveState(component string, active bool) {
+	hc.health.mu.Lock()
+	defer hc.health.mu.Unlock()
+	switch component {
+	case "sequencer":
+		hc.health.s.SequencerActive = active
+	case "batcher":
+		hc.health.s.BatcherActive = active
+	case "proposer":
+		hc.health.s.ProposerActive = active
+	}
+}
+
 // isJSONRPCError returns true if the error is a JSON-RPC method-level error
 // (meaning the server IS reachable, but the method was unknown or returned an error).
 func isJSONRPCError(err error) bool {
@@ -512,31 +652,63 @@ func RenderHealthBar(h HealthSnapshot, width int) string {
 		healthLabel.Render(syncLag),
 	)
 
-	// Line 2: Process liveness + derivation
-	nodeStatus := processStatusStyle(h.NodeUp).Render("node:" + processStatusText(h.NodeUp))
-	batcherStatus := processStatusStyle(h.BatcherUp).Render("batcher:" + processStatusText(h.BatcherUp))
-	// Proposer has no admin RPC fallback, so show "?" if no Prometheus URL
-	proposerText := processStatusText(h.ProposerUp)
-	proposerStyle := processStatusStyle(h.ProposerUp)
-	if !h.ProposerUp && !h.ProposerChecked {
-		proposerText = "?"
-		proposerStyle = healthDim
-	}
-	proposerStatus := proposerStyle.Render("proposer:" + proposerText)
+	// Line 2: LED indicators + process status
+	// LED indicators like car dashboard lights: ● active, ◐ paused, ◑ pending, ○ down
+	const ledOn = "●"
+	const ledPaused = "◐"
+	const ledPending = "◑"
+	const ledOff = "○"
 
-	derivState := "active"
-	derivStyle := healthOK
+	// Sequencer LED
+	seqLED := healthOK.Render(ledOn)
+	seqLabel := "SEQ"
+	if h.SequencerPending {
+		seqLED = healthWarn.Render(ledPending)
+	} else if !h.SequencerActive {
+		seqLED = healthWarn.Render(ledPaused)
+	}
+
+	// Batcher LED
+	batchLED := healthOK.Render(ledOn)
+	batchLabel := "BATCH"
+	if h.BatcherPending {
+		batchLED = healthWarn.Render(ledPending)
+	} else if !h.BatcherUp {
+		batchLED = healthBad.Render(ledOff)
+	} else if !h.BatcherActive {
+		batchLED = healthWarn.Render(ledPaused)
+	}
+
+	// Proposer LED
+	propLED := healthOK.Render(ledOn)
+	propLabel := "PROP"
+	if h.ProposerPending {
+		propLED = healthWarn.Render(ledPending)
+	} else if !h.ProposerUp && !h.ProposerChecked {
+		propLED = healthDim.Render(ledOff)
+	} else if !h.ProposerUp {
+		propLED = healthBad.Render(ledOff)
+	} else if !h.ProposerActive {
+		propLED = healthWarn.Render(ledPaused)
+	}
+
+	// Derivation LED
+	derivLED := healthOK.Render(ledOn)
+	derivLabel := "DERIV"
 	if h.DerivationIdle {
-		derivState = "idle"
-		derivStyle = healthDim
+		derivLED = healthDim.Render(ledOff)
 	}
 
+	// Node process status
+	nodeStatus := processStatusStyle(h.NodeUp).Render("node:" + processStatusText(h.NodeUp))
 	l1LatStr := healthDim.Render(fmt.Sprintf("L1lag:%.1fs", h.L1Latency))
 
-	line2 := fmt.Sprintf("%s  %s  %s  %s  %s",
-		nodeStatus, batcherStatus, proposerStatus,
-		derivStyle.Render("deriv:"+derivState),
-		l1LatStr,
+	line2 := fmt.Sprintf("%s %s  %s %s  %s %s  %s %s  │  %s  %s",
+		seqLED, healthLabel.Render(seqLabel),
+		batchLED, healthLabel.Render(batchLabel),
+		propLED, healthLabel.Render(propLabel),
+		derivLED, healthLabel.Render(derivLabel),
+		nodeStatus, l1LatStr,
 	)
 
 	// Line 3: Batcher pipeline + proposer progress

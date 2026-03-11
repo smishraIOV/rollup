@@ -9,7 +9,9 @@ The dashboard:
 - **Starts and manages** the `rollup-node` as a child process
 - **Streams logs** with filtering by level (TRACE..CRIT) and component (EXECUTION, CONSENSUS, BATCHER, PROPOSER)
 - **Monitors health** of all layers (L1, L2, op-node, batcher, proposer) via RPC and Prometheus
+- **Controls components** in real-time: pause/resume sequencer, batcher, and proposer via admin RPC
 - **Edits batcher settings** and applies them by restarting the node
+- **Manages accounts** view balances and fund batcher/proposer accounts
 
 ## Prerequisites
 
@@ -45,7 +47,10 @@ go run ./cmd/rollup-dashboard/...
 
 ```text
 ┌──────────────────────────────────────────────────────┐
-│ HEALTH BAR: L1/L2 block#, sync status, liveness     │
+│ Rollup Dashboard — node: running (pid 12345)         │
+│ L1: #1234  L2: #5678 (unsafe:5678 safe:5670 final:0) │
+│ ● SEQ  ● BATCH  ● PROP  ● DERIV │ node:UP  L1lag:0s │
+│ pending: 5 blks / 1234 B  │  proposer: #10          │
 ├──────────────────────────────────────────────────────┤
 │ LOG PANE (expandable, ~60% height)                   │
 │ [level filter: 1-TRACE 2-DEBUG 3-INFO ...]           │
@@ -56,9 +61,27 @@ go run ./cmd/rollup-dashboard/...
 │ ▸ Max L1 Tx Size:  120000                            │
 │   Compression Algo: zlib                             │
 ├──────────────────────────────────────────────────────┤
-│ [?] help  [Tab] switch pane  [l] expand log  [q] quit│
+│ [?] help [$] accounts [S/B/P] toggle [F] flush [q]   │
 └──────────────────────────────────────────────────────┘
 ```
+
+### LED Indicators
+
+The health bar shows car-dashboard-style LED indicators for each component:
+
+| LED | State | Meaning |
+| --- | --- | --- |
+| `●` green | Active | Component is running normally |
+| `◑` yellow | Pending | Command in progress (starting/stopping) |
+| `◐` yellow | Paused | Component is paused (controllable via S/B/P) |
+| `○` red/gray | Down/Idle | Component is down or idle |
+
+Components:
+
+- **SEQ** — Sequencer (L2 block production)
+- **BATCH** — Batcher (posting batches to L1)
+- **PROP** — Proposer (posting output roots to L1)
+- **DERIV** — Derivation pipeline (re-deriving L2 from L1)
 
 ## Keyboard Shortcuts
 
@@ -67,9 +90,25 @@ go run ./cmd/rollup-dashboard/...
 | Key | Action |
 | --- | --- |
 | `?` | Toggle help overlay |
+| `$` | Toggle accounts panel (view/fund batcher/proposer) |
 | `Tab` | Switch focus between Log and Settings panes |
 | `l` | Expand/collapse log to full screen |
 | `q` / `Ctrl+C` | Quit (sends SIGINT to rollup-node) |
+
+### Node Controls
+
+Control individual components without restarting the entire node:
+
+| Key | Action |
+| --- | --- |
+| `S` | Toggle sequencer — pause/resume L2 block production |
+| `B` | Toggle batcher — pause/resume batch posting to L1 |
+| `P` | Toggle proposer — pause/resume output root proposals |
+| `F` | Flush batcher — force immediate posting of pending data |
+
+These use the admin RPC endpoints (`admin_startSequencer`, `admin_stopBatcher`, etc.) and work in real-time without restarting the node.
+
+**Use case**: If the batcher has a large backlog of pending blocks, press `S` to pause the sequencer (stop producing new L2 blocks), let the batcher catch up, then press `S` again to resume.
 
 ### Log Pane
 
@@ -151,8 +190,8 @@ L1 block becomes finalized ──►  finalized head
 
 | Label | Meaning |
 | --- | --- |
-| node / batcher / proposer | Process liveness (UP/DOWN) |
-| deriv | Derivation pipeline state: `active` (processing batches) or `idle` |
+| SEQ / BATCH / PROP / DERIV | LED indicators showing component state (see LED Indicators above) |
+| node | Process liveness (UP/DOWN) |
 | L1lag | Seconds between the latest L1 block timestamp and wall-clock time |
 
 ### Batcher metrics

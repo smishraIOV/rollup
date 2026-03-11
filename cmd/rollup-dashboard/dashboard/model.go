@@ -21,6 +21,11 @@ type (
 		role string
 		err  error
 	}
+	controlResultMsg struct {
+		component string // "sequencer", "batcher", "proposer"
+		action    string // "start", "stop", "flush"
+		err       error
+	}
 )
 
 // Pane focus targets
@@ -218,6 +223,35 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.accounts.CancelFunding()
 		}
 		return m, nil
+
+	case controlResultMsg:
+		if msg.err != nil {
+			m.setStatus(fmt.Sprintf("%s %s failed: %v", msg.component, msg.action, msg.err))
+			m.logBuffer.Add(LogEntry{
+				Time: time.Now(), Level: LevelError, Context: CtxGeneral,
+				Message: fmt.Sprintf("%s %s failed: %v", msg.component, msg.action, msg.err),
+				Raw:     fmt.Sprintf("[DASHBOARD] %s %s failed: %v", msg.component, msg.action, msg.err),
+			})
+		} else {
+			actionVerb := msg.action
+			switch msg.action {
+			case "stop":
+				actionVerb = "stopped (paused)"
+				m.health.SetActiveState(msg.component, false)
+			case "start":
+				actionVerb = "started (resumed)"
+				m.health.SetActiveState(msg.component, true)
+			case "flush":
+				actionVerb = "flush triggered"
+			}
+			m.setStatus(fmt.Sprintf("%s %s", msg.component, actionVerb))
+			m.logBuffer.Add(LogEntry{
+				Time: time.Now(), Level: LevelInfo, Context: CtxGeneral,
+				Message: fmt.Sprintf("%s %s", msg.component, actionVerb),
+				Raw:     fmt.Sprintf("[DASHBOARD] %s %s", msg.component, actionVerb),
+			})
+		}
+		return m, nil
 	}
 
 	return m, nil
@@ -301,6 +335,26 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.logPane.Expanded = !m.logPane.Expanded
 			m.layout()
 			return m, nil
+		}
+
+	case "S":
+		if !m.settings.IsEditing() {
+			return m, m.toggleSequencer()
+		}
+
+	case "B":
+		if !m.settings.IsEditing() {
+			return m, m.toggleBatcher()
+		}
+
+	case "P":
+		if !m.settings.IsEditing() {
+			return m, m.toggleProposer()
+		}
+
+	case "F":
+		if !m.settings.IsEditing() {
+			return m, m.flushBatcher()
 		}
 	}
 
@@ -560,6 +614,84 @@ func (m *Model) gracefulShutdown() tea.Cmd {
 	}
 }
 
+func (m *Model) toggleSequencer() tea.Cmd {
+	m.health.SetPending("sequencer", true)
+	m.setStatus("sequencer: sending command...")
+	return func() tea.Msg {
+		defer m.health.SetPending("sequencer", false)
+		snap := m.health.Health().Snapshot()
+		if snap.SequencerActive {
+			err := m.health.StopSequencer(m.ctx)
+			if err != nil && strings.Contains(err.Error(), "already stopped") {
+				return controlResultMsg{component: "sequencer", action: "stop", err: nil}
+			}
+			return controlResultMsg{component: "sequencer", action: "stop", err: err}
+		}
+		// Need unsafe head hash to start sequencer
+		hash, err := m.health.GetUnsafeHeadHash(m.ctx)
+		if err != nil {
+			return controlResultMsg{component: "sequencer", action: "start", err: fmt.Errorf("get unsafe head: %w", err)}
+		}
+		err = m.health.StartSequencer(m.ctx, hash)
+		if err != nil && strings.Contains(err.Error(), "already running") {
+			return controlResultMsg{component: "sequencer", action: "start", err: nil}
+		}
+		return controlResultMsg{component: "sequencer", action: "start", err: err}
+	}
+}
+
+func (m *Model) toggleBatcher() tea.Cmd {
+	m.health.SetPending("batcher", true)
+	m.setStatus("batcher: sending command...")
+	return func() tea.Msg {
+		defer m.health.SetPending("batcher", false)
+		snap := m.health.Health().Snapshot()
+		if snap.BatcherActive {
+			err := m.health.StopBatcher(m.ctx)
+			if err != nil && strings.Contains(err.Error(), "already stopped") {
+				return controlResultMsg{component: "batcher", action: "stop", err: nil}
+			}
+			return controlResultMsg{component: "batcher", action: "stop", err: err}
+		}
+		err := m.health.StartBatcher(m.ctx)
+		if err != nil && strings.Contains(err.Error(), "already started") {
+			return controlResultMsg{component: "batcher", action: "start", err: nil}
+		}
+		return controlResultMsg{component: "batcher", action: "start", err: err}
+	}
+}
+
+func (m *Model) toggleProposer() tea.Cmd {
+	m.health.SetPending("proposer", true)
+	m.setStatus("proposer: sending command...")
+	return func() tea.Msg {
+		defer m.health.SetPending("proposer", false)
+		snap := m.health.Health().Snapshot()
+		if snap.ProposerActive {
+			err := m.health.StopProposer(m.ctx)
+			if err != nil && strings.Contains(err.Error(), "already stopped") {
+				return controlResultMsg{component: "proposer", action: "stop", err: nil}
+			}
+			return controlResultMsg{component: "proposer", action: "stop", err: err}
+		}
+		err := m.health.StartProposer(m.ctx)
+		if err != nil && strings.Contains(err.Error(), "already started") {
+			return controlResultMsg{component: "proposer", action: "start", err: nil}
+		}
+		return controlResultMsg{component: "proposer", action: "start", err: err}
+	}
+}
+
+func (m *Model) flushBatcher() tea.Cmd {
+	m.health.SetPending("batcher", true)
+	m.setStatus("batcher: flushing...")
+	return func() tea.Msg {
+		defer m.health.SetPending("batcher", false)
+		err := m.health.FlushBatcher(m.ctx)
+		return controlResultMsg{component: "batcher", action: "flush", err: err}
+	}
+}
+
 // View renders the full TUI.
 func (m Model) View() string {
 	if m.width == 0 || m.height == 0 {
@@ -747,7 +879,7 @@ func (m Model) renderFooter() string {
 		parts = append(parts, lipgloss.NewStyle().Foreground(lipgloss.Color("214")).Render(m.statusMsg))
 	}
 
-	help := "[?] help  [$] accounts  [Tab] switch pane  [l] expand log  [q] quit"
+	help := "[?] help  [$] accounts  [S/B/P] toggle seq/batch/prop  [F] flush  [l] log  [q] quit"
 	if m.focusedPane == paneSettings && !m.settings.Collapsed {
 		help = "[?] help  [$] accounts  [Tab] switch pane  [A] apply+restart  [↑/↓] select  [Enter] edit  [q] quit"
 	}
@@ -764,26 +896,31 @@ var helpPages = [helpPageCount]struct {
 }{
 	{
 		title: "Glossary",
-		body: `  Health Bar
-  ──────────
-    L1            Latest L1 (RSK) block seen by the node
-    L2 / unsafe   L2 chain tip — latest block the sequencer produced
-    safe          Highest L2 block fully derived from L1 batch data
-    finalized     Highest L2 block derived from finalized L1 data
-    lag           unsafe − safe: sequenced but not yet confirmed
-    deriv         Derivation pipeline (active = processing batches)
-    L1lag         Seconds between L1 head and wall-clock time
+		body: `  LED Indicators (like car dashboard)
+  ────────────────────────────────────
+    ● green       Active / running normally
+    ◑ yellow      Pending (command in progress)
+    ◐ yellow      Paused (use S/B/P to toggle)
+    ○ red/gray    Down / idle
 
-  Batcher
-  ───────
+    SEQ           Sequencer (L2 block production)
+    BATCH         Batcher (posting batches to L1)
+    PROP          Proposer (posting output roots)
+    DERIV         Derivation pipeline
+
+  Block Numbers
+  ─────────────
+    L1            Latest L1 (RSK) block seen
+    L2 / unsafe   L2 chain tip — latest sequenced block
+    safe          Highest L2 block derived from L1 batch data
+    finalized     Highest L2 block from finalized L1 data
+    lag           unsafe − safe: sequenced but not yet confirmed
+
+  Batcher / Proposer
+  ──────────────────
     pending       Blocks queued but not yet posted to L1
     bumps         Gas-price bumps on stuck L1 transactions
-    bal           Batcher L1 account balance (funds L1 tx fees)
-
-  Proposer
-  ────────
-    proposed      Latest L2 output root submitted on-chain
-    bal           Proposer L1 account balance`,
+    bal           Account balance (funds L1 tx fees)`,
 	},
 	{
 		title: "Keyboard Shortcuts",
@@ -793,6 +930,12 @@ var helpPages = [helpPageCount]struct {
     Tab         Switch between Log / Settings pane
     l           Expand/collapse log overlay
     q / Ctrl+C  Quit (graceful; press again to force)
+
+  Node Controls (uppercase)
+    S           Toggle sequencer (pause/resume L2 blocks)
+    B           Toggle batcher (pause/resume batch posting)
+    P           Toggle proposer (pause/resume proposals)
+    F           Flush batcher (force post pending data)
 
   Log Pane (when focused)
     1-6         Toggle log level (Trace..Crit)
