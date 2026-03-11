@@ -352,11 +352,12 @@ type Model struct {
 	showInfo bool
 
 	// Derived accounts panel (inside info overlay)
-	derivedKeyInput       string                  // hex key input buffer
-	derivedKeyInputActive bool                    // input field focused
-	derivedAccounts       []DerivedAccountBalance // cached scan results
-	derivedAccountsScroll int                     // scroll offset for results list
-	derivedAccountsLoading bool                   // scanning in progress
+	derivedKeyInput        string                  // hex key input buffer
+	derivedKeyInputActive  bool                    // input field focused
+	derivedAccounts        []DerivedAccountBalance // cached scan results
+	derivedAccountsScroll  int                     // scroll offset for results list
+	derivedAccountsLoading bool                    // scanning in progress
+	derivedAccountsLastScan time.Time             // last scan time for periodic refresh
 
 	// Formula overlay (shows calculation for the selected chart)
 	showFormula bool
@@ -1070,9 +1071,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// Auto-expire completed/failed events older than 60s.
 		m.metrics.ExpireOldEvents(60 * time.Second)
-		return m, tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
+
+		// Periodic rescan of derived accounts while info overlay is visible
+		var scanCmd tea.Cmd
+		if m.showInfo && !m.derivedAccountsLoading && time.Since(m.derivedAccountsLastScan) > 30*time.Second {
+			allKeys := len(m.cfg.ScanKeys)
+			if m.cfg.PrivateKey != "" {
+				allKeys++
+			}
+			if allKeys > 0 {
+				m.derivedAccountsLoading = true
+				m.derivedAccountsLastScan = time.Now()
+				scanCmd = m.scanDerivedAccountsCmd("")
+			}
+		}
+
+		tickCmd := tea.Tick(m.pollInterval, func(t time.Time) tea.Msg {
 			return tickMsg(t)
 		})
+		if scanCmd != nil {
+			return m, tea.Batch(tickCmd, scanCmd)
+		}
+		return m, tickCmd
 	}
 
 	return m, nil
@@ -1305,14 +1325,18 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 
 	case "info":
 		m.showInfo = true
-		// Auto-populate with configured keys info if not already set
-		if m.derivedKeyInput == "" {
-			allKeys := len(m.cfg.ScanKeys)
-			if m.cfg.PrivateKey != "" {
-				allKeys++
-			}
-			if allKeys > 0 {
-				m.derivedKeyInput = fmt.Sprintf("(%d configured keys)", allKeys)
+		// Auto-populate with configured keys info and trigger scan
+		allKeys := len(m.cfg.ScanKeys)
+		if m.cfg.PrivateKey != "" {
+			allKeys++
+		}
+		if allKeys > 0 {
+			m.derivedKeyInput = fmt.Sprintf("(%d configured keys)", allKeys)
+			// Auto-scan if not already loading
+			if !m.derivedAccountsLoading {
+				m.derivedAccountsLoading = true
+				m.derivedAccountsLastScan = time.Now()
+				return m, m.scanDerivedAccountsCmd("")
 			}
 		}
 		return m, nil
