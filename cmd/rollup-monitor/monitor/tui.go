@@ -235,6 +235,18 @@ func isMultiDatasetChart(idx int) bool {
 	return false
 }
 
+// multiDatasetFormulaColors maps chart indices to colors for each formula line (by line order).
+// Colors match the dataset styles set in initCharts.
+var multiDatasetFormulaColors = map[int][]string{
+	6:  {"82", "196"},  // Deposits & Withdrawals: green, red
+	7:  {"196", "214"}, // Derivation Health: red, orange
+	8:  {"75", "215"},  // Batcher Pipeline: blue, orange
+	9:  {"220", "196"}, // L1 Fee Pressure: gold, red
+	10: {"75", "215"},  // Process Health: blue, orange
+	14: {"75", "215"},  // TxPool Status: blue, orange
+	16: {"82", "214"},  // L2 Blocks per Batch: green, orange
+}
+
 // Styles
 var (
 	titleStyle = lipgloss.NewStyle().
@@ -1164,7 +1176,7 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 			m.trafficOn = true
 			if m.trafficSim != nil {
 				m.trafficSim.SetNumAccounts(m.trafficAccounts)
-				m.metrics.AppendLog("[cmd] starting traffic at %.0f tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
+				m.metrics.AppendLog("[cmd] starting traffic at %g tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
 				m.metrics.SetTrafficContext(m.trafficContextStr())
 				m.trafficSim.Start(m.trafficRate)
 			} else {
@@ -1184,7 +1196,7 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 			if m.trafficSim != nil {
 				if m.trafficOn {
 					m.trafficSim.SetNumAccounts(m.trafficAccounts)
-					m.metrics.AppendLog("[cmd] starting traffic at %.0f tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
+					m.metrics.AppendLog("[cmd] starting traffic at %g tx/s, %d accounts", m.trafficRate, m.trafficAccounts)
 					m.metrics.SetTrafficContext(m.trafficContextStr())
 					m.trafficSim.Start(m.trafficRate)
 				} else {
@@ -1218,7 +1230,7 @@ func (m Model) executeCommand(input string) (tea.Model, tea.Cmd) {
 				m.trafficSim.SetRate(m.trafficRate)
 				m.metrics.SetTrafficContext(m.trafficContextStr())
 			}
-			m.metrics.AppendLog("[cmd] traffic rate -> %.0f tx/s", m.trafficRate)
+			m.metrics.AppendLog("[cmd] traffic rate -> %g tx/s", m.trafficRate)
 			return m, nil
 		case "accounts":
 			if len(args) < 2 {
@@ -2024,12 +2036,12 @@ func (m Model) View() string {
 			trafficStr = "PAUSED (pool full) — :gas bump / :traffic off"
 		} else if m.trafficOn && m.trafficSim != nil {
 			target, ready := m.trafficSim.NumAccounts()
-			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d/%d accts)", m.trafficRate, ready, target)
+			trafficStr = fmt.Sprintf("ON (%g tx/s, %d/%d accts)", m.trafficRate, ready, target)
 			if mul := m.trafficSim.GasMultiplier(); mul > 1.0 {
 				trafficStr += fmt.Sprintf(" gas: %.1fx", mul)
 			}
 		} else if m.trafficOn {
-			trafficStr = fmt.Sprintf("ON (%.0f tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
+			trafficStr = fmt.Sprintf("ON (%g tx/s, %d accts)", m.trafficRate, m.trafficAccounts)
 		}
 		footer = statusStyle.Render(fmt.Sprintf(
 			"%s  |  Traffic: %s  |  Poll: %s  |  :: command  p: panels  f: formula  a: normalize  ?: help  ctrl+c: quit",
@@ -2505,11 +2517,29 @@ func (m Model) renderFormulaOverlay() string {
 	hintStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("241"))
 
+	// Render formula lines with colors for multi-dataset charts
+	var formulaRendered string
+	if colors, ok := multiDatasetFormulaColors[m.selectedChart]; ok {
+		formulaLines := strings.Split(entry.Formula, "\n")
+		var coloredLines []string
+		for i, line := range formulaLines {
+			if i < len(colors) {
+				lineStyle := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colors[i]))
+				coloredLines = append(coloredLines, lineStyle.Render(line))
+			} else {
+				coloredLines = append(coloredLines, formulaStyle.Render(line))
+			}
+		}
+		formulaRendered = strings.Join(coloredLines, "\n")
+	} else {
+		formulaRendered = formulaStyle.Render(entry.Formula)
+	}
+
 	lines := []string{
 		titleStyle.Render(entry.Title),
 		"",
 		sectionStyle.Render("Formula"),
-		formulaStyle.Render(entry.Formula),
+		formulaRendered,
 		"",
 		sectionStyle.Render("Description"),
 		descStyle.Render(entry.Description),
@@ -3092,9 +3122,9 @@ func rateStep(current float64) float64 {
 func (m *Model) trafficContextStr() string {
 	if m.trafficSim != nil {
 		target, ready := m.trafficSim.NumAccounts()
-		return fmt.Sprintf("traffic ON @ %.0f tx/s, %d/%d accts", m.trafficRate, ready, target)
+		return fmt.Sprintf("traffic ON @ %g tx/s, %d/%d accts", m.trafficRate, ready, target)
 	}
-	return fmt.Sprintf("traffic ON @ %.0f tx/s, %d accts", m.trafficRate, m.trafficAccounts)
+	return fmt.Sprintf("traffic ON @ %g tx/s, %d accts", m.trafficRate, m.trafficAccounts)
 }
 
 // maxTrafficRate returns the dynamic maximum traffic rate. If theoretical max TPS
