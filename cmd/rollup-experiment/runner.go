@@ -539,7 +539,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					"progress", fmt.Sprintf("%.1f%%", progress*100),
 					"rows", rowCount,
 					"tps", fmt.Sprintf("%.1f", mv["tps"]),
-					"tx_rate", fmt.Sprintf("%.1f", currentRate),
+					"tx_rate", fmt.Sprintf("%g", currentRate),
 				}
 				if !derivedMetricsReady {
 					logArgs = append(logArgs,
@@ -611,7 +611,18 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 
 			// Abort early if traffic is supposed to be running but no L2 txs have landed.
-			const trafficGracePeriod = 60 * time.Second
+			// Grace period scales with rate: for low rates like 0.042 tx/s we need
+			// longer to accumulate visible transactions (wait for ~3 expected tx + confirmation).
+			minGracePeriod := 60 * time.Second
+			trafficGracePeriod := minGracePeriod
+			if currentRate > 0 && currentRate < 1 {
+				expectedTxTime := time.Duration(3/currentRate) * time.Second
+				confirmationBuffer := 30 * time.Second
+				trafficGracePeriod = expectedTxTime + confirmationBuffer
+				if trafficGracePeriod < minGracePeriod {
+					trafficGracePeriod = minGracePeriod
+				}
+			}
 			graceStart := startTime
 			if !lastFundingTime.IsZero() {
 				graceStart = lastFundingTime
@@ -628,7 +639,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					"grace_period", trafficGracePeriod,
 					"tx_rate", currentRate,
 				)
-				return nil, fmt.Errorf("no L2 transactions after %s (traffic simulator running at rate=%.1f but tps=0; check L2 account funding and connectivity)", trafficGracePeriod, currentRate)
+				return nil, fmt.Errorf("no L2 transactions after %s (traffic simulator running at rate=%g but tps=0; check L2 account funding and connectivity)", trafficGracePeriod, currentRate)
 			}
 
 			// Check stopping conditions (OR: any condition met triggers stop)
@@ -698,7 +709,7 @@ func (r *Runner) adaptiveRate(prevRate float64, mv map[string]float64, traffic *
 		traffic.SetGasMultiplier(mul * 1.1)
 		traffic.ResumeFromGasPause()
 		r.logger.Info("Adaptive: auto-resumed from gas pause",
-			"new_rate", fmt.Sprintf("%.1f", rate),
+			"new_rate", fmt.Sprintf("%g", rate),
 			"gas_multiplier", fmt.Sprintf("%.2f", mul*1.1),
 		)
 		return rate

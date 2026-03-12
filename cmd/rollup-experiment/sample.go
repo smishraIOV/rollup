@@ -171,7 +171,7 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		// Knob columns
 		strconv.Itoa(s.RunID),
 		fmt.Sprintf("%.2f", s.TSeconds),
-		fmt.Sprintf("%.2f", s.Knobs.TxRate),
+		fmt.Sprintf("%g", s.Knobs.TxRate),
 		rbtcStr(s.Knobs.TxValue),
 		strconv.Itoa(s.Knobs.Accounts),
 		fmt.Sprintf("%.4f", s.Knobs.DepositRBTCRateS),

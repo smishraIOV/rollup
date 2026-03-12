@@ -350,29 +350,33 @@ func runExperiment(cliCtx *cli.Context) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Live analysis TUI setup (before signal handler so we can quit TUI on signal)
+	liveMode := cliCtx.Bool("live")
+	var sampleCh chan ExperimentSample
+	var waitTUI func() error
+	var quitTUI func()
+	if liveMode {
+		sampleCh = make(chan ExperimentSample, 256)
+		watcher := NewCSVWatcherWithChannel(sampleCh)
+		go watcher.Run()
+		waitTUI, quitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog, &liveCfg, cancel)
+		logger.Info("Live analysis TUI started")
+	}
+
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		sig := <-sigCh
 		logger.Info("Received signal, stopping experiment gracefully...", "signal", sig)
 		cancel()
+		if quitTUI != nil {
+			quitTUI()
+		}
 
 		sig = <-sigCh
 		fmt.Fprintf(os.Stderr, "\nReceived second %v — forcing exit\n", sig)
 		os.Exit(1)
 	}()
-
-	// Live analysis TUI setup
-	liveMode := cliCtx.Bool("live")
-	var sampleCh chan ExperimentSample
-	var waitTUI func() error
-	if liveMode {
-		sampleCh = make(chan ExperimentSample, 256)
-		watcher := NewCSVWatcherWithChannel(sampleCh)
-		go watcher.Run()
-		waitTUI = RunAnalysisTUIAsync(watcher, outputDir, simCfg.SampleInterval, actionLog, &liveCfg, cancel)
-		logger.Info("Live analysis TUI started")
-	}
 
 	// Scan output dir for existing CSVs to support incremental runs.
 	// Determine run ID strategy: "max" continues past highest, "min" fills gaps.
@@ -578,11 +582,15 @@ generateReport:
 	if waitTUI != nil {
 		if liveCfg.AutoQuit {
 			logger.Info("Experiment complete. auto_quit enabled — exiting.")
+			if quitTUI != nil {
+				quitTUI()
+			}
 		} else {
 			logger.Info("Experiment complete. Live analysis TUI still running — press q to exit.")
-			if err := waitTUI(); err != nil {
-				logger.Warn("Analysis TUI error", "err", err)
-			}
+		}
+		// Always wait for TUI to exit cleanly
+		if err := waitTUI(); err != nil {
+			logger.Warn("Analysis TUI error", "err", err)
 		}
 	}
 

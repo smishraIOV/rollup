@@ -953,6 +953,10 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showFormula {
 			switch msg.String() {
 			case "ctrl+c":
+				m.watcher.Stop()
+				if m.cancelExperiment != nil {
+					m.cancelExperiment()
+				}
 				return m, tea.Quit
 			default:
 				m.showFormula = false
@@ -1011,6 +1015,10 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "G":
 				m.errorOverlayOffset = 0
 			case "ctrl+c":
+				m.watcher.Stop()
+				if m.cancelExperiment != nil {
+					m.cancelExperiment()
+				}
 				return m, tea.Quit
 			}
 			return m, nil
@@ -1018,6 +1026,10 @@ func (m AnalysisModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.showPanelConfig {
 			switch msg.String() {
 			case "ctrl+c":
+				m.watcher.Stop()
+				if m.cancelExperiment != nil {
+					m.cancelExperiment()
+				}
 				return m, tea.Quit
 			case "p", "esc":
 				m.showPanelConfig = false
@@ -1965,11 +1977,12 @@ func RunAnalysisTUI(watcher *CSVWatcher, dir string, pollInterval time.Duration,
 }
 
 // RunAnalysisTUIAsync starts the analysis TUI in the background and returns
-// a function that blocks until the TUI exits. The cancel function, when
+// a wait function that blocks until the TUI exits, and a quit function that
+// can be called to programmatically stop the TUI. The cancel function, when
 // non-nil, is called when the user quits the TUI so that the experiment
 // context is also cancelled (necessary because raw-mode terminals don't
 // deliver SIGINT on Ctrl+C).
-func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig, cancel context.CancelFunc) (wait func() error) {
+func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Duration, actionLog *experimentLog, liveCfg *ResolvedLiveConfig, cancel context.CancelFunc) (wait func() error, quit func()) {
 	model := NewAnalysisModel(watcher, dir, pollInterval, actionLog, liveCfg)
 	model.cancelExperiment = cancel
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithoutSignalHandler())
@@ -1981,8 +1994,10 @@ func RunAnalysisTUIAsync(watcher *CSVWatcher, dir string, pollInterval time.Dura
 	}()
 
 	return func() error {
-		return <-errCh
-	}
+			return <-errCh
+		}, func() {
+			p.Quit()
+		}
 }
 
 // ExperimentSampleToMetricMap is an exported alias for sampleToMetricMap,
