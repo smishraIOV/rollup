@@ -584,6 +584,9 @@ func sampleToMetricMap(s ExperimentSample) map[string]float64 {
 		"total_batcher_posts":       float64(s.Measurements.TotalBatcherPosts),
 		"total_batcher_blocks":      float64(s.Measurements.TotalBatcherBlocks),
 		"total_batcher_cost_rbtc":   s.Measurements.TotalBatcherCostRBTC,
+		"l2_to_l1_throughput":       s.Measurements.L2ToL1Throughput,
+		"l2_to_l1_latency":          s.Measurements.L2ToL1Latency,
+		"total_l2_txs_finalized":    float64(s.Measurements.TotalL2TxsFinalized),
 	}
 }
 
@@ -609,11 +612,11 @@ type chartPanel struct {
 }
 
 var analysisPanels = []chartPanel{
-	{key: "tps", label: "TPS", unit: "tx/s", format: "%.2f",
-		formula:     "TPS = userTxCount / blockTime",
-		description: "Number of non-deposit L2 transactions in the block divided by the\nblock time in seconds (clamped to a minimum of 2s).",
-		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.TPS },
-		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS },
+	{key: "tps", label: "L2→L1 TPS", unit: "tx/s", format: "%.2f",
+		formula:     "TPS = l2TxsInChannel / (l1ConfirmTime − earliestTxSendTime)",
+		description: "L2 transactions reaching L1 finality per second. Computed when a\nbatcher channel completes on L1: total L2 txs divided by latency from\nearliest tracked tx send time (or L2 block time as fallback) to L1.",
+		extractFn:   func(s monitor.Snapshot) []monitor.TimeValue { return s.L2ToL1Throughput },
+		summaryFn:   func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2ToL1Throughput },
 	},
 	{key: "l2_tx_cost", label: "L2 Tx Cost (RBTC)", unit: "RBTC", format: "%.8f",
 		formula:     "cost = avg(gasPrice × gasUsed + l1Fee)",

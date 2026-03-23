@@ -482,8 +482,11 @@ func (ts *TrafficSimulator) loop() {
 				s, errSummary(), acc.addr.Hex()[:10], n+1)
 		}
 
-		// Guard receipt watchers with semaphore to prevent socket exhaustion.
+		// Register tx send time for accurate L2-to-L1 latency tracking.
 		txHash := signed.Hash()
+		ts.metrics.RegisterTxSendTime(txHash, start)
+
+		// Guard receipt watchers with semaphore to prevent socket exhaustion.
 		select {
 		case receiptSem <- struct{}{}:
 			go func() {
@@ -847,8 +850,10 @@ func (ts *TrafficSimulator) waitForReceipt(txHash [32]byte, start time.Time) {
 
 		receipt, err := ts.l2.TransactionReceipt(ts.ctx, hash)
 		if err == nil && receipt != nil {
-			latency := time.Since(start).Seconds()
-			ts.metrics.AddL2TxSpeed(time.Now(), latency)
+			now := time.Now()
+			latency := now.Sub(start).Seconds()
+			ts.metrics.AddL2TxSpeed(now, latency)
+			ts.metrics.RecordSimulatorConfirmation(now)
 			return
 		}
 	}

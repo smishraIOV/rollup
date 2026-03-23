@@ -34,21 +34,21 @@ func waitForRunStartConditions(ctx context.Context, logger *slog.Logger, target 
 	// Stop sequencer if configured (prevents new blocks during drain)
 	var unsafeHeadHash string
 	if cond.PauseSequencer && target.NodeRPC != "" {
-		hash, err := stopSequencer(ctx, target.NodeRPC)
+		hash, err := StopSequencer(ctx, target.NodeRPC)
 		if err != nil {
 			logger.Warn("Failed to stop sequencer", "err", err)
 		} else {
 			unsafeHeadHash = hash
 			logger.Info("Sequencer paused for drain", "unsafe_head", hash)
-			defer func() {
-				if unsafeHeadHash != "" {
-					if err := startSequencer(context.Background(), target.NodeRPC, unsafeHeadHash); err != nil {
-						logger.Error("Failed to restart sequencer", "err", err)
-					} else {
-						logger.Info("Sequencer resumed")
-					}
+		defer func() {
+			if unsafeHeadHash != "" {
+				if err := StartSequencer(context.Background(), target.NodeRPC, unsafeHeadHash); err != nil {
+					logger.Error("Failed to restart sequencer", "err", err)
+				} else {
+					logger.Info("Sequencer resumed")
 				}
-			}()
+			}
+		}()
 		}
 	}
 
@@ -162,6 +162,100 @@ func getBatcherPendingBlocks(ctx context.Context, metricsURL string) (int, error
 	return int(pendingBlocks), nil
 }
 
+// getBatcherDrainMetrics fetches all metrics needed to determine if the batcher is fully drained.
+// Returns pending blocks count, pending bytes, and blocks added to current channel.
+func getBatcherDrainMetrics(ctx context.Context, metricsURL string) (pendingBlocks, pendingBytes, blocksAdded int, err error) {
+	result, err := monitor.ScrapePrometheus(ctx, metricsURL)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("scrape batcher metrics: %w", err)
+	}
+
+	pb, _ := result.Get("pending_blocks_count")
+	pby, _ := result.Get("pending_blocks_bytes_current")
+	ba, _ := result.Get("blocks_added_count")
+
+	return int(pb), int(pby), int(ba), nil
+}
+
+// WaitForBatcherDrain waits for the batcher to drain before starting a new run.
+//
+// If sequencerPaused is true (no new blocks arriving), it checks all three conditions:
+//   - pending_blocks_count = 0 (no blocks waiting to be added to channel)
+//   - pending_blocks_bytes_current = 0 (no bytes in pending stage)
+//   - blocks_added_count = 0 (no blocks in current channel being built)
+//
+// If sequencerPaused is false (blocks still arriving), it only checks:
+//   - blocks_added_count = 0 (current channel has been posted)
+//
+// This ensures data from previous runs is posted before starting the next run.
+// It flushes the batcher periodically to speed up draining.
+func WaitForBatcherDrain(ctx context.Context, logger *slog.Logger, batcherMetricsURL, batcherRPCURL string, sequencerPaused bool, timeout time.Duration) error {
+	if batcherMetricsURL == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Initial flush to start draining
+	if batcherRPCURL != "" {
+		if err := flushBatcher(ctx, batcherRPCURL); err != nil {
+			logger.Debug("Initial flush failed", "err", err)
+		}
+	}
+
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+
+	flushTicker := time.NewTicker(10 * time.Second)
+	defer flushTicker.Stop()
+
+	var lastPendingBlocks, lastPendingBytes, lastBlocksAdded int
+
+	for {
+		pendingBlocks, pendingBytes, blocksAdded, err := getBatcherDrainMetrics(ctx, batcherMetricsURL)
+		if err != nil {
+			logger.Debug("Failed to get drain metrics", "err", err)
+		} else if sequencerPaused && pendingBlocks == 0 && pendingBytes == 0 && blocksAdded == 0 {
+			// Full drain: sequencer paused, all metrics at zero
+			logger.Info("Batcher fully drained",
+				"pending_blocks", 0,
+				"pending_bytes", 0,
+				"blocks_added", 0)
+			return nil
+		} else if !sequencerPaused && blocksAdded == 0 {
+			// Partial drain: sequencer running, just ensure channel is posted
+			logger.Info("Batcher channel drained",
+				"blocks_added", 0,
+				"pending_blocks", pendingBlocks,
+				"pending_bytes", pendingBytes)
+			return nil
+		} else {
+			logger.Debug("Waiting for batcher drain",
+				"sequencer_paused", sequencerPaused,
+				"pending_blocks", pendingBlocks,
+				"pending_bytes", pendingBytes,
+				"blocks_added", blocksAdded)
+			lastPendingBlocks = pendingBlocks
+			lastPendingBytes = pendingBytes
+			lastBlocksAdded = blocksAdded
+		}
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("timeout waiting for batcher drain: pending_blocks=%d, pending_bytes=%d, blocks_added=%d",
+				lastPendingBlocks, lastPendingBytes, lastBlocksAdded)
+		case <-flushTicker.C:
+			if batcherRPCURL != "" {
+				if err := flushBatcher(ctx, batcherRPCURL); err != nil {
+					logger.Debug("Flush failed", "err", err)
+				}
+			}
+		case <-ticker.C:
+		}
+	}
+}
+
 // syncStatusResult holds the relevant fields from optimism_syncStatus response.
 type syncStatusResult struct {
 	UnsafeL2 struct {
@@ -199,9 +293,11 @@ func getSafeHeadLag(ctx context.Context, nodeRPC string) (int, error) {
 	return lag, nil
 }
 
-// stopSequencer calls admin_stopSequencer on the op-node to pause block production.
+// StopSequencer calls admin_stopSequencer on the op-node to pause block production.
 // Returns the unsafe head hash needed to restart the sequencer.
-func stopSequencer(ctx context.Context, nodeRPC string) (string, error) {
+// If the sequencer is already stopped, it returns the current unsafe head hash without error.
+// After stopping, it verifies no new blocks were produced during the stop operation.
+func StopSequencer(ctx context.Context, nodeRPC string) (string, error) {
 	client, err := rpc.DialContext(ctx, nodeRPC)
 	if err != nil {
 		return "", fmt.Errorf("dial op-node: %w", err)
@@ -211,15 +307,45 @@ func stopSequencer(ctx context.Context, nodeRPC string) (string, error) {
 	var hash string
 	err = client.CallContext(ctx, &hash, "admin_stopSequencer")
 	if err != nil {
+		// If sequencer is already stopped, get the current unsafe head hash instead
+		if strings.Contains(err.Error(), "sequencer not running") {
+			return getUnsafeHeadHash(ctx, client)
+		}
 		return "", fmt.Errorf("call admin_stopSequencer: %w", err)
+	}
+
+	// Verify sequencer actually stopped by checking hash hasn't changed
+	// Wait briefly for any in-flight block to complete
+	time.Sleep(200 * time.Millisecond)
+	verifyHash, err := getUnsafeHeadHash(ctx, client)
+	if err != nil {
+		// Can't verify, but sequencer should be stopped
+		return hash, nil
+	}
+	if verifyHash != hash {
+		// A block was produced during the stop - use the new hash
+		return verifyHash, nil
 	}
 
 	return hash, nil
 }
 
-// startSequencer calls admin_startSequencer on the op-node to resume block production.
-// The unsafeHeadHash should be the value returned by stopSequencer.
-func startSequencer(ctx context.Context, nodeRPC string, unsafeHeadHash string) error {
+// getUnsafeHeadHash retrieves the current unsafe L2 head hash from sync status.
+func getUnsafeHeadHash(ctx context.Context, client *rpc.Client) (string, error) {
+	var status struct {
+		UnsafeL2 struct {
+			Hash string `json:"hash"`
+		} `json:"unsafe_l2"`
+	}
+	if err := client.CallContext(ctx, &status, "optimism_syncStatus"); err != nil {
+		return "", fmt.Errorf("get sync status: %w", err)
+	}
+	return status.UnsafeL2.Hash, nil
+}
+
+// StartSequencer calls admin_startSequencer on the op-node to resume block production.
+// The unsafeHeadHash should be the value returned by StopSequencer.
+func StartSequencer(ctx context.Context, nodeRPC string, unsafeHeadHash string) error {
 	client, err := rpc.DialContext(ctx, nodeRPC)
 	if err != nil {
 		return fmt.Errorf("dial op-node: %w", err)

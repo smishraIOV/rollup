@@ -33,6 +33,7 @@ type MonitorConfig struct {
 	TrafficRate        float64 `toml:"traffic_rate"`
 	TrafficWorkers     int     `toml:"traffic_workers"`
 	TrafficAccounts    int     `toml:"traffic_accounts"`
+	TPSWindowDuration  string  `toml:"tps_window_duration"` // Duration for rolling TPS window (e.g. "30s")
 	BridgeAmountRBTC   string  `toml:"bridge_amount_rbtc"`
 	USDRIFTokenL1      string  `toml:"usdrif_token_l1"`
 	USDRIFTokenL2      string  `toml:"usdrif_token_l2"`
@@ -87,8 +88,9 @@ type Config struct {
 	ERC20TrafficToken  string // L2 ERC20 contract address for transfer traffic (hex)
 	ERC20TrafficRate   float64
 	ERC20TrafficValue  float64 // ERC20 transfer amount (in token units, e.g. 100)
-	TxCalldataSize     int     // Bytes of random calldata to attach to simple txs (0 = none)
-	ScanKeys           []string // Private keys for derived account scanning
+	TxCalldataSize     int           // Bytes of random calldata to attach to simple txs (0 = none)
+	ScanKeys           []string      // Private keys for derived account scanning
+	TPSWindowDuration  time.Duration // Duration for rolling TPS window (default 30s)
 
 	Rollup  *RollupConfig
 	L1Addrs L1Contracts
@@ -211,6 +213,13 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 		dur = 2 * time.Second
 	}
 	cfg.PollInterval = dur
+
+	// Parse TPS window duration
+	tpsWin, err := time.ParseDuration(file.Monitor.TPSWindowDuration)
+	if err != nil || tpsWin <= 0 {
+		tpsWin = DefaultTPSWindowDuration
+	}
+	cfg.TPSWindowDuration = tpsWin
 
 	// Defaults
 	if cfg.HistorySize <= 0 {
@@ -501,6 +510,8 @@ traffic_rate = 0
 traffic_workers = 64
 # Number of funded L2 sender accounts (1 = master only; increase with [ / ] in TUI)
 traffic_accounts = 1
+# Rolling window duration for TPS calculation (default 30s, adjustable with w/W in TUI)
+tps_window_duration = "30s"
 # Amount of RBTC for deposit/withdraw operations
 bridge_amount_rbtc = "0.01"
 # USDRIF L1 token address for ERC20 bridge operations (leave empty to disable)

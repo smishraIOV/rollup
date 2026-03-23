@@ -313,7 +313,12 @@ pending_blocks = 500   # wait until batcher queue <= 500 blocks
 safe_lag = "any"       # or set a number to wait for safe head
 timeout = "5m"
 on_first_run = false   # also check before first run
+flush_batcher = true   # periodically flush to speed up draining
 ```
+
+Between runs, the sequencer is paused and the batcher is drained. If the sequencer pause succeeds, all three conditions are checked: `pending_blocks_count`, `pending_blocks_bytes_current`, and `blocks_added_count` must all be zero. If the sequencer pause fails, only `blocks_added_count = 0` is required (ensuring the current channel is posted).
+
+Each CSV row includes a `clean_start` column indicating whether the run started with a fully drained batcher. Runs with `clean_start=false` may have early samples affected by pre-run data.
 
 ### Subcommands
 

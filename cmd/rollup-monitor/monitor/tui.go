@@ -446,6 +446,10 @@ func NewModel(ctx context.Context, cfg *Config, metrics *MetricsStore, statsPath
 	if cfg.NodePprofURL != "" || cfg.BatcherPprofURL != "" {
 		m.chartVisible[10] = true // Process Health
 	}
+	// Set initial TPS window duration from config
+	if cfg.TPSWindowDuration > 0 {
+		metrics.SetTPSWindowDuration(cfg.TPSWindowDuration)
+	}
 	m.initCharts(80, 40)
 	return m
 }
@@ -1046,6 +1050,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.logScrollOffset = 0
 			}
 			return m, nil
+
+		// TPS window duration adjustment
+		case "w":
+			d := m.metrics.GetTPSWindowDuration()
+			d -= 5 * time.Second
+			if d < 5*time.Second {
+				d = 5 * time.Second
+			}
+			m.metrics.SetTPSWindowDuration(d)
+			m.metrics.AppendLog("[tps] window duration -> %s", d)
+			return m, nil
+		case "W":
+			d := m.metrics.GetTPSWindowDuration()
+			d += 5 * time.Second
+			if d > 300*time.Second {
+				d = 300 * time.Second
+			}
+			m.metrics.SetTPSWindowDuration(d)
+			m.metrics.AppendLog("[tps] window duration -> %s", d)
+			return m, nil
 		}
 
 	case l1SenderCreatedMsg:
@@ -1578,7 +1602,7 @@ func (m *Model) refreshCharts() {
 		m.autoFitTimeWindow(snap)
 	}
 
-	m.replaceSeries(&m.chartTPS, snap.TPS)
+	m.replaceSeries(&m.chartTPS, snap.L2ToL1Throughput)
 	m.replaceSeries(&m.chartL2TxCost, snap.L2TxCost)
 	m.replaceSeries(&m.chartL2TxSpeed, snap.L2TxSpeed)
 	m.replaceSeries(&m.chartL2TxCount, snap.L2TxCount)
@@ -1686,7 +1710,7 @@ func (m *Model) refreshCharts() {
 	// Pass the raw data series so Y range is computed from actual values,
 	// not the chart's internal state (which would cause a feedback loop).
 	dataSeries := [][]TimeValue{
-		snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
+		snap.L2ToL1Throughput, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
 		snap.BatcherPostCost, batcherData,
 		append(snap.Deposits, snap.Withdrawals...),
 		append(snap.DerivationErrors, snap.PipelineResets...),
@@ -1730,7 +1754,7 @@ func (m *Model) refreshCharts() {
 func (m *Model) autoFitTimeWindow(snap Snapshot) {
 	// Collect all series to find the widest time span.
 	allSeries := [][]TimeValue{
-		snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
+		snap.L2ToL1Throughput, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
 		snap.BatcherPostCost, snap.BatcherDataSize, snap.CompressionRatio,
 		snap.Deposits, snap.Withdrawals,
 		snap.PostingFreq, snap.SafeHeadLag, snap.L1TxCount,
@@ -1916,6 +1940,26 @@ func (m Model) View() string {
 		return suffix
 	}
 
+	// renderTPSPanel renders the L2→L1 TPS panel showing throughput to L1 finality.
+	renderTPSPanel := func(chartIdx int) string {
+		m.chartTPS.DrawAll()
+		last := lastValueStr(snap.L2ToL1Throughput, "%.2f")
+		avgStr := avgStyle.Render(fmt.Sprintf("avg:%s", fmtSummaryVal(snap.SumL2ToL1Throughput.Avg, "%.2f")))
+		pkStr := peakStyle.Render(fmt.Sprintf("peak:%s", fmtSummaryVal(snap.SumL2ToL1Throughput.Peak, "%.2f")))
+		latencyLast := lastValueStr(snap.L2ToL1Latency, "%.1f")
+		title := chartLabelStyle.Render(fmt.Sprintf(" L2→L1 TPS %s", last)) +
+			" " + avgStr +
+			" " + pkStr +
+			" " + statusStyle.Render(fmt.Sprintf("lat:%ss", latencyLast)) +
+			chartTitleSuffix(chartIdx)
+		content := m.chartTPS.View()
+		borderStyle := chartBorderStyle
+		if chartIdx == m.selectedChart {
+			borderStyle = selectedChartBorderStyle
+		}
+		return borderStyle.Width(cw + 2).Render(title + "\n" + content)
+	}
+
 	renderPanel := func(chartIdx int, chart *timeserieslinechart.Model, label string, data []TimeValue, sum SummarySnapshot, fmt0 string) string {
 		chart.DrawAll()
 		last := lastValueStr(data, fmt0)
@@ -1969,7 +2013,7 @@ func (m Model) View() string {
 	noSum := SummarySnapshot{}
 
 	specs := [numCharts]panelSpec{
-		{&m.chartTPS, labelTPS, snap.TPS, snap.SumTPS, "%.2f"},
+		{&m.chartTPS, "L2→L1 TPS", snap.L2ToL1Throughput, snap.SumL2ToL1Throughput, "%.2f"},
 		{&m.chartL2TxCost, labelL2TxCost, snap.L2TxCost, snap.SumL2Cost, "%.8f"},
 		{&m.chartL2TxSpeed, labelL2TxSpeed, snap.L2TxSpeed, snap.SumL2Speed, "%.2f"},
 		{&m.chartL2TxCount, labelL2TxCount, snap.L2TxCount, snap.SumL2Count, "%.0f"},
@@ -2052,6 +2096,14 @@ func (m Model) View() string {
 	var baseParts []string
 	baseParts = append(baseParts, header)
 
+	// renderPanelOrTPS renders the appropriate panel based on chart index.
+	renderPanelOrTPS := func(idx int, s panelSpec) string {
+		if idx == 0 { // TPS panel has special rendering
+			return renderTPSPanel(idx)
+		}
+		return renderPanel(idx, s.chart, s.label, s.data, s.sum, s.fmt0)
+	}
+
 	// Render regular panels in 2-column rows.
 	for i := 0; i < len(regularVisible); i += 2 {
 		idx1 := regularVisible[i]
@@ -2060,12 +2112,16 @@ func (m Model) View() string {
 			idx2 := regularVisible[i+1]
 			s2 := specs[idx2]
 			row := lipgloss.JoinHorizontal(lipgloss.Top,
-				renderPanel(idx1, s1.chart, s1.label, s1.data, s1.sum, s1.fmt0),
-				renderPanel(idx2, s2.chart, s2.label, s2.data, s2.sum, s2.fmt0),
+				renderPanelOrTPS(idx1, s1),
+				renderPanelOrTPS(idx2, s2),
 			)
 			baseParts = append(baseParts, row)
 		} else {
-			baseParts = append(baseParts, renderFullWidthPanel(idx1, s1.chart, s1.label, s1.data, s1.sum, s1.fmt0))
+			if idx1 == 0 { // TPS panel as full width
+				baseParts = append(baseParts, renderTPSPanel(idx1))
+			} else {
+				baseParts = append(baseParts, renderFullWidthPanel(idx1, s1.chart, s1.label, s1.data, s1.sum, s1.fmt0))
+			}
 		}
 	}
 	if showDeposits {
@@ -2206,6 +2262,7 @@ func (m Model) renderHelpOverlay() string {
 		key("Up / Down", "Zoom Y-axis in / out"),
 		key("Left/Right", "Zoom time window in / out"),
 		key("PgUp/PgDn", "Scroll action log up / down"),
+		key("w / W", "TPS window -5s / +5s"),
 		"",
 		statusStyle.Render("        Press ? or Esc to close"),
 	}, "\n")

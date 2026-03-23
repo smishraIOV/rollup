@@ -85,6 +85,61 @@ type LogEntry struct {
 	Message string
 }
 
+// SlidingWindow tracks timestamped values within a configurable time window.
+// Used for calculating rolling averages like sustained TPS.
+type SlidingWindow struct {
+	entries []TimeValue
+	sum     float64
+}
+
+// NewSlidingWindow creates an empty sliding window.
+func NewSlidingWindow() *SlidingWindow {
+	return &SlidingWindow{
+		entries: make([]TimeValue, 0, 64),
+	}
+}
+
+// Add appends a new value to the window.
+func (sw *SlidingWindow) Add(t time.Time, value float64) {
+	sw.entries = append(sw.entries, TimeValue{Time: t, Value: value})
+	sw.sum += value
+}
+
+// Prune removes entries older than the window duration and updates the sum.
+func (sw *SlidingWindow) Prune(windowDuration time.Duration) {
+	cutoff := time.Now().Add(-windowDuration)
+	newStart := 0
+	for i, e := range sw.entries {
+		if e.Time.After(cutoff) {
+			newStart = i
+			break
+		}
+		sw.sum -= e.Value
+		newStart = i + 1
+	}
+	if newStart > 0 {
+		sw.entries = sw.entries[newStart:]
+	}
+}
+
+// Sum returns the total of all values currently in the window.
+func (sw *SlidingWindow) Sum() float64 {
+	return sw.sum
+}
+
+// Rate returns the sum divided by the window duration (values per second).
+func (sw *SlidingWindow) Rate(windowDuration time.Duration) float64 {
+	if windowDuration <= 0 {
+		return 0
+	}
+	return sw.sum / windowDuration.Seconds()
+}
+
+// Len returns the number of entries in the window.
+func (sw *SlidingWindow) Len() int {
+	return len(sw.entries)
+}
+
 // LogBuffer is a fixed-capacity circular buffer for log entries.
 type LogBuffer struct {
 	data  []LogEntry
@@ -232,7 +287,9 @@ type SummarySnapshot struct {
 type MetricsStore struct {
 	mu sync.RWMutex
 
-	TPS              *RingBuffer // Transactions per second (per L2 block)
+	TPS              *RingBuffer // Transactions per second (per L2 block, instantaneous)
+	TPSRolling       *RingBuffer // Rolling window TPS (sustained throughput)
+	TPSSimulator     *RingBuffer // Simulator TPS (time-to-inclusion based)
 	L2TxCost         *RingBuffer // Average tx cost in RBTC (per L2 block)
 	L2TxCostMin      *RingBuffer // Min individual tx cost in RBTC (per L2 block)
 	L2TxCostMax      *RingBuffer // Max individual tx cost in RBTC (per L2 block)
@@ -252,7 +309,12 @@ type MetricsStore struct {
 
 	// --- L2 blocks per batch (decoded from batcher L1 tx calldata) ---
 	L2BlocksPerBatch *RingBuffer // L2 blocks in each completed batch channel
+	L2TxsPerBatch    *RingBuffer // L2 txs in each completed batch channel
 	L1TxsPerBatch    *RingBuffer // L1 txs used to post each completed batch channel
+
+	// --- L2 to L1 throughput (computed when channel completes) ---
+	L2ToL1Throughput *RingBuffer // L2 txs per second reaching L1 finality
+	L2ToL1Latency    *RingBuffer // Seconds from earliest L2 block to L1 confirmation
 
 	// --- Prometheus-sourced metrics ---
 
@@ -297,8 +359,15 @@ type MetricsStore struct {
 	prevComprRatioSum          float64
 	prevComprRatioCount        float64
 
+	// Sliding windows for rolling TPS calculation
+	tpsWindow         *SlidingWindow // L2 tx counts for rolling TPS
+	simWindow         *SlidingWindow // Simulator confirmations for simulator TPS
+	tpsWindowDuration time.Duration  // Configurable window duration (default 30s)
+
 	// Per-metric peak/average summaries
 	sumTPS              MetricSummary
+	sumTPSRolling       MetricSummary
+	sumTPSSimulator     MetricSummary
 	sumL2Cost           MetricSummary
 	sumL2CostMin        MetricSummary
 	sumL2CostMax        MetricSummary
@@ -315,7 +384,10 @@ type MetricsStore struct {
 	sumTxPoolPending     MetricSummary
 	sumTxPoolQueued      MetricSummary
 	sumL2BlocksPerBatch  MetricSummary
+	sumL2TxsPerBatch     MetricSummary
 	sumL1TxsPerBatch     MetricSummary
+	sumL2ToL1Throughput  MetricSummary
+	sumL2ToL1Latency     MetricSummary
 
 	// Current traffic context (set by TUI when traffic state changes)
 	trafficCtx string
@@ -328,6 +400,7 @@ type MetricsStore struct {
 	TotalBatcherDataBytes float64 // cumulative batcher calldata bytes posted to L1
 	TotalBatcherPosts     int64   // cumulative count of individual batcher L1 txs
 	TotalBatcherBlocks    int64   // cumulative count of L1 blocks containing at least one batcher tx
+	TotalL2TxsFinalized   int64   // cumulative count of L2 txs that reached L1 finality
 
 	// Latest block numbers
 	LatestL2Block uint64
@@ -393,12 +466,22 @@ type MetricsStore struct {
 	// Funding tx hashes registered by the traffic simulator so the
 	// collector can exclude them from user-tx metrics (TPS, cost, etc.).
 	fundingTxs map[common.Hash]struct{}
+
+	// Tracked tx send times for accurate L2-to-L1 latency measurement.
+	// Key is tx hash, value is the time the tx was sent to L2 mempool.
+	// Populated by traffic simulator, consumed by collector when channel completes.
+	trackedTxSendTimes map[common.Hash]time.Time
 }
+
+// DefaultTPSWindowDuration is the default duration for rolling TPS calculation.
+const DefaultTPSWindowDuration = 30 * time.Second
 
 // NewMetricsStore creates a MetricsStore with the given history size for all ring buffers.
 func NewMetricsStore(historySize int) *MetricsStore {
 	return &MetricsStore{
 		TPS:              NewRingBuffer(historySize),
+		TPSRolling:       NewRingBuffer(historySize),
+		TPSSimulator:     NewRingBuffer(historySize),
 		L2TxCost:         NewRingBuffer(historySize),
 		L2TxCostMin:      NewRingBuffer(historySize),
 		L2TxCostMax:      NewRingBuffer(historySize),
@@ -416,7 +499,10 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		TxPoolPending:         NewRingBuffer(historySize),
 		TxPoolQueued:     NewRingBuffer(historySize),
 		L2BlocksPerBatch: NewRingBuffer(historySize),
+		L2TxsPerBatch:    NewRingBuffer(historySize),
 		L1TxsPerBatch:    NewRingBuffer(historySize),
+		L2ToL1Throughput: NewRingBuffer(historySize),
+		L2ToL1Latency:    NewRingBuffer(historySize),
 
 		// Prometheus-sourced ring buffers
 		DerivationErrors:       NewRingBuffer(historySize),
@@ -442,6 +528,12 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		Status:           "Initializing...",
 		Log:              NewLogBuffer(50),
 		fundingTxs:       make(map[common.Hash]struct{}),
+		trackedTxSendTimes: make(map[common.Hash]time.Time),
+
+		// Sliding windows for rolling TPS
+		tpsWindow:         NewSlidingWindow(),
+		simWindow:         NewSlidingWindow(),
+		tpsWindowDuration: DefaultTPSWindowDuration,
 	}
 }
 
@@ -645,6 +737,17 @@ func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]flo
 		m.SafeHeadLag.Add(TimeValue{Time: t, Value: v})
 		m.sumSafeHeadLag.record(v, t, ctx)
 	}
+	if v, ok := values["l2_to_l1_throughput"]; ok && v > 0 {
+		m.L2ToL1Throughput.Add(TimeValue{Time: t, Value: v})
+		m.sumL2ToL1Throughput.record(v, t, ctx)
+	}
+	if v, ok := values["l2_to_l1_latency"]; ok && v > 0 {
+		m.L2ToL1Latency.Add(TimeValue{Time: t, Value: v})
+		m.sumL2ToL1Latency.record(v, t, ctx)
+	}
+	if v, ok := values["total_l2_txs_finalized"]; ok {
+		m.TotalL2TxsFinalized = int64(v)
+	}
 	if v, ok := values["batcher_post_cost_rbtc"]; ok && v > 0 {
 		m.BatcherPostCost.Add(TimeValue{Time: t, Value: v})
 		m.sumBatcherPostCost.record(v, t, ctx)
@@ -765,6 +868,26 @@ func (m *MetricsStore) AddTPS(t time.Time, tps float64) {
 	m.addAndTrack(m.TPS, &m.sumTPS, "TPS", t, tps)
 }
 
+// SetTPSWindowDuration updates the rolling window duration for TPS calculation.
+func (m *MetricsStore) SetTPSWindowDuration(d time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if d < 5*time.Second {
+		d = 5 * time.Second
+	}
+	if d > 300*time.Second {
+		d = 300 * time.Second
+	}
+	m.tpsWindowDuration = d
+}
+
+// GetTPSWindowDuration returns the current rolling window duration.
+func (m *MetricsStore) GetTPSWindowDuration() time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.tpsWindowDuration
+}
+
 // AddL2TxCost records an average tx cost.
 func (m *MetricsStore) AddL2TxCost(t time.Time, costRBTC float64) {
 	m.mu.Lock()
@@ -793,12 +916,28 @@ func (m *MetricsStore) AddL2TxSpeed(t time.Time, latencySeconds float64) {
 	m.addAndTrack(m.L2TxSpeed, &m.sumL2Speed, "L2 Tx Speed", t, latencySeconds)
 }
 
-// AddL2TxCount records the number of user txs in an L2 block.
+// AddL2TxCount records the number of user txs in an L2 block and updates rolling TPS.
 func (m *MetricsStore) AddL2TxCount(t time.Time, count float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.L2TxCount, &m.sumL2Count, "Txs/L2 Block", t, count)
 	m.TotalL2Txs += int64(count)
+
+	// Update rolling TPS window
+	m.tpsWindow.Add(t, count)
+	m.tpsWindow.Prune(m.tpsWindowDuration)
+	rollingTPS := m.tpsWindow.Rate(m.tpsWindowDuration)
+	m.addAndTrack(m.TPSRolling, &m.sumTPSRolling, "TPS Rolling", t, rollingTPS)
+}
+
+// RecordSimulatorConfirmation records a confirmed simulator transaction for time-to-inclusion TPS.
+func (m *MetricsStore) RecordSimulatorConfirmation(t time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.simWindow.Add(t, 1)
+	m.simWindow.Prune(m.tpsWindowDuration)
+	simTPS := m.simWindow.Rate(m.tpsWindowDuration)
+	m.addAndTrack(m.TPSSimulator, &m.sumTPSSimulator, "TPS Simulator", t, simTPS)
 }
 
 // AddL1TxCount records the number of txs in an L1 block.
@@ -895,12 +1034,23 @@ func (m *MetricsStore) AddTxPoolStatus(t time.Time, pending, queued float64) {
 	m.addAndTrack(m.TxPoolQueued, &m.sumTxPoolQueued, "TxPool Queued", t, queued)
 }
 
-// AddL2BlocksPerBatch records the number of L2 blocks and L1 txs for a completed batch channel.
-func (m *MetricsStore) AddL2BlocksPerBatch(t time.Time, l2Blocks, l1Txs float64) {
+// AddL2BlocksPerBatch records the number of L2 blocks, L2 txs, and L1 txs for a completed batch channel.
+func (m *MetricsStore) AddL2BlocksPerBatch(t time.Time, l2Blocks, l2Txs, l1Txs float64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.addAndTrack(m.L2BlocksPerBatch, &m.sumL2BlocksPerBatch, "L2 Blocks/Batch", t, l2Blocks)
+	m.addAndTrack(m.L2TxsPerBatch, &m.sumL2TxsPerBatch, "L2 Txs/Batch", t, l2Txs)
 	m.addAndTrack(m.L1TxsPerBatch, &m.sumL1TxsPerBatch, "L1 Txs/Batch", t, l1Txs)
+}
+
+// AddL2ToL1Throughput records L2-to-L1 throughput metrics when a channel completes.
+// throughput is txs/second, latency is seconds from earliest L2 block to L1 confirmation.
+func (m *MetricsStore) AddL2ToL1Throughput(t time.Time, throughput, latency, txCount float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.L2ToL1Throughput, &m.sumL2ToL1Throughput, "L2→L1 TPS", t, throughput)
+	m.addAndTrack(m.L2ToL1Latency, &m.sumL2ToL1Latency, "L2→L1 Latency", t, latency)
+	m.TotalL2TxsFinalized += int64(txCount)
 }
 
 // --- Prometheus-sourced metric setters ---
@@ -1249,7 +1399,7 @@ func (m *MetricsStore) SetStatsFile(w io.Writer) {
 	defer m.mu.Unlock()
 	m.statsFile = w
 	// Write CSV header
-	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,compression_ratio_delta,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc,total_batcher_data_bytes")
+	fmt.Fprintln(w, "timestamp,l2_block,l1_block,tps,tps_rolling,tps_simulator,tps_window_s,l2_tx_cost_rbtc,l2_tx_speed_s,l2_tx_count,l1_tx_count,posting_freq_s,deposits,withdrawals,total_l2_txs,total_deposits,total_withdrawals,l1_pending_txs,l2_pending_txs,l1_balance_rbtc,l2_balance_rbtc,safe_head_lag,unsafe_l2,safe_l2,batcher_post_cost_rbtc,batcher_data_size_bytes,compression_ratio,compression_ratio_delta,deriv_errors_delta,pipeline_resets_delta,seq_errors_delta,l1_head_latency_s,batcher_pending_blocks,batcher_pending_bytes,batcher_l1_basefee_gwei,batcher_balance_rbtc,proposed_seq_num,proposer_balance_rbtc,total_batcher_data_bytes")
 }
 
 // SetStatsFileNoHeader sets the CSV file writer without writing a header (for appending to existing files).
@@ -1267,6 +1417,16 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 	if m.statsFile == nil {
 		return
 	}
+
+	// Get latest rolling and simulator TPS from ring buffers
+	var tpsRolling, tpsSimulator float64
+	if last, ok := m.TPSRolling.Last(); ok {
+		tpsRolling = last.Value
+	}
+	if last, ok := m.TPSSimulator.Last(); ok {
+		tpsSimulator = last.Value
+	}
+	tpsWindowS := m.tpsWindowDuration.Seconds()
 
 	// Get latest L1 tx count, posting freq, and safe head lag from ring buffers
 	var l1TxCount, postFreq, safeHeadLag float64
@@ -1329,11 +1489,14 @@ func (m *MetricsStore) WriteStatsRow(t time.Time, l2Block uint64, tps, l2TxCost,
 		propBal = last.Value
 	}
 
-	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f,%.0f\n",
+	fmt.Fprintf(m.statsFile, "%s,%d,%d,%.4f,%.4f,%.4f,%.0f,%.12f,%.4f,%.0f,%.0f,%.2f,%d,%d,%d,%d,%d,%d,%d,%.8f,%.8f,%.0f,%d,%d,%.12f,%.0f,%.4f,%.4f,%.0f,%.0f,%.0f,%.2f,%.0f,%.0f,%.4f,%.8f,%.0f,%.8f,%.0f\n",
 		t.Format("2006-01-02T15:04:05.000Z"),
 		l2Block,
 		m.LatestL1Block,
 		tps,
+		tpsRolling,
+		tpsSimulator,
+		tpsWindowS,
 		l2TxCost,
 		l2TxSpeed,
 		l2TxCount,
@@ -1398,6 +1561,8 @@ func (m *MetricsStore) LogEntriesSince(since int) []LogEntry {
 // Snapshot returns a read-only copy of all current metrics data for rendering.
 type Snapshot struct {
 	TPS              []TimeValue
+	TPSRolling       []TimeValue
+	TPSSimulator     []TimeValue
 	L2TxCost         []TimeValue
 	L2TxSpeed        []TimeValue
 	L2TxCount        []TimeValue
@@ -1415,7 +1580,12 @@ type Snapshot struct {
 
 	// L2 blocks per batch (decoded from batcher L1 tx calldata)
 	L2BlocksPerBatch []TimeValue
+	L2TxsPerBatch    []TimeValue
 	L1TxsPerBatch    []TimeValue
+
+	// L2 to L1 throughput (computed when channel completes)
+	L2ToL1Throughput []TimeValue
+	L2ToL1Latency    []TimeValue
 
 	// Prometheus-sourced time series
 	DerivationErrors       []TimeValue
@@ -1447,6 +1617,8 @@ type Snapshot struct {
 
 	// Per-metric summaries (peak + avg)
 	SumTPS              SummarySnapshot
+	SumTPSRolling       SummarySnapshot
+	SumTPSSimulator     SummarySnapshot
 	SumL2Cost           SummarySnapshot
 	SumL2Speed          SummarySnapshot
 	SumL2Count          SummarySnapshot
@@ -1461,7 +1633,10 @@ type Snapshot struct {
 	SumTxPoolPending     SummarySnapshot
 	SumTxPoolQueued      SummarySnapshot
 	SumL2BlocksPerBatch  SummarySnapshot
+	SumL2TxsPerBatch     SummarySnapshot
 	SumL1TxsPerBatch     SummarySnapshot
+	SumL2ToL1Throughput  SummarySnapshot
+	SumL2ToL1Latency     SummarySnapshot
 
 	TotalDeposits        int64
 	TotalWithdrawals     int64
@@ -1470,6 +1645,7 @@ type Snapshot struct {
 	TotalBatcherDataBytes float64
 	TotalBatcherPosts     int64
 	TotalBatcherBlocks    int64
+	TotalL2TxsFinalized   int64
 
 	LatestL1Block uint64
 	LatestL2Block uint64
@@ -1511,6 +1687,9 @@ type Snapshot struct {
 
 	// Theoretical max TPS
 	TheoreticalMaxTPS float64
+
+	// Rolling TPS window duration
+	TPSWindowDuration time.Duration
 
 	Status string
 	Log    []LogEntry
@@ -1568,6 +1747,7 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["total_batcher_data_bytes"] = m.TotalBatcherDataBytes
 	vals["total_batcher_posts"] = float64(m.TotalBatcherPosts)
 	vals["total_batcher_blocks"] = float64(m.TotalBatcherBlocks)
+	vals["total_l2_txs_finalized"] = float64(m.TotalL2TxsFinalized)
 	vals["total_deposits"] = float64(m.TotalDeposits)
 	vals["total_withdrawals"] = float64(m.TotalWithdrawals)
 	vals["unsafe_l2"] = float64(m.UnsafeL2)
@@ -1581,6 +1761,11 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["exit_cost_rbtc"] = m.ExitCostRBTC
 	vals["txpool_pending"] = lastVal(m.TxPoolPending)
 	vals["txpool_queued"] = lastVal(m.TxPoolQueued)
+	vals["l2_blocks_per_batch"] = lastVal(m.L2BlocksPerBatch)
+	vals["l2_txs_per_batch"] = lastVal(m.L2TxsPerBatch)
+	vals["l1_txs_per_batch"] = lastVal(m.L1TxsPerBatch)
+	vals["l2_to_l1_throughput"] = lastVal(m.L2ToL1Throughput)
+	vals["l2_to_l1_latency"] = lastVal(m.L2ToL1Latency)
 
 	// Prometheus-sourced metrics
 	vals["deriv_errors_delta"] = lastVal(m.DerivationErrors)
@@ -1606,6 +1791,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 	defer m.mu.RUnlock()
 	return Snapshot{
 		TPS:                                m.TPS.Entries(),
+		TPSRolling:                         m.TPSRolling.Entries(),
+		TPSSimulator:                       m.TPSSimulator.Entries(),
 		L2TxCost:                           m.L2TxCost.Entries(),
 		L2TxSpeed:                          m.L2TxSpeed.Entries(),
 		L2TxCount:                          m.L2TxCount.Entries(),
@@ -1621,7 +1808,10 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		TxPoolPending:                      m.TxPoolPending.Entries(),
 		TxPoolQueued:                       m.TxPoolQueued.Entries(),
 		L2BlocksPerBatch:                   m.L2BlocksPerBatch.Entries(),
+		L2TxsPerBatch:                      m.L2TxsPerBatch.Entries(),
 		L1TxsPerBatch:                      m.L1TxsPerBatch.Entries(),
+		L2ToL1Throughput:                   m.L2ToL1Throughput.Entries(),
+		L2ToL1Latency:                      m.L2ToL1Latency.Entries(),
 		DerivationErrors:                   m.DerivationErrors.Entries(),
 		PipelineResets:                     m.PipelineResets.Entries(),
 		SequencingErrors:                   m.SequencingErrors.Entries(),
@@ -1645,6 +1835,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		ProposerUp:                         m.ProposerUp,
 		DerivationIdle:                     m.DerivationIdle,
 		SumTPS:                             summarySnap(&m.sumTPS, false),
+		SumTPSRolling:                      summarySnap(&m.sumTPSRolling, false),
+		SumTPSSimulator:                    summarySnap(&m.sumTPSSimulator, false),
 		SumL2Cost:                          summarySnap(&m.sumL2Cost, true),
 		SumL2Speed:                         summarySnap(&m.sumL2Speed, true),
 		SumL2Count:                         summarySnap(&m.sumL2Count, false),
@@ -1659,7 +1851,10 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		SumTxPoolPending:                   summarySnap(&m.sumTxPoolPending, false),
 		SumTxPoolQueued:                    summarySnap(&m.sumTxPoolQueued, false),
 		SumL2BlocksPerBatch:                summarySnap(&m.sumL2BlocksPerBatch, false),
+		SumL2TxsPerBatch:                   summarySnap(&m.sumL2TxsPerBatch, false),
 		SumL1TxsPerBatch:                   summarySnap(&m.sumL1TxsPerBatch, false),
+		SumL2ToL1Throughput:                summarySnap(&m.sumL2ToL1Throughput, false),
+		SumL2ToL1Latency:                   summarySnap(&m.sumL2ToL1Latency, false),
 		TotalDeposits:                      m.TotalDeposits,
 		TotalWithdrawals:                   m.TotalWithdrawals,
 		TotalL2Txs:                         m.TotalL2Txs,
@@ -1667,6 +1862,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		TotalBatcherDataBytes:              m.TotalBatcherDataBytes,
 		TotalBatcherPosts:                  m.TotalBatcherPosts,
 		TotalBatcherBlocks:                 m.TotalBatcherBlocks,
+		TotalL2TxsFinalized:                m.TotalL2TxsFinalized,
 		LatestL1Block:                      m.LatestL1Block,
 		LatestL2Block:                      m.LatestL2Block,
 		UnsafeL2:                           m.UnsafeL2,
@@ -1696,6 +1892,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		USDRIFDepositsTriggered:            m.USDRIFDepositsTriggered,
 		USDRIFWithdrawalsTriggered:         m.USDRIFWithdrawalsTriggered,
 		TheoreticalMaxTPS:                  m.TheoreticalMaxTPS,
+		TPSWindowDuration:                  m.tpsWindowDuration,
 		Status:                             m.Status,
 		Log:                                m.Log.Entries(),
 		PendingEvents:                      append([]PendingEvent(nil), m.pendingEvents...),
@@ -1725,4 +1922,33 @@ func (m *MetricsStore) IsFundingTx(hash common.Hash) bool {
 	defer m.mu.RUnlock()
 	_, ok := m.fundingTxs[hash]
 	return ok
+}
+
+const maxTrackedTxs = 50000
+
+// RegisterTxSendTime records the send time for a tx hash. Called by traffic
+// simulator when a tx is submitted to L2. Used for accurate L2-to-L1 latency.
+func (m *MetricsStore) RegisterTxSendTime(hash common.Hash, sendTime time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.trackedTxSendTimes) >= maxTrackedTxs {
+		// Prune old entries when map gets too large
+		m.trackedTxSendTimes = make(map[common.Hash]time.Time, maxTrackedTxs/2)
+	}
+	m.trackedTxSendTimes[hash] = sendTime
+}
+
+// GetTxSendTime returns the send time for a tx hash, if tracked.
+func (m *MetricsStore) GetTxSendTime(hash common.Hash) (time.Time, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	t, ok := m.trackedTxSendTimes[hash]
+	return t, ok
+}
+
+// RemoveTrackedTx removes a tx hash from the tracking map after it's been processed.
+func (m *MetricsStore) RemoveTrackedTx(hash common.Hash) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.trackedTxSendTimes, hash)
 }

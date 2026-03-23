@@ -487,9 +487,9 @@ type saChartDef struct {
 }
 
 var saChartDefs = []saChartDef{
-	{"TPS", "tx/s", "%.2f",
-		func(s monitor.Snapshot) []monitor.TimeValue { return s.TPS },
-		func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS }},
+	{"L2→L1 TPS", "tx/s", "%.2f",
+		func(s monitor.Snapshot) []monitor.TimeValue { return s.L2ToL1Throughput },
+		func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2ToL1Throughput }},
 	{"L2 Tx Cost (RBTC)", "RBTC", "%.8f",
 		func(s monitor.Snapshot) []monitor.TimeValue { return s.L2TxCost },
 		func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost }},
@@ -752,7 +752,7 @@ func (m *standaloneModel) autoFitTimeWindow(snapshots map[int]monitor.Snapshot, 
 	for _, id := range runIDs {
 		snap := snapshots[id]
 		for _, series := range [][]monitor.TimeValue{
-			snap.TPS, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
+			snap.L2ToL1Throughput, snap.L2TxCost, snap.L2TxSpeed, snap.L2TxCount,
 			snap.BatcherPostCost, snap.BatcherDataSize, snap.CompressionRatio,
 			snap.Deposits, snap.Withdrawals,
 		} {
@@ -909,7 +909,7 @@ func (m standaloneModel) renderSummary(snapshots map[int]monitor.Snapshot, runID
 		fn     func(s monitor.Snapshot) monitor.SummarySnapshot
 	}
 	mets := []metricDef{
-		{"TPS", "%.2f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumTPS }},
+		{"L2→L1 TPS", "%.2f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2ToL1Throughput }},
 		{"L2 Cost", "%.8f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumL2Cost }},
 		{"Batcher Cost", "%.8f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumBatcherPostCost }},
 		{"Compression", "%.3f", func(s monitor.Snapshot) monitor.SummarySnapshot { return s.SumCompressionRatio }},

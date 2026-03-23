@@ -395,6 +395,8 @@ func runExperiment(cliCtx *cli.Context) error {
 	var results []*RunResult
 	var lastBlockTime uint64
 	lastGasLimit := currentGasLimit
+	var sequencerPausedHash string // Track if sequencer is paused between runs
+	cleanStart := true             // First run is clean (fresh batcher start)
 	for i, batcherCfg := range batcherRuns {
 		// Determine run ID based on strategy
 		var runID int
@@ -454,8 +456,18 @@ func runExperiment(cliCtx *cli.Context) error {
 			}
 		}
 
+		// Resume sequencer if it was paused between runs
+		if sequencerPausedHash != "" && cfg.Target.NodeRPC != "" {
+			if err := StartSequencer(ctx, cfg.Target.NodeRPC, sequencerPausedHash); err != nil {
+				logger.Warn("Failed to resume sequencer", "err", err)
+			} else {
+				logger.Info("Sequencer resumed after batcher restart")
+			}
+			sequencerPausedHash = ""
+		}
+
 		// Create and run the experiment
-		runner := NewRunner(runID, logger, cfg.Target, simCfg, batcherCfg, outputDir)
+		runner := NewRunner(runID, logger, cfg.Target, simCfg, batcherCfg, outputDir, cleanStart)
 		if sampleCh != nil {
 			runner.sampleCh = sampleCh
 		}
@@ -477,21 +489,44 @@ func runExperiment(cliCtx *cli.Context) error {
 			)
 		}
 
-		// Flush and wait for batcher to drain before stopping (for consistent next-run state)
+		// Between runs: pause sequencer, fully drain batcher, stop batcher
+		// This ensures Prometheus counters reset and no data carries over
 		if batcherCtrl != nil && i < len(batcherRuns)-1 {
+			// Pause sequencer to prevent new blocks during drain
+			sequencerPaused := false
+			if cfg.Target.NodeRPC != "" {
+				hash, err := StopSequencer(ctx, cfg.Target.NodeRPC)
+				if err != nil {
+					logger.Warn("Failed to pause sequencer for batcher restart", "err", err)
+				} else {
+					sequencerPausedHash = hash
+					sequencerPaused = true
+					logger.Info("Sequencer paused for batcher restart", "unsafe_head", hash)
+				}
+			}
+
 			// Flush pending data if batcher supports it
 			if flusher, ok := batcherCtrl.(BatcherFlusher); ok {
 				if err := flusher.Flush(ctx); err != nil {
 					logger.Warn("Error flushing batcher", "err", err)
 				}
 			}
-			// Wait for drain conditions
-			if err := waitForRunStartConditions(ctx, logger, cfg.Target, runStartCond); err != nil {
-				logger.Warn("Batcher drain conditions not met before stopping", "err", err)
+
+			// Wait for drain: full drain if sequencer paused, channel drain otherwise
+			batcherRPC := cfg.Target.BatcherRPCURL
+			if batcherRPC == "" {
+				batcherRPC = "http://127.0.0.1:8548"
 			}
+			drainErr := WaitForBatcherDrain(ctx, logger, cfg.Target.BatcherMetricsURL, batcherRPC, sequencerPaused, 5*time.Minute)
+			if drainErr != nil {
+				logger.Warn("Batcher not fully drained before restart", "err", drainErr)
+			}
+
+			// Next run is clean only if sequencer was paused AND drain succeeded
+			cleanStart = sequencerPaused && drainErr == nil
 		}
 
-		// Stop batcher between runs
+		// Stop batcher between runs (will restart with fresh Prometheus counters)
 		if batcherCtrl != nil {
 			if err := batcherCtrl.Stop(); err != nil {
 				logger.Warn("Error stopping batcher", "err", err)

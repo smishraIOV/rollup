@@ -88,12 +88,14 @@ type RunResult struct {
 // Runner executes a single experiment run: drives traffic via dynamic curves,
 // collects metrics, and writes the enriched CSV output.
 type Runner struct {
-	runID     int
-	logger    *slog.Logger
-	target    TargetConfig
-	sim       *ResolvedSimConfig
-	batcher   BatcherRunConfig
-	outputDir string
+	runID      int
+	logger     *slog.Logger
+	target     TargetConfig
+	sim        *ResolvedSimConfig
+	batcher    BatcherRunConfig
+	outputDir        string
+	cleanStart       bool   // true if run started with fully drained batcher
+	startUnsafeBlocks uint64 // L2 unsafe head block at run start (set on first sample)
 
 	// sampleCh, when non-nil, receives each ExperimentSample as it is produced.
 	// Used by --live mode to feed the analysis TUI in real time.
@@ -110,14 +112,17 @@ type Runner struct {
 }
 
 // NewRunner creates a runner for one experiment run.
-func NewRunner(runID int, logger *slog.Logger, target TargetConfig, sim *ResolvedSimConfig, batcher BatcherRunConfig, outputDir string) *Runner {
+// cleanStart indicates if the run started with a fully drained batcher
+// (sequencer was paused and all pending data was posted).
+func NewRunner(runID int, logger *slog.Logger, target TargetConfig, sim *ResolvedSimConfig, batcher BatcherRunConfig, outputDir string, cleanStart bool) *Runner {
 	return &Runner{
-		runID:     runID,
-		logger:    logger,
-		target:    target,
-		sim:       sim,
-		batcher:   batcher,
-		outputDir: outputDir,
+		runID:      runID,
+		logger:     logger,
+		target:     target,
+		sim:        sim,
+		batcher:    batcher,
+		outputDir:  outputDir,
+		cleanStart: cleanStart,
 	}
 }
 
@@ -174,7 +179,6 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	if err != nil {
 		r.logger.Warn("Collector init failed, metrics will be limited", "err", err)
 	} else {
-		collector.BackfillL1(50) // ~25 min of RSK L1 history for batcher metrics
 		go collector.Run()
 	}
 
@@ -222,14 +226,6 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			l1Sender = ls
 		}
 	}
-
-	// Minimum number of L2 txs before computing amortized per-tx metrics.
-	// Prevents startup transient spikes when totalL2Txs is tiny but the
-	// batcher has already posted data or incurred cost.
-	const minTotalL2TxsForDerived = 50
-
-	// Data-per-tx tracking
-	var derivedMetricsReady bool // flips once totalL2Txs reaches the threshold
 
 	// Start timing
 	startTime := time.Now()
@@ -429,6 +425,7 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 			if startL2Block == 0 && mv["latest_l2_block"] > 0 {
 				startL2Block = uint64(mv["latest_l2_block"])
+				r.startUnsafeBlocks = startL2Block
 			}
 			if startBatcherPosts == 0 && mv["total_batcher_posts"] > 0 {
 				startBatcherPosts = uint64(mv["total_batcher_posts"])
@@ -444,26 +441,19 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			totalBatcherCost := mv["total_batcher_cost_rbtc"]
 			totalL2Txs := mv["total_l2_txs"]
 
-			if !derivedMetricsReady && totalL2Txs >= minTotalL2TxsForDerived {
-				derivedMetricsReady = true
-				r.logger.Info("Derived metrics warmup complete",
-					"total_l2_txs", totalL2Txs,
-					"threshold", minTotalL2TxsForDerived,
-					"elapsed", elapsed.Round(time.Second),
-				)
-			}
-
 			amortizedL1Cost := float64(0)
-			if totalL2Txs >= minTotalL2TxsForDerived && totalBatcherCost > 0 {
+			if totalL2Txs >= 1 && totalBatcherCost > 0 {
 				amortizedL1Cost = totalBatcherCost / totalL2Txs
 			}
 
 			// Compute amortized compressed/raw data per L2 tx in KB
 			// using the proper cumulative counter from MetricsStore.
+			// Use compression_ratio_delta (per-scrape delta) instead of cumulative
+			// compression_ratio to avoid contamination from previous runs.
 			totalBatcherDataBytes := mv["total_batcher_data_bytes"]
-			compressionRatio := mv["compression_ratio"]
+			compressionRatio := mv["compression_ratio_delta"]
 			var compressedPerTxKB, rawPerTxKB float64
-			if totalL2Txs >= minTotalL2TxsForDerived && totalBatcherDataBytes > 0 && compressionRatio > 0 {
+			if totalL2Txs >= 1 && totalBatcherDataBytes > 0 && compressionRatio > 0 {
 				compressedPerTxKB = (totalBatcherDataBytes / totalL2Txs) / 1024.0
 				rawPerTxKB = compressedPerTxKB / compressionRatio
 			}
@@ -471,12 +461,12 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			// Compute normalized TPS (throughput efficiency ratio)
 			normalizedTPS := 0.0
 			if currentRate >= 1.0 {
-				normalizedTPS = mv["tps"] / currentRate
+				normalizedTPS = mv["l2_to_l1_throughput"] / currentRate
 			}
 
 			// Compute data throughput: cumulative compressed bytes / elapsed wall time
 			dataThroughputBytesPerS := 0.0
-			if elapsedS := elapsed.Seconds(); elapsedS > 0 && totalBatcherDataBytes > 0 && totalL2Txs >= minTotalL2TxsForDerived {
+			if elapsedS := elapsed.Seconds(); elapsedS > 0 && totalBatcherDataBytes > 0 && totalL2Txs >= 1 {
 				dataThroughputBytesPerS = totalBatcherDataBytes / elapsedS
 			}
 
@@ -501,8 +491,10 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					MaxChannelDuration:    r.batcher.MaxChannelDuration,
 					MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
 					MaxPendingTx:          r.batcher.MaxPendingTx,
-				GasLimit:              r.batcher.GasLimit,
-				BlockTime:             resolvedBlockTime,
+					GasLimit:              r.batcher.GasLimit,
+					BlockTime:             resolvedBlockTime,
+					CleanStart:            r.cleanStart,
+					StartUnsafeBlocks:     r.startUnsafeBlocks,
 				},
 				Derived: DerivedMetrics{
 					AmortizedL1CostPerL2Tx:  amortizedL1Cost,
@@ -538,13 +530,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 					"elapsed", elapsed.Round(time.Second),
 					"progress", fmt.Sprintf("%.1f%%", progress*100),
 					"rows", rowCount,
-					"tps", fmt.Sprintf("%.1f", mv["tps"]),
+					"tps", fmt.Sprintf("%.1f", mv["l2_to_l1_throughput"]),
 					"tx_rate", fmt.Sprintf("%g", currentRate),
-				}
-				if !derivedMetricsReady {
-					logArgs = append(logArgs,
-						"warmup", fmt.Sprintf("%.0f/%d txs", totalL2Txs, minTotalL2TxsForDerived),
-					)
 				}
 				r.logger.Info("Experiment progress", logArgs...)
 			}

@@ -28,6 +28,8 @@ type SampleKnobs struct {
 	MaxPendingTx          uint64
 	GasLimit              uint64
 	BlockTime             uint64
+	CleanStart            bool   // true if run started with fully drained batcher (sequencer paused + full drain)
+	StartUnsafeBlocks     uint64 // L2 unsafe head block number at run start
 }
 
 // SampleMeasurements holds the observed output values from the metrics store.
@@ -67,6 +69,12 @@ type SampleMeasurements struct {
 	TotalBatcherBlocks     uint64
 	TotalBatcherCostRBTC   float64
 	TotalBatcherDataBytes  float64
+	TotalL2TxsFinalized    uint64
+	L2BlocksPerBatch       float64
+	L2TxsPerBatch          float64
+	L1TxsPerBatch          float64
+	L2ToL1Throughput       float64
+	L2ToL1Latency          float64
 }
 
 // DerivedMetrics holds values computed from cumulative measurements.
@@ -116,6 +124,8 @@ func ExperimentSampleCSVHeader() []string {
 		"max_pending_tx",
 		"gas_limit",
 		"block_time",
+		"clean_start",
+		"start_unsafe_blocks",
 		// Measurement columns
 		"timestamp",
 		"l2_block",
@@ -153,6 +163,12 @@ func ExperimentSampleCSVHeader() []string {
 		"total_batcher_blocks",
 		"total_batcher_cost_rbtc",
 		"total_batcher_data_bytes",
+		"total_l2_txs_finalized",
+		"l2_blocks_per_batch",
+		"l2_txs_per_batch",
+		"l1_txs_per_batch",
+		"l2_to_l1_throughput",
+		"l2_to_l1_latency",
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
@@ -188,6 +204,8 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		strconv.FormatUint(s.Knobs.MaxPendingTx, 10),
 		strconv.FormatUint(s.Knobs.GasLimit, 10),
 		strconv.FormatUint(s.Knobs.BlockTime, 10),
+		strconv.FormatBool(s.Knobs.CleanStart),
+		strconv.FormatUint(s.Knobs.StartUnsafeBlocks, 10),
 		// Measurement columns
 		s.Timestamp.Format("2006-01-02T15:04:05.000Z"),
 		fmt.Sprintf("%.0f", float64(s.Measurements.L2Block)),
@@ -225,6 +243,12 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.0f", float64(s.Measurements.TotalBatcherBlocks)),
 		fmt.Sprintf("%.12f", s.Measurements.TotalBatcherCostRBTC),
 		fmt.Sprintf("%.0f", s.Measurements.TotalBatcherDataBytes),
+		fmt.Sprintf("%.0f", float64(s.Measurements.TotalL2TxsFinalized)),
+		fmt.Sprintf("%.0f", s.Measurements.L2BlocksPerBatch),
+		fmt.Sprintf("%.0f", s.Measurements.L2TxsPerBatch),
+		fmt.Sprintf("%.0f", s.Measurements.L1TxsPerBatch),
+		fmt.Sprintf("%.4f", s.Measurements.L2ToL1Throughput),
+		fmt.Sprintf("%.2f", s.Measurements.L2ToL1Latency),
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
@@ -276,6 +300,12 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		TotalBatcherBlocks:     uint64(mv["total_batcher_blocks"]),
 		TotalBatcherCostRBTC:   mv["total_batcher_cost_rbtc"],
 		TotalBatcherDataBytes:  mv["total_batcher_data_bytes"],
+		TotalL2TxsFinalized:    uint64(mv["total_l2_txs_finalized"]),
+		L2BlocksPerBatch:       mv["l2_blocks_per_batch"],
+		L2TxsPerBatch:          mv["l2_txs_per_batch"],
+		L1TxsPerBatch:          mv["l1_txs_per_batch"],
+		L2ToL1Throughput:       mv["l2_to_l1_throughput"],
+		L2ToL1Latency:          mv["l2_to_l1_latency"],
 	}
 }
 
@@ -302,6 +332,10 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 	}
 	getInt := func(col string) int {
 		v, _ := strconv.Atoi(get(col))
+		return v
+	}
+	getBool := func(col string) bool {
+		v, _ := strconv.ParseBool(get(col))
 		return v
 	}
 
@@ -334,6 +368,8 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		MaxPendingTx:          getUint("max_pending_tx"),
 		GasLimit:              getUint("gas_limit"),
 		BlockTime:             getUint("block_time"),
+		CleanStart:            getBool("clean_start"),
+		StartUnsafeBlocks:     getUint("start_unsafe_blocks"),
 	}
 
 	s.Measurements = SampleMeasurements{
@@ -372,6 +408,12 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		TotalBatcherBlocks:     getUint("total_batcher_blocks"),
 		TotalBatcherCostRBTC:   getFloat("total_batcher_cost_rbtc"),
 		TotalBatcherDataBytes:  getFloat("total_batcher_data_bytes"),
+		TotalL2TxsFinalized:    getUint("total_l2_txs_finalized"),
+		L2BlocksPerBatch:       getFloat("l2_blocks_per_batch"),
+		L2TxsPerBatch:          getFloat("l2_txs_per_batch"),
+		L1TxsPerBatch:          getFloat("l1_txs_per_batch"),
+		L2ToL1Throughput:       getFloat("l2_to_l1_throughput"),
+		L2ToL1Latency:          getFloat("l2_to_l1_latency"),
 	}
 
 	s.Derived = DerivedMetrics{
@@ -459,6 +501,18 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return s.Measurements.TotalBatcherCostRBTC
 	case "total_batcher_data_bytes":
 		return s.Measurements.TotalBatcherDataBytes
+	case "total_l2_txs_finalized":
+		return float64(s.Measurements.TotalL2TxsFinalized)
+	case "l2_blocks_per_batch":
+		return s.Measurements.L2BlocksPerBatch
+	case "l2_txs_per_batch":
+		return s.Measurements.L2TxsPerBatch
+	case "l1_txs_per_batch":
+		return s.Measurements.L1TxsPerBatch
+	case "l2_to_l1_throughput":
+		return s.Measurements.L2ToL1Throughput
+	case "l2_to_l1_latency":
+		return s.Measurements.L2ToL1Latency
 	case "l2_block":
 		return float64(s.Measurements.L2Block)
 	case "l1_block":

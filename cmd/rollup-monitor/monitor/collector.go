@@ -11,14 +11,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
+	"github.com/ethereum-optimism/optimism/op-service/eth"
 	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
-	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/jurajpiar/rollup/internal/redact"
 )
 
@@ -438,16 +438,17 @@ func (c *Collector) processL2Block(blockNum uint64) {
 			continue
 		}
 
-		userTxCount++
+		userTxCount += 1
 
 		// Check for withdrawals (txs to L2ToL1MessagePasser)
 		if tx.To() != nil && *tx.To() == l2ToL1MessagePasserAddr {
-			withdrawCount++
+			withdrawCount += 1
 		}
 
 		// Get receipt for tx cost
 		receipt, err := c.l2.TransactionReceipt(c.ctx, tx.Hash())
 		if err != nil || receipt == nil {
+			userTxCount -= 1 // should not include failed tx;
 			continue
 		}
 
@@ -467,7 +468,7 @@ func (c *Collector) processL2Block(blockNum uint64) {
 	// TPS: user txs / block time
 	blockTimeSec := float64(c.blockTimeSeconds())
 	if blockTimeSec <= 0 {
-		blockTimeSec = 2.0
+		blockTimeSec = float64(c.cfg.Rollup.BlockTime)
 	}
 	tps := float64(userTxCount) / blockTimeSec
 	c.metrics.AddTPS(blockTime, tps)
@@ -492,10 +493,7 @@ func (c *Collector) processL2Block(blockNum uint64) {
 
 	// Deposits: subtract 1 for the L1 attributes system deposit that every
 	// OP Stack L2 block includes as its first transaction.
-	userDeposits := depositCount - 1
-	if userDeposits < 0 {
-		userDeposits = 0
-	}
+	userDeposits := max(depositCount-1, 0)
 	c.metrics.AddDeposits(blockTime, float64(userDeposits))
 
 	// Withdrawals (always push, even 0, for continuous chart)
@@ -1065,37 +1063,94 @@ func (c *Collector) ingestBatcherTx(data []byte, l1BlockNum uint64, blockTime ti
 			continue
 		}
 
-		l2Blocks := c.countBatchesInChannel(pc.channel)
+		l2Blocks, l2Txs, earliestTS, latestTS, earliestSendTime := c.countBatchesAndTxsInChannel(pc.channel)
 		if l2Blocks > 0 {
-			c.metrics.AddL2BlocksPerBatch(blockTime, float64(l2Blocks), float64(pc.l1Txs))
-			c.metrics.AppendLog("[batch] channel complete: %d L2 blocks, %d L1 txs (L1 #%d..#%d)",
-				l2Blocks, pc.l1Txs, pc.firstL1, pc.lastL1)
+			c.metrics.AddL2BlocksPerBatch(blockTime, float64(l2Blocks), float64(l2Txs), float64(pc.l1Txs))
+
+			// Calculate L2-to-L1 throughput using the most accurate timing available:
+			// - If we have tracked tx send times, use earliestSendTime (includes L2 mempool wait)
+			// - Otherwise fall back to earliestTS (L2 block timestamp)
+			if l2Txs > 0 {
+				var latencySeconds float64
+				if !earliestSendTime.IsZero() {
+					// Accurate: from original tx send to L1 confirmation
+					latencySeconds = blockTime.Sub(earliestSendTime).Seconds()
+				} else if earliestTS > 0 {
+					// Fallback: from L2 block inclusion to L1 confirmation
+					l1ConfirmTime := uint64(blockTime.Unix())
+					if l1ConfirmTime > earliestTS {
+						latencySeconds = float64(l1ConfirmTime - earliestTS)
+					}
+				}
+				if latencySeconds > 0 {
+					throughput := float64(l2Txs) / latencySeconds
+					c.metrics.AddL2ToL1Throughput(blockTime, throughput, latencySeconds, float64(l2Txs))
+				}
+			}
+
+			logMsg := fmt.Sprintf("[batch] channel complete: %d L2 blocks, %d L2 txs, %d L1 txs (L1 #%d..#%d, L2 ts %d..%d)",
+				l2Blocks, l2Txs, pc.l1Txs, pc.firstL1, pc.lastL1, earliestTS, latestTS)
+			if !earliestSendTime.IsZero() {
+				logMsg += fmt.Sprintf(" [tracked: latency=%.1fs]", blockTime.Sub(earliestSendTime).Seconds())
+			}
+			c.metrics.AppendLog(logMsg)
 		}
 		delete(c.pendingChannels, frame.ID)
 	}
 }
 
-// countBatchesInChannel decompresses and counts the number of batches (L2 blocks)
-// in a completed channel. Returns 0 on any decoding error.
-func (c *Collector) countBatchesInChannel(ch *derive.Channel) int {
+// countBatchesAndTxsInChannel decompresses and counts the number of batches (L2 blocks)
+// and transactions in a completed channel. Also returns the earliest and latest L2 block
+// timestamps from the batches, and the earliest tracked tx send time for accurate latency.
+// Returns zeros on any decoding error.
+func (c *Collector) countBatchesAndTxsInChannel(ch *derive.Channel) (blocks, txs int, earliestTS, latestTS uint64, earliestSendTime time.Time) {
 	reader := ch.Reader()
 	batchFn, err := derive.BatchReader(reader, maxRLPBytesPerChannelBedrock, false)
 	if err != nil {
-		return 0
+		return 0, 0, 0, 0, time.Time{}
 	}
 
-	count := 0
+	var trackedCount int
 	for {
-		_, err := batchFn()
+		batchData, err := batchFn()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			break
 		}
-		count++
+		blocks++
+		if batchData.GetBatchType() == derive.SingularBatchType {
+			if sb, err := derive.GetSingularBatch(batchData); err == nil {
+				txs += len(sb.Transactions)
+				ts := sb.GetTimestamp()
+				if earliestTS == 0 || ts < earliestTS {
+					earliestTS = ts
+				}
+				if ts > latestTS {
+					latestTS = ts
+				}
+
+				// Decode tx hashes and look up send times for accurate latency
+				for _, txBytes := range sb.Transactions {
+					var tx types.Transaction
+					if err := tx.UnmarshalBinary(txBytes); err != nil {
+						continue
+					}
+					txHash := tx.Hash()
+					if sendTime, ok := c.metrics.GetTxSendTime(txHash); ok {
+						trackedCount++
+						if earliestSendTime.IsZero() || sendTime.Before(earliestSendTime) {
+							earliestSendTime = sendTime
+						}
+						// Clean up after processing
+						c.metrics.RemoveTrackedTx(txHash)
+					}
+				}
+			}
+		}
 	}
-	return count
+	return blocks, txs, earliestTS, latestTS, earliestSendTime
 }
 
 // pruneStaleChannels removes pending channels that haven't completed within 5 minutes.

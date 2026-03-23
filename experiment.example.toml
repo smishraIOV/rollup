@@ -354,6 +354,25 @@ block_time = 0
 # Run Start Conditions: thresholds that must be met before starting each run.
 # This ensures consistent initial state across runs by waiting for the batcher
 # to drain its queue before beginning a new run.
+#
+# Between runs, the sequencer is paused and the batcher is drained:
+#
+# If sequencer pause succeeds (no new blocks), full drain checks:
+#   - pending_blocks_count = 0 (no blocks waiting to be added to channel)
+#   - pending_blocks_bytes_current = 0 (no bytes in pending stage)
+#   - blocks_added_count = 0 (no blocks in current channel being built)
+#
+# If sequencer pause fails (blocks still arriving), partial drain checks:
+#   - blocks_added_count = 0 (current channel has been posted)
+#
+# This prevents data from previous runs from being posted during a new run,
+# ensuring consistent and comparable metrics across experiment runs.
+#
+# Each CSV row includes:
+#   clean_start (true/false) — run started with a fully drained batcher.
+#     Runs with clean_start=false may have early samples contaminated by pre-run data.
+#   start_unsafe_blocks — L2 unsafe head block number at run start.
+#     Useful for post-processing to attribute data to blocks produced in this run.
 
 # ==============================================================================
 # Run ID Strategy
