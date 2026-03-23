@@ -452,24 +452,13 @@ func (hc *HealthCollector) ensureRPCConnections() {
 }
 
 // pollComponentActiveState queries the active/paused state of components.
-// Sequencer and batcher have admin RPCs for this.
-// Proposer state is tracked locally when toggled via dashboard.
+// Sequencer has an admin RPC for this. Batcher/proposer state is updated when toggled via dashboard.
 func (hc *HealthCollector) pollComponentActiveState() {
-	// Sequencer active state
 	if hc.nodeRPC != nil {
 		var active bool
 		if err := hc.nodeRPC.CallContext(hc.ctx, &active, "admin_sequencerActive"); err == nil {
 			hc.health.mu.Lock()
 			hc.health.s.SequencerActive = active
-			hc.health.mu.Unlock()
-		}
-	}
-	// Batcher active state
-	if hc.batcherRPC != nil {
-		var active bool
-		if err := hc.batcherRPC.CallContext(hc.ctx, &active, "admin_activeBatcher"); err == nil {
-			hc.health.mu.Lock()
-			hc.health.s.BatcherActive = active
 			hc.health.mu.Unlock()
 		}
 	}
