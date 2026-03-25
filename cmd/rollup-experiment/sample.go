@@ -53,6 +53,8 @@ type SampleMeasurements struct {
 	UnsafeL2             uint64
 	SafeL2               uint64
 	BatcherPostCostRBTC  float64
+	BatcherL1GasSpendWei float64 // gasUsed * effectiveGasPrice for last batcher L1 tx (wei)
+	BatcherL1GasPriceWei float64 // effective gas price for that tx (wei)
 	BatcherDataSizeBytes uint64
 	CompressionRatio      float64
 	CompressionRatioDelta float64
@@ -75,6 +77,7 @@ type SampleMeasurements struct {
 	L1TxsPerBatch          float64
 	L2ToL1Throughput       float64
 	L2ToL1Latency          float64
+	ChannelOpenL1Blocks    float64
 }
 
 // DerivedMetrics holds values computed from cumulative measurements.
@@ -147,6 +150,8 @@ func ExperimentSampleCSVHeader() []string {
 		"unsafe_l2",
 		"safe_l2",
 		"batcher_post_cost_rbtc",
+		"batcher_l1_gas_spend_wei",
+		"batcher_l1_gas_price_wei",
 		"batcher_data_size_bytes",
 		"compression_ratio",
 		"compression_ratio_delta",
@@ -169,6 +174,7 @@ func ExperimentSampleCSVHeader() []string {
 		"l1_txs_per_batch",
 		"l2_to_l1_throughput",
 		"l2_to_l1_latency",
+		"channel_open_l1_blocks",
 		// Derived columns
 		"amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc",
@@ -227,6 +233,8 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.0f", float64(s.Measurements.UnsafeL2)),
 		fmt.Sprintf("%.0f", float64(s.Measurements.SafeL2)),
 		fmt.Sprintf("%.12f", s.Measurements.BatcherPostCostRBTC),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherL1GasSpendWei),
+		fmt.Sprintf("%.0f", s.Measurements.BatcherL1GasPriceWei),
 		fmt.Sprintf("%.0f", float64(s.Measurements.BatcherDataSizeBytes)),
 		fmt.Sprintf("%.4f", s.Measurements.CompressionRatio),
 		fmt.Sprintf("%.4f", s.Measurements.CompressionRatioDelta),
@@ -249,6 +257,7 @@ func (s *ExperimentSample) ToCSVRow() []string {
 		fmt.Sprintf("%.0f", s.Measurements.L1TxsPerBatch),
 		fmt.Sprintf("%.4f", s.Measurements.L2ToL1Throughput),
 		fmt.Sprintf("%.2f", s.Measurements.L2ToL1Latency),
+		fmt.Sprintf("%.0f", s.Measurements.ChannelOpenL1Blocks),
 		// Derived columns
 		fmt.Sprintf("%.12f", s.Derived.AmortizedL1CostPerL2Tx),
 		fmt.Sprintf("%.12f", s.Derived.TotalTxCostRBTC),
@@ -284,6 +293,8 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		UnsafeL2:             uint64(mv["unsafe_l2"]),
 		SafeL2:               uint64(mv["safe_l2"]),
 		BatcherPostCostRBTC:  mv["batcher_post_cost_rbtc"],
+		BatcherL1GasSpendWei: mv["batcher_l1_gas_spend_wei"],
+		BatcherL1GasPriceWei: mv["batcher_l1_gas_price_wei"],
 		BatcherDataSizeBytes: uint64(mv["batcher_data_size_bytes"]),
 		CompressionRatio:      mv["compression_ratio"],
 		CompressionRatioDelta: mv["compression_ratio_delta"],
@@ -306,6 +317,7 @@ func (s *ExperimentSample) FromMetricValues(mv map[string]float64) {
 		L1TxsPerBatch:          mv["l1_txs_per_batch"],
 		L2ToL1Throughput:       mv["l2_to_l1_throughput"],
 		L2ToL1Latency:          mv["l2_to_l1_latency"],
+		ChannelOpenL1Blocks:    mv["channel_open_l1_blocks"],
 	}
 }
 
@@ -392,6 +404,8 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		UnsafeL2:             uint64(getFloat("unsafe_l2")),
 		SafeL2:               uint64(getFloat("safe_l2")),
 		BatcherPostCostRBTC:  getFloat("batcher_post_cost_rbtc"),
+		BatcherL1GasSpendWei: getFloat("batcher_l1_gas_spend_wei"),
+		BatcherL1GasPriceWei: getFloat("batcher_l1_gas_price_wei"),
 		BatcherDataSizeBytes: uint64(getFloat("batcher_data_size_bytes")),
 		CompressionRatio:      getFloat("compression_ratio"),
 		CompressionRatioDelta: getFloat("compression_ratio_delta"),
@@ -414,6 +428,7 @@ func (s *ExperimentSample) FromCSVRow(header []string, row []string) error {
 		L1TxsPerBatch:          getFloat("l1_txs_per_batch"),
 		L2ToL1Throughput:       getFloat("l2_to_l1_throughput"),
 		L2ToL1Latency:          getFloat("l2_to_l1_latency"),
+		ChannelOpenL1Blocks:    getFloat("channel_open_l1_blocks"),
 	}
 
 	s.Derived = DerivedMetrics{
@@ -469,6 +484,10 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return float64(s.Measurements.SafeL2)
 	case "batcher_post_cost_rbtc":
 		return s.Measurements.BatcherPostCostRBTC
+	case "batcher_l1_gas_spend_wei":
+		return s.Measurements.BatcherL1GasSpendWei
+	case "batcher_l1_gas_price_wei":
+		return s.Measurements.BatcherL1GasPriceWei
 	case "batcher_data_size_bytes":
 		return float64(s.Measurements.BatcherDataSizeBytes)
 	case "compression_ratio":
@@ -513,6 +532,8 @@ func (s *ExperimentSample) MetricValue(name string) float64 {
 		return s.Measurements.L2ToL1Throughput
 	case "l2_to_l1_latency":
 		return s.Measurements.L2ToL1Latency
+	case "channel_open_l1_blocks":
+		return s.Measurements.ChannelOpenL1Blocks
 	case "l2_block":
 		return float64(s.Measurements.L2Block)
 	case "l1_block":

@@ -345,6 +345,13 @@ func getUnsafeHeadHash(ctx context.Context, client *rpc.Client) (string, error) 
 
 // StartSequencer calls admin_startSequencer on the op-node to resume block production.
 // The unsafeHeadHash should be the value returned by StopSequencer.
+//
+// Even while the sequencer is stopped, the op-node updates its internal latestHead on every
+// forkchoice update from the execution engine (e.g. P2P gossip catchup). This means the hash
+// we have can become stale by the time we call Start. We therefore retry in a loop: each
+// "block hash does not match" error embeds the correct current hash, which we extract and use
+// for the next attempt, until the head stabilises and the call succeeds.
+// A 30s deadline is applied so the loop cannot spin indefinitely.
 func StartSequencer(ctx context.Context, nodeRPC string, unsafeHeadHash string) error {
 	client, err := rpc.DialContext(ctx, nodeRPC)
 	if err != nil {
@@ -352,12 +359,45 @@ func StartSequencer(ctx context.Context, nodeRPC string, unsafeHeadHash string) 
 	}
 	defer client.Close()
 
-	err = client.CallContext(ctx, nil, "admin_startSequencer", unsafeHeadHash)
-	if err != nil {
-		return fmt.Errorf("call admin_startSequencer: %w", err)
-	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 
-	return nil
+	hash := unsafeHeadHash
+	for {
+		callErr := client.CallContext(ctx, nil, "admin_startSequencer", hash)
+		if callErr == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("call admin_startSequencer: %w", callErr)
+		}
+		// The engine keeps updating latestHead via forkchoice events even while stopped.
+		// The error tells us the current latestHead; use it for the next attempt.
+		if strings.Contains(callErr.Error(), "block hash does not match") {
+			if next := extractHeadHashFromMismatchError(callErr.Error()); next != "" {
+				hash = next
+				continue
+			}
+		}
+		return fmt.Errorf("call admin_startSequencer: %w", callErr)
+	}
+}
+
+// extractHeadHashFromMismatchError parses the correct hash from an error of the form:
+// "block hash does not match: head <hash>:<blockNum>, received <hash>"
+func extractHeadHashFromMismatchError(msg string) string {
+	const prefix = "head "
+	idx := strings.Index(msg, prefix)
+	if idx < 0 {
+		return ""
+	}
+	rest := msg[idx+len(prefix):]
+	// rest is "<hash>:<blockNum>, received ..."
+	colonIdx := strings.Index(rest, ":")
+	if colonIdx < 0 {
+		return ""
+	}
+	return rest[:colonIdx]
 }
 
 // flushBatcher calls admin_flushBatcher on the batcher to force immediate posting.

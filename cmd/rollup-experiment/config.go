@@ -874,8 +874,9 @@ type ResolvedSimConfig struct {
 	Length         []ParsedLength
 	Accounts       int
 	OnlyMonologues bool
-	SampleInterval time.Duration
-	DrainOnExit    bool
+	SampleInterval  time.Duration
+	SampleOnL1Block bool
+	DrainOnExit     bool
 
 	TxRateAdaptive      bool
 	TxRateTargetPending int
@@ -913,9 +914,17 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 		lengths = append(lengths, pl)
 	}
 
-	sampleInterval, err := time.ParseDuration(sim.SampleInterval)
-	if err != nil || sampleInterval <= 0 {
-		sampleInterval = 2 * time.Second
+	var sampleInterval time.Duration
+	var sampleOnL1Block bool
+	if sim.SampleInterval == "l1_block" {
+		sampleOnL1Block = true
+		sampleInterval = 2 * time.Second // internal tick cadence for curves/bridges
+	} else {
+		var parseErr error
+		sampleInterval, parseErr = time.ParseDuration(sim.SampleInterval)
+		if parseErr != nil || sampleInterval <= 0 {
+			sampleInterval = 2 * time.Second
+		}
 	}
 
 	txRate := sim.SimpleTx.Rate.ToCurve()
@@ -984,6 +993,7 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 		Accounts:            sim.Accounts,
 		OnlyMonologues:      sim.OnlyMonologues,
 		SampleInterval:      sampleInterval,
+		SampleOnL1Block:     sampleOnL1Block,
 		DrainOnExit:         drainOnExit,
 		TxRateAdaptive:      txRateAdaptive,
 		TxRateTargetPending: txRateTargetPending,

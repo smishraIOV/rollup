@@ -115,7 +115,8 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 
 	metricKeys := []string{
 		"tps", "normalized_tps", "l2_tx_cost_rbtc", "l2_tx_count",
-		"batcher_post_cost_rbtc", "batcher_data_size_bytes", "compression_ratio",
+		"batcher_post_cost_rbtc", "batcher_l1_gas_spend_wei", "batcher_l1_gas_price_wei",
+		"batcher_data_size_bytes", "compression_ratio",
 		"total_l2_txs", "total_deposits", "total_withdrawals",
 		"safe_head_lag",
 	}
@@ -138,7 +139,7 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 	}
 	fmt.Fprintf(w, "\n")
 
-	fmt.Fprintf(w, "> All costs are in RBTC.\n")
+	fmt.Fprintf(w, "> RBTC columns are in RBTC; `*_wei` columns are whole wei.\n")
 	return nil
 }
 
@@ -190,7 +191,9 @@ func analyzeCSV(csvPath string) ([]metricStat, error) {
 		"tps", "normalized_tps",
 		"l2_tx_cost_rbtc", "l2_tx_cost_min_rbtc", "l2_tx_cost_max_rbtc",
 		"l2_tx_speed_s", "l2_tx_count",
-		"posting_freq_s", "batcher_post_cost_rbtc", "batcher_data_size_bytes",
+		"posting_freq_s", "batcher_post_cost_rbtc",
+		"batcher_l1_gas_spend_wei", "batcher_l1_gas_price_wei",
+		"batcher_data_size_bytes",
 		"compression_ratio", "amortized_l1_cost_per_l2_tx",
 		"total_tx_cost_rbtc", "total_tx_cost_min_rbtc", "total_tx_cost_max_rbtc",
 		"compressed_data_per_tx_kb", "raw_data_per_tx_kb",
@@ -265,6 +268,8 @@ func formatMetricValue(name string, v float64) string {
 	switch {
 	case strings.Contains(name, "cost") || strings.Contains(name, "rbtc"):
 		return fmt.Sprintf("%.12f", v)
+	case strings.Contains(name, "_wei"):
+		return fmt.Sprintf("%.0f", v)
 	case strings.Contains(name, "bytes") || strings.Contains(name, "count"):
 		return fmt.Sprintf("%.0f", v)
 	case strings.Contains(name, "ratio"):
@@ -350,7 +355,8 @@ func RunResultFromCSV(csvPath string, runID int) (*RunResult, error) {
 
 	finalMetricKeys := []string{
 		"tps", "normalized_tps", "l2_tx_cost_rbtc", "l2_tx_count",
-		"batcher_post_cost_rbtc", "batcher_data_size_bytes", "compression_ratio",
+		"batcher_post_cost_rbtc", "batcher_l1_gas_spend_wei", "batcher_l1_gas_price_wei",
+		"batcher_data_size_bytes", "compression_ratio",
 		"total_l2_txs", "total_deposits", "total_withdrawals",
 		"safe_head_lag",
 	}

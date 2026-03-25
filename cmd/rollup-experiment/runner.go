@@ -298,15 +298,128 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	// experiment Action Log (makes [traffic] errors visible in the TUI).
 	lastLogIdx := metrics.LogLen()
 
+	// Latest knob values for CSV emission (updated each internal tick).
+	var latestTxValue float64
+	var latestDepositRBTCRate, latestDepositRBTCValue float64
+	var latestDepositERC20Rate, latestDepositERC20Value float64
+	var latestWithdrawRBTCRate, latestWithdrawRBTCValue float64
+	var latestWithdrawERC20Rate, latestWithdrawERC20Value float64
+
+	// emitSample builds an ExperimentSample from the latest state and writes it to CSV.
+	emitSample := func(mv map[string]float64) {
+		elapsed := time.Since(startTime)
+
+		totalBatcherCost := mv["total_batcher_cost_rbtc"]
+		totalL2Txs := mv["total_l2_txs"]
+		amortizedL1Cost := float64(0)
+		if totalL2Txs >= 1 && totalBatcherCost > 0 {
+			amortizedL1Cost = totalBatcherCost / totalL2Txs
+		}
+
+		totalBatcherDataBytes := mv["total_batcher_data_bytes"]
+		compressionRatio := mv["compression_ratio_delta"]
+		var compressedPerTxKB, rawPerTxKB float64
+		if totalL2Txs >= 1 && totalBatcherDataBytes > 0 && compressionRatio > 0 {
+			compressedPerTxKB = (totalBatcherDataBytes / totalL2Txs) / 1024.0
+			rawPerTxKB = compressedPerTxKB / compressionRatio
+		}
+
+		normalizedTPS := 0.0
+		if lastRate >= 1.0 {
+			normalizedTPS = mv["l2_to_l1_throughput"] / lastRate
+		}
+
+		dataThroughputBytesPerS := 0.0
+		if elapsedS := elapsed.Seconds(); elapsedS > 0 && totalBatcherDataBytes > 0 && totalL2Txs >= 1 {
+			dataThroughputBytesPerS = totalBatcherDataBytes / elapsedS
+		}
+
+		sample := ExperimentSample{
+			RunID:     r.runID,
+			TSeconds:  elapsed.Seconds(),
+			Timestamp: time.Now(),
+			Knobs: SampleKnobs{
+				TxRate:                lastRate,
+				TxValue:               latestTxValue,
+				Accounts:              r.sim.Accounts,
+				DepositRBTCRateS:      latestDepositRBTCRate,
+				DepositRBTCValue:      latestDepositRBTCValue,
+				DepositERC20RateS:     latestDepositERC20Rate,
+				DepositERC20Value:     latestDepositERC20Value,
+				WithdrawRBTCRateS:     latestWithdrawRBTCRate,
+				WithdrawRBTCValue:     latestWithdrawRBTCValue,
+				WithdrawERC20RateS:    latestWithdrawERC20Rate,
+				WithdrawERC20Value:    latestWithdrawERC20Value,
+				MaxL1TxSize:           r.batcher.MaxL1TxSize,
+				MaxChannelDuration:    r.batcher.MaxChannelDuration,
+				MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
+				MaxPendingTx:          r.batcher.MaxPendingTx,
+				GasLimit:              r.batcher.GasLimit,
+				BlockTime:             resolvedBlockTime,
+				CleanStart:            r.cleanStart,
+				StartUnsafeBlocks:     r.startUnsafeBlocks,
+			},
+			Derived: DerivedMetrics{
+				AmortizedL1CostPerL2Tx:  amortizedL1Cost,
+				TotalTxCostRBTC:         mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
+				TotalTxCostMinRBTC:      mv["l2_tx_cost_min_rbtc"] + amortizedL1Cost,
+				TotalTxCostMaxRBTC:      mv["l2_tx_cost_max_rbtc"] + amortizedL1Cost,
+				CompressedDataPerTxKB:   compressedPerTxKB,
+				RawDataPerTxKB:          rawPerTxKB,
+				NormalizedTPS:           normalizedTPS,
+				DataThroughputBytesPerS: dataThroughputBytesPerS,
+			},
+		}
+		sample.FromMetricValues(mv)
+
+		if err := csvWriter.Write(sample.ToCSVRow()); err != nil {
+			r.logger.Error("Failed to write CSV row", "err", err)
+		}
+		csvWriter.Flush()
+		rowCount++
+
+		// Send sample to live analysis TUI if active.
+		if r.sampleCh != nil {
+			select {
+			case r.sampleCh <- sample:
+			default:
+			}
+		}
+
+		// Log progress periodically
+		if rowCount%30 == 0 {
+			progress := float64(elapsed) / float64(effectiveDuration)
+			logArgs := []any{
+				"run_id", r.runID,
+				"elapsed", elapsed.Round(time.Second),
+				"progress", fmt.Sprintf("%.1f%%", progress*100),
+				"rows", rowCount,
+				"tps", fmt.Sprintf("%.1f", mv["l2_to_l1_throughput"]),
+				"tx_rate", fmt.Sprintf("%g", lastRate),
+			}
+			r.logger.Info("Experiment progress", logArgs...)
+		}
+	}
+
+	// L1 block notification channel (nil if not in L1 block sample mode).
+	var l1BlockCh <-chan struct{}
+	if r.sim.SampleOnL1Block {
+		l1BlockCh = metrics.L1BlockCh()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			r.logger.Info("Experiment run cancelled", "run_id", r.runID)
 			goto done
 
+		case <-l1BlockCh:
+			// In L1 block sample mode: emit a CSV row for each new L1 block.
+			mv := metrics.MetricValues()
+			emitSample(mv)
+
 		case <-sampleTicker.C:
 			elapsed := time.Since(startTime)
-			progress := float64(elapsed) / float64(effectiveDuration)
 
 			// Collect current metric values (used by adaptive controller and CSV output).
 			mv := metrics.MetricValues()
@@ -434,106 +547,20 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 				startBatcherBlocks = uint64(mv["total_batcher_blocks"])
 			}
 
-			// Compute amortized L1 cost per L2 tx using cumulative counters
-			// maintained by the MetricsStore (incremented exactly once per
-			// batcher post / L2 block, avoiding the double-counting that
-			// occurs when sampling "last known" values every tick).
-			totalBatcherCost := mv["total_batcher_cost_rbtc"]
-			totalL2Txs := mv["total_l2_txs"]
+			// Update latest knob values for emitSample closure.
+			latestTxValue = currentTxValue
+			latestDepositRBTCRate = currentDepositRBTCRate
+			latestDepositRBTCValue = currentDepositRBTCValue
+			latestDepositERC20Rate = currentDepositERC20Rate
+			latestDepositERC20Value = currentDepositERC20Value
+			latestWithdrawRBTCRate = currentWithdrawRBTCRate
+			latestWithdrawRBTCValue = currentWithdrawRBTCValue
+			latestWithdrawERC20Rate = currentWithdrawERC20Rate
+			latestWithdrawERC20Value = currentWithdrawERC20Value
 
-			amortizedL1Cost := float64(0)
-			if totalL2Txs >= 1 && totalBatcherCost > 0 {
-				amortizedL1Cost = totalBatcherCost / totalL2Txs
-			}
-
-			// Compute amortized compressed/raw data per L2 tx in KB
-			// using the proper cumulative counter from MetricsStore.
-			// Use compression_ratio_delta (per-scrape delta) instead of cumulative
-			// compression_ratio to avoid contamination from previous runs.
-			totalBatcherDataBytes := mv["total_batcher_data_bytes"]
-			compressionRatio := mv["compression_ratio_delta"]
-			var compressedPerTxKB, rawPerTxKB float64
-			if totalL2Txs >= 1 && totalBatcherDataBytes > 0 && compressionRatio > 0 {
-				compressedPerTxKB = (totalBatcherDataBytes / totalL2Txs) / 1024.0
-				rawPerTxKB = compressedPerTxKB / compressionRatio
-			}
-
-			// Compute normalized TPS (throughput efficiency ratio)
-			normalizedTPS := 0.0
-			if currentRate >= 1.0 {
-				normalizedTPS = mv["l2_to_l1_throughput"] / currentRate
-			}
-
-			// Compute data throughput: cumulative compressed bytes / elapsed wall time
-			dataThroughputBytesPerS := 0.0
-			if elapsedS := elapsed.Seconds(); elapsedS > 0 && totalBatcherDataBytes > 0 && totalL2Txs >= 1 {
-				dataThroughputBytesPerS = totalBatcherDataBytes / elapsedS
-			}
-
-			// Build experiment sample
-			sample := ExperimentSample{
-				RunID:     r.runID,
-				TSeconds:  elapsed.Seconds(),
-				Timestamp: time.Now(),
-				Knobs: SampleKnobs{
-					TxRate:                currentRate,
-					TxValue:               currentTxValue,
-					Accounts:              r.sim.Accounts,
-					DepositRBTCRateS:      currentDepositRBTCRate,
-					DepositRBTCValue:      currentDepositRBTCValue,
-					DepositERC20RateS:     currentDepositERC20Rate,
-					DepositERC20Value:     currentDepositERC20Value,
-					WithdrawRBTCRateS:     currentWithdrawRBTCRate,
-					WithdrawRBTCValue:     currentWithdrawRBTCValue,
-					WithdrawERC20RateS:    currentWithdrawERC20Rate,
-					WithdrawERC20Value:    currentWithdrawERC20Value,
-					MaxL1TxSize:           r.batcher.MaxL1TxSize,
-					MaxChannelDuration:    r.batcher.MaxChannelDuration,
-					MaxBlocksPerSpanBatch: r.batcher.MaxBlocksPerSpanBatch,
-					MaxPendingTx:          r.batcher.MaxPendingTx,
-					GasLimit:              r.batcher.GasLimit,
-					BlockTime:             resolvedBlockTime,
-					CleanStart:            r.cleanStart,
-					StartUnsafeBlocks:     r.startUnsafeBlocks,
-				},
-				Derived: DerivedMetrics{
-					AmortizedL1CostPerL2Tx:  amortizedL1Cost,
-					TotalTxCostRBTC:         mv["l2_tx_cost_rbtc"] + amortizedL1Cost,
-					TotalTxCostMinRBTC:      mv["l2_tx_cost_min_rbtc"] + amortizedL1Cost,
-					TotalTxCostMaxRBTC:      mv["l2_tx_cost_max_rbtc"] + amortizedL1Cost,
-					CompressedDataPerTxKB:   compressedPerTxKB,
-					RawDataPerTxKB:          rawPerTxKB,
-					NormalizedTPS:           normalizedTPS,
-					DataThroughputBytesPerS: dataThroughputBytesPerS,
-				},
-			}
-			sample.FromMetricValues(mv)
-
-			if err := csvWriter.Write(sample.ToCSVRow()); err != nil {
-				r.logger.Error("Failed to write CSV row", "err", err)
-			}
-			csvWriter.Flush()
-			rowCount++
-
-			// Send sample to live analysis TUI if active.
-			if r.sampleCh != nil {
-				select {
-				case r.sampleCh <- sample:
-				default:
-				}
-			}
-
-			// Log progress periodically
-			if rowCount%30 == 0 {
-				logArgs := []any{
-					"run_id", r.runID,
-					"elapsed", elapsed.Round(time.Second),
-					"progress", fmt.Sprintf("%.1f%%", progress*100),
-					"rows", rowCount,
-					"tps", fmt.Sprintf("%.1f", mv["l2_to_l1_throughput"]),
-					"tx_rate", fmt.Sprintf("%g", currentRate),
-				}
-				r.logger.Info("Experiment progress", logArgs...)
+			// Emit CSV sample (only on internal tick when not in L1 block mode).
+			if !r.sim.SampleOnL1Block {
+				emitSample(mv)
 			}
 
 			// Relay new MetricsStore log entries (e.g. [traffic] errors) to the Action Log.
