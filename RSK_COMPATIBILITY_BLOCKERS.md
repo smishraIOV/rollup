@@ -433,6 +433,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 ### optimism/op-service/txmgr/
 
 - `cli.go` - Adds `UseLegacyTx` flag for L1 chains without EIP-1559 (e.g. RSK)
+- `ratelimit.go` - `RateLimitedBackend` implements `SuggestGasPrice` and delegates to the inner client so `DefaultGasPriceEstimatorFn` can fall back to `eth_gasPrice` on pre-EIP-1559 L1 when L1 RPC rate limiting is enabled
 - `txmgr.go` - Legacy (type 0) transaction creation when `UseLegacyTx` is true, used by op-batcher and op-proposer on RSK
 
 ### optimism/op-node/rollup/derive/

@@ -32,6 +32,7 @@ import (
 	"github.com/urfave/cli/v2"
 
 	"github.com/jurajpiar/rollup/internal/keyderive"
+	rskethclient "gorsk/ethclient"
 
 	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
 	batcherconfig "github.com/ethereum-optimism/optimism/op-batcher/config"
@@ -1340,23 +1341,6 @@ var rskAlreadyPublishedErrs = []string{
 	"pending transaction with same hash already exists",
 }
 
-// gasPriceSuggester is implemented by ethclient.Client but not part of the txmgr.ETHBackend interface.
-type gasPriceSuggester interface {
-	SuggestGasPrice(ctx context.Context) (*big.Int, error)
-}
-
-// rskGasPriceEstimator is a custom gas price estimator for RSK (PoW chain).
-// RSK doesn't support EIP-1559 (no baseFee in headers) or EIP-4844 (no blobs).
-// This estimator returns a hardcoded gas price for RSK to avoid extra L1 RPC calls.
-// RSK testnet minimum is ~0.0074 gwei (7.4M wei). We use 7.5M wei for safety margin.
-// The txmgr computes gasFeeCap = baseFee*2 + tip, giving ~2x headroom.
-func rskGasPriceEstimator(ctx context.Context, backend txmgr.ETHBackend) (*big.Int, *big.Int, *big.Int, error) {
-	gasPrice := big.NewInt(7_500_000) // ~0.0075 gwei - just above RSK testnet minimum
-	tip := big.NewInt(1)
-	// Return zero blob base fee - RSK doesn't support EIP-4844.
-	return tip, gasPrice, big.NewInt(0), nil
-}
-
 // startBatcher starts the batch submitter service
 func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer, globalLogLevel slog.Level) (*batcher.BatcherService, error) {
 	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
@@ -1411,7 +1395,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			TxSendTimeout:              0,
 			TxNotInMempoolTimeout:      3 * time.Minute,      // RSK mempool may be slow to reflect new txs
 			ReceiptQueryInterval:       5 * time.Second,      // poll receipts less aggressively
-			GasPriceEstimatorFn:        rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
+			GasPriceEstimatorFn:        rskethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(big.NewInt(7_500_000)), // legacy GasPrice = tip+2*baseFee; floor 7.5M wei
 			UseLegacyTx:                true,                 // RSK doesn't support EIP-1559 tx type
 			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
 			L1RPCRateLimit:             2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
@@ -1539,7 +1523,7 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 			TxSendTimeout:              0,
 			TxNotInMempoolTimeout:      3 * time.Minute,      // RSK mempool may be slow to reflect new txs
 			ReceiptQueryInterval:       5 * time.Second,      // poll receipts less aggressively
-			GasPriceEstimatorFn:        rskGasPriceEstimator, // RSK doesn't support eth_blobBaseFee
+			GasPriceEstimatorFn:        rskethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(big.NewInt(7_500_000)), // legacy GasPrice = tip+2*baseFee; floor 7.5M wei
 			UseLegacyTx:                true,                 // RSK doesn't support EIP-1559 tx type
 			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
 			L1RPCRateLimit:             2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes

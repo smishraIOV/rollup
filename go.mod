@@ -12,6 +12,7 @@ require (
 	github.com/ethereum/go-ethereum v1.16.3
 	github.com/urfave/cli/v2 v2.27.6
 	golang.org/x/crypto v0.37.0
+	gorsk v0.0.0
 )
 
 require (
@@ -225,7 +226,6 @@ require (
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
-	gorsk v0.0.0 // indirect
 	lukechampine.com/blake3 v1.3.0 // indirect
 )
 
