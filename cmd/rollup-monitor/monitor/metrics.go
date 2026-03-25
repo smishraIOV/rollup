@@ -301,6 +301,8 @@ type MetricsStore struct {
 	Withdrawals      *RingBuffer // Number of withdrawals per L2 block
 	SafeHeadLag      *RingBuffer // Blocks between unsafe and safe L2 head
 	BatcherPostCost  *RingBuffer // Cost of each batcher L1 post in RBTC
+	BatcherL1GasSpendWei *RingBuffer // gasUsed * effectiveGasPrice (wei), last batcher L1 tx
+	BatcherL1GasPriceWei  *RingBuffer // effective gas price (wei) for last batcher L1 tx
 	BatcherDataSize  *RingBuffer // Calldata size of each batcher L1 post in bytes
 	CompressionRatio      *RingBuffer // Compression ratio from batcher metrics (cumulative avg)
 	CompressionRatioDelta *RingBuffer // Per-channel delta compression ratio
@@ -311,6 +313,9 @@ type MetricsStore struct {
 	L2BlocksPerBatch *RingBuffer // L2 blocks in each completed batch channel
 	L2TxsPerBatch    *RingBuffer // L2 txs in each completed batch channel
 	L1TxsPerBatch    *RingBuffer // L1 txs used to post each completed batch channel
+
+	// --- Channel open duration (L1 blocks from first to last frame) ---
+	ChannelOpenL1Blocks *RingBuffer // L1 blocks a channel was open (lastL1 - firstL1)
 
 	// --- L2 to L1 throughput (computed when channel completes) ---
 	L2ToL1Throughput *RingBuffer // L2 txs per second reaching L1 finality
@@ -378,7 +383,9 @@ type MetricsStore struct {
 	sumDeposits         MetricSummary
 	sumWithdraw         MetricSummary
 	sumSafeHeadLag      MetricSummary
-	sumBatcherPostCost  MetricSummary
+	sumBatcherPostCost       MetricSummary
+	sumBatcherL1GasSpendWei  MetricSummary
+	sumBatcherL1GasPriceWei  MetricSummary
 	sumBatcherDataSize  MetricSummary
 	sumCompressionRatio  MetricSummary
 	sumTxPoolPending     MetricSummary
@@ -386,8 +393,9 @@ type MetricsStore struct {
 	sumL2BlocksPerBatch  MetricSummary
 	sumL2TxsPerBatch     MetricSummary
 	sumL1TxsPerBatch     MetricSummary
-	sumL2ToL1Throughput  MetricSummary
-	sumL2ToL1Latency     MetricSummary
+	sumChannelOpenL1Blocks MetricSummary
+	sumL2ToL1Throughput    MetricSummary
+	sumL2ToL1Latency       MetricSummary
 
 	// Current traffic context (set by TUI when traffic state changes)
 	trafficCtx string
@@ -467,6 +475,9 @@ type MetricsStore struct {
 	// collector can exclude them from user-tx metrics (TPS, cost, etc.).
 	fundingTxs map[common.Hash]struct{}
 
+	// Channel for notifying when a new L1 block is observed.
+	l1BlockCh chan struct{}
+
 	// Tracked tx send times for accurate L2-to-L1 latency measurement.
 	// Key is tx hash, value is the time the tx was sent to L2 mempool.
 	// Populated by traffic simulator, consumed by collector when channel completes.
@@ -492,17 +503,22 @@ func NewMetricsStore(historySize int) *MetricsStore {
 		Deposits:         NewRingBuffer(historySize),
 		Withdrawals:      NewRingBuffer(historySize),
 		SafeHeadLag:      NewRingBuffer(historySize),
-		BatcherPostCost:  NewRingBuffer(historySize),
+		BatcherPostCost:       NewRingBuffer(historySize),
+		BatcherL1GasSpendWei:  NewRingBuffer(historySize),
+		BatcherL1GasPriceWei:  NewRingBuffer(historySize),
 		BatcherDataSize:  NewRingBuffer(historySize),
 		CompressionRatio:      NewRingBuffer(historySize),
 		CompressionRatioDelta: NewRingBuffer(historySize),
 		TxPoolPending:         NewRingBuffer(historySize),
 		TxPoolQueued:     NewRingBuffer(historySize),
-		L2BlocksPerBatch: NewRingBuffer(historySize),
-		L2TxsPerBatch:    NewRingBuffer(historySize),
-		L1TxsPerBatch:    NewRingBuffer(historySize),
-		L2ToL1Throughput: NewRingBuffer(historySize),
-		L2ToL1Latency:    NewRingBuffer(historySize),
+		L2BlocksPerBatch:    NewRingBuffer(historySize),
+		L2TxsPerBatch:       NewRingBuffer(historySize),
+		L1TxsPerBatch:       NewRingBuffer(historySize),
+		ChannelOpenL1Blocks: NewRingBuffer(historySize),
+		L2ToL1Throughput:    NewRingBuffer(historySize),
+		L2ToL1Latency:       NewRingBuffer(historySize),
+
+		l1BlockCh: make(chan struct{}, 1),
 
 		// Prometheus-sourced ring buffers
 		DerivationErrors:       NewRingBuffer(historySize),
@@ -752,6 +768,14 @@ func (m *MetricsStore) IngestExperimentSample(t time.Time, values map[string]flo
 		m.BatcherPostCost.Add(TimeValue{Time: t, Value: v})
 		m.sumBatcherPostCost.record(v, t, ctx)
 	}
+	if v, ok := values["batcher_l1_gas_spend_wei"]; ok && v > 0 {
+		m.BatcherL1GasSpendWei.Add(TimeValue{Time: t, Value: v})
+		m.sumBatcherL1GasSpendWei.record(v, t, ctx)
+	}
+	if v, ok := values["batcher_l1_gas_price_wei"]; ok && v > 0 {
+		m.BatcherL1GasPriceWei.Add(TimeValue{Time: t, Value: v})
+		m.sumBatcherL1GasPriceWei.record(v, t, ctx)
+	}
 	if v, ok := values["batcher_data_size_bytes"]; ok && v > 0 {
 		m.BatcherDataSize.Add(TimeValue{Time: t, Value: v})
 		m.sumBatcherDataSize.record(v, t, ctx)
@@ -986,6 +1010,15 @@ func (m *MetricsStore) AddBatcherPostCost(t time.Time, costRBTC float64) {
 	m.TotalBatcherPosts++
 }
 
+// AddBatcherL1GasStats records execution gas spend (wei) and effective gas price (wei)
+// for a batcher inbox L1 transaction (excludes OP-stack L1 data fee).
+func (m *MetricsStore) AddBatcherL1GasStats(t time.Time, gasSpendWei, gasPriceWei float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.BatcherL1GasSpendWei, &m.sumBatcherL1GasSpendWei, "Batcher L1 Gas Spend Wei", t, gasSpendWei)
+	m.addAndTrack(m.BatcherL1GasPriceWei, &m.sumBatcherL1GasPriceWei, "Batcher L1 Gas Price Wei", t, gasPriceWei)
+}
+
 // AddBatcherBlock records that an L1 block contained at least one batcher tx.
 func (m *MetricsStore) AddBatcherBlock() {
 	m.mu.Lock()
@@ -1041,6 +1074,13 @@ func (m *MetricsStore) AddL2BlocksPerBatch(t time.Time, l2Blocks, l2Txs, l1Txs f
 	m.addAndTrack(m.L2BlocksPerBatch, &m.sumL2BlocksPerBatch, "L2 Blocks/Batch", t, l2Blocks)
 	m.addAndTrack(m.L2TxsPerBatch, &m.sumL2TxsPerBatch, "L2 Txs/Batch", t, l2Txs)
 	m.addAndTrack(m.L1TxsPerBatch, &m.sumL1TxsPerBatch, "L1 Txs/Batch", t, l1Txs)
+}
+
+// AddChannelOpenL1Blocks records how many L1 blocks a channel was open (lastL1 - firstL1).
+func (m *MetricsStore) AddChannelOpenL1Blocks(t time.Time, blocks float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.addAndTrack(m.ChannelOpenL1Blocks, &m.sumChannelOpenL1Blocks, "Ch Open L1 Blocks", t, blocks)
 }
 
 // AddL2ToL1Throughput records L2-to-L1 throughput metrics when a channel completes.
@@ -1280,15 +1320,27 @@ func (m *MetricsStore) SetBatcherStaleness(seconds float64, lastPost time.Time) 
 }
 
 // SetLatestBlocks updates the latest block numbers.
+// When the L1 block advances, a non-blocking signal is sent on L1BlockCh().
 func (m *MetricsStore) SetLatestBlocks(l1, l2 uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if l1 > 0 {
+	if l1 > 0 && l1 > m.LatestL1Block {
 		m.LatestL1Block = l1
+		// Notify L1 block observers (non-blocking).
+		select {
+		case m.l1BlockCh <- struct{}{}:
+		default:
+		}
 	}
 	if l2 > 0 {
 		m.LatestL2Block = l2
 	}
+}
+
+// L1BlockCh returns a channel that receives a signal whenever a new L1 block is observed.
+// The channel has a buffer of 1; signals may be coalesced if the consumer is slow.
+func (m *MetricsStore) L1BlockCh() <-chan struct{} {
+	return m.l1BlockCh
 }
 
 // SetStatus updates the collector status message (shown in status bar).
@@ -1571,7 +1623,9 @@ type Snapshot struct {
 	Deposits         []TimeValue
 	Withdrawals      []TimeValue
 	SafeHeadLag      []TimeValue
-	BatcherPostCost  []TimeValue
+	BatcherPostCost       []TimeValue
+	BatcherL1GasSpendWei  []TimeValue
+	BatcherL1GasPriceWei  []TimeValue
 	BatcherDataSize  []TimeValue
 	CompressionRatio      []TimeValue
 	CompressionRatioDelta []TimeValue
@@ -1582,6 +1636,9 @@ type Snapshot struct {
 	L2BlocksPerBatch []TimeValue
 	L2TxsPerBatch    []TimeValue
 	L1TxsPerBatch    []TimeValue
+
+	// Channel open duration (L1 blocks from first to last frame)
+	ChannelOpenL1Blocks []TimeValue
 
 	// L2 to L1 throughput (computed when channel completes)
 	L2ToL1Throughput []TimeValue
@@ -1627,7 +1684,9 @@ type Snapshot struct {
 	SumDeposits         SummarySnapshot
 	SumWithdraw         SummarySnapshot
 	SumSafeHeadLag      SummarySnapshot
-	SumBatcherPostCost  SummarySnapshot
+	SumBatcherPostCost       SummarySnapshot
+	SumBatcherL1GasSpendWei  SummarySnapshot
+	SumBatcherL1GasPriceWei  SummarySnapshot
 	SumBatcherDataSize  SummarySnapshot
 	SumCompressionRatio SummarySnapshot
 	SumTxPoolPending     SummarySnapshot
@@ -1635,8 +1694,9 @@ type Snapshot struct {
 	SumL2BlocksPerBatch  SummarySnapshot
 	SumL2TxsPerBatch     SummarySnapshot
 	SumL1TxsPerBatch     SummarySnapshot
-	SumL2ToL1Throughput  SummarySnapshot
-	SumL2ToL1Latency     SummarySnapshot
+	SumChannelOpenL1Blocks SummarySnapshot
+	SumL2ToL1Throughput    SummarySnapshot
+	SumL2ToL1Latency       SummarySnapshot
 
 	TotalDeposits        int64
 	TotalWithdrawals     int64
@@ -1739,6 +1799,8 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["withdrawals"] = lastVal(m.Withdrawals)
 	vals["safe_head_lag"] = lastVal(m.SafeHeadLag)
 	vals["batcher_post_cost_rbtc"] = lastVal(m.BatcherPostCost)
+	vals["batcher_l1_gas_spend_wei"] = lastVal(m.BatcherL1GasSpendWei)
+	vals["batcher_l1_gas_price_wei"] = lastVal(m.BatcherL1GasPriceWei)
 	vals["batcher_data_size_bytes"] = lastVal(m.BatcherDataSize)
 	vals["compression_ratio"] = lastVal(m.CompressionRatio)
 	vals["compression_ratio_delta"] = lastVal(m.CompressionRatioDelta)
@@ -1764,6 +1826,7 @@ func (m *MetricsStore) MetricValues() map[string]float64 {
 	vals["l2_blocks_per_batch"] = lastVal(m.L2BlocksPerBatch)
 	vals["l2_txs_per_batch"] = lastVal(m.L2TxsPerBatch)
 	vals["l1_txs_per_batch"] = lastVal(m.L1TxsPerBatch)
+	vals["channel_open_l1_blocks"] = lastVal(m.ChannelOpenL1Blocks)
 	vals["l2_to_l1_throughput"] = lastVal(m.L2ToL1Throughput)
 	vals["l2_to_l1_latency"] = lastVal(m.L2ToL1Latency)
 
@@ -1802,6 +1865,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		Withdrawals:                        m.Withdrawals.Entries(),
 		SafeHeadLag:                        m.SafeHeadLag.Entries(),
 		BatcherPostCost:                    m.BatcherPostCost.Entries(),
+		BatcherL1GasSpendWei:               m.BatcherL1GasSpendWei.Entries(),
+		BatcherL1GasPriceWei:               m.BatcherL1GasPriceWei.Entries(),
 		BatcherDataSize:                    m.BatcherDataSize.Entries(),
 		CompressionRatio:                   m.CompressionRatio.Entries(),
 		CompressionRatioDelta:              m.CompressionRatioDelta.Entries(),
@@ -1810,6 +1875,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		L2BlocksPerBatch:                   m.L2BlocksPerBatch.Entries(),
 		L2TxsPerBatch:                      m.L2TxsPerBatch.Entries(),
 		L1TxsPerBatch:                      m.L1TxsPerBatch.Entries(),
+		ChannelOpenL1Blocks:                m.ChannelOpenL1Blocks.Entries(),
 		L2ToL1Throughput:                   m.L2ToL1Throughput.Entries(),
 		L2ToL1Latency:                      m.L2ToL1Latency.Entries(),
 		DerivationErrors:                   m.DerivationErrors.Entries(),
@@ -1846,6 +1912,8 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		SumWithdraw:                        summarySnap(&m.sumWithdraw, false),
 		SumSafeHeadLag:                     summarySnap(&m.sumSafeHeadLag, false),
 		SumBatcherPostCost:                 summarySnap(&m.sumBatcherPostCost, true),
+		SumBatcherL1GasSpendWei:            summarySnap(&m.sumBatcherL1GasSpendWei, true),
+		SumBatcherL1GasPriceWei:          summarySnap(&m.sumBatcherL1GasPriceWei, true),
 		SumBatcherDataSize:                 summarySnap(&m.sumBatcherDataSize, true),
 		SumCompressionRatio:                summarySnap(&m.sumCompressionRatio, true),
 		SumTxPoolPending:                   summarySnap(&m.sumTxPoolPending, false),
@@ -1853,6 +1921,7 @@ func (m *MetricsStore) GetSnapshot() Snapshot {
 		SumL2BlocksPerBatch:                summarySnap(&m.sumL2BlocksPerBatch, false),
 		SumL2TxsPerBatch:                   summarySnap(&m.sumL2TxsPerBatch, false),
 		SumL1TxsPerBatch:                   summarySnap(&m.sumL1TxsPerBatch, false),
+		SumChannelOpenL1Blocks:             summarySnap(&m.sumChannelOpenL1Blocks, false),
 		SumL2ToL1Throughput:                summarySnap(&m.sumL2ToL1Throughput, false),
 		SumL2ToL1Latency:                   summarySnap(&m.sumL2ToL1Latency, false),
 		TotalDeposits:                      m.TotalDeposits,

@@ -603,7 +603,10 @@ func (c *Collector) processL1Block(blockNum uint64) {
 			if cost != nil {
 				costRBTC := weiToFloat(cost)
 				c.metrics.AddBatcherPostCost(blockTime, costRBTC)
-				c.metrics.AppendLog("[batcher] L1 post cost: %.8f RBTC, data: %.0f bytes", costRBTC, dataSize)
+				gp, gSpend := gasPriceAndSpendFromReceipt(tx, receipt)
+				c.metrics.AddBatcherL1GasStats(blockTime, bigIntWeiToFloat64(gSpend), bigIntWeiToFloat64(gp))
+				c.metrics.AppendLog("[batcher] L1 post cost: %.8f RBTC, data: %.0f bytes, gas: %.0f wei @ %.0f wei/gas",
+					costRBTC, dataSize, bigIntWeiToFloat64(gSpend), bigIntWeiToFloat64(gp))
 			}
 		}
 
@@ -1026,6 +1029,28 @@ func txCostFromReceipt(tx *types.Transaction, receipt *types.Receipt) *big.Int {
 	return cost
 }
 
+// gasPriceAndSpendFromReceipt returns effective gas price and execution gas cost
+// (gasUsed * effectiveGasPrice) in wei, excluding OP-stack L1 data fee.
+func gasPriceAndSpendFromReceipt(tx *types.Transaction, receipt *types.Receipt) (gasPrice *big.Int, gasSpend *big.Int) {
+	gasPrice = tx.GasPrice()
+	if gasPrice == nil {
+		gasPrice = big.NewInt(0)
+	}
+	if receipt != nil && receipt.EffectiveGasPrice != nil && receipt.EffectiveGasPrice.Sign() > 0 {
+		gasPrice = new(big.Int).Set(receipt.EffectiveGasPrice)
+	}
+	gasSpend = new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(receipt.GasUsed))
+	return gasPrice, gasSpend
+}
+
+func bigIntWeiToFloat64(w *big.Int) float64 {
+	if w == nil || w.Sign() == 0 {
+		return 0
+	}
+	f, _ := new(big.Float).SetInt(w).Float64()
+	return f
+}
+
 // ingestBatcherTx parses frames from a batcher calldata transaction and feeds
 // them into the channel assembler. When a channel becomes complete, it decodes
 // the batches to count L2 blocks and records the result.
@@ -1064,6 +1089,9 @@ func (c *Collector) ingestBatcherTx(data []byte, l1BlockNum uint64, blockTime ti
 		}
 
 		l2Blocks, l2Txs, earliestTS, latestTS, earliestSendTime := c.countBatchesAndTxsInChannel(pc.channel)
+		openL1Blocks := pc.lastL1 - pc.firstL1
+		c.metrics.AddChannelOpenL1Blocks(blockTime, float64(openL1Blocks))
+
 		if l2Blocks > 0 {
 			c.metrics.AddL2BlocksPerBatch(blockTime, float64(l2Blocks), float64(l2Txs), float64(pc.l1Txs))
 
@@ -1088,12 +1116,12 @@ func (c *Collector) ingestBatcherTx(data []byte, l1BlockNum uint64, blockTime ti
 				}
 			}
 
-			logMsg := fmt.Sprintf("[batch] channel complete: %d L2 blocks, %d L2 txs, %d L1 txs (L1 #%d..#%d, L2 ts %d..%d)",
-				l2Blocks, l2Txs, pc.l1Txs, pc.firstL1, pc.lastL1, earliestTS, latestTS)
+			logMsg := fmt.Sprintf("[batch] channel complete: %d L2 blocks, %d L2 txs, %d L1 txs, open %d L1 blocks (L1 #%d..#%d, L2 ts %d..%d)",
+				l2Blocks, l2Txs, pc.l1Txs, openL1Blocks, pc.firstL1, pc.lastL1, earliestTS, latestTS)
 			if !earliestSendTime.IsZero() {
 				logMsg += fmt.Sprintf(" [tracked: latency=%.1fs]", blockTime.Sub(earliestSendTime).Seconds())
 			}
-			c.metrics.AppendLog(logMsg)
+			c.metrics.AppendLog("%s", logMsg)
 		}
 		delete(c.pendingChannels, frame.ID)
 	}
