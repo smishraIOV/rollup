@@ -17,7 +17,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 | 9 | Batcher throttling unsupported | Medium | Fixed[^9] | `cmd/rollup-node/main.go` |
 | 10 | Miner recommit interval | Medium | Fixed[^10] | `cmd/rollup-node/main.go` |
 | 11 | eth_getBlockReceipts unsupported | Low | Fixed[^11] | `cmd/rollup-node/main.go` |
-| 12 | SuggestGasPrice interface change | Low | Fixed[^12] | `gorsk/ethclient/*.go` |
+| 12 | L1 gas estimation for pre-EIP-1559 / legacy txs | Low | Fixed[^12] | `gorsk/ethclient/estimator.go`, `op-service/txmgr/`, `cmd/rollup-node/main.go` |
 | 13 | RSK testnet block gas limit too low | Critical | Fixed[^13] | `cmd/deploy-rollup/config.go` |
 | 14 | OPCM atomic deployment too large | Critical | Fixed[^14] | `cmd/deploy-rollup/steps.go` |
 | 15 | OP Stack upgrades blocked at Ecotone | High | Known Limitation[^15] | `rollup.json` / `genesis.json` |
@@ -209,17 +209,23 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     }
     ```
 
-[^12]: **SuggestGasPrice Interface Change**
+[^12]: **L1 Gas Estimation for Pre-EIP-1559 / Legacy Transactions**
 
-    The `txmgr.ETHBackend` interface uses `SuggestGasTipCap` instead of `SuggestGasPrice`.
+    RSK has no EIP-1559: nodes do not support `eth_maxPriorityFeePerGas`, and block headers have no `baseFeePerGas`. The OP Stack `txmgr` was built for EIP-1559 L1s: `ETHBackend` exposes `SuggestGasTipCap` and `HeaderByNumber`, and the default estimator maps pre-EIP-1559 chains to `eth_gasPrice` by returning **tip = 0** and **baseFee = gasPrice**, so `gasFeeCap = tip + 2×baseFee` applies a **2× multiplier** over the RPC price. For **`UseLegacyTx`**, the legacy `gasPrice` equals that `gasFeeCap`, so the default path can **double** the network suggestion on RSK—undesirable when RSK’s gas price moves slowly.
 
-    **Root Cause:** The Optimism monorepo's `txmgr.ETHBackend` interface was updated for EIP-1559 compatibility. The `gorsk` code was using the old `SuggestGasPrice` method which no longer exists on the interface.
+    **Additional issue:** When the L1 backend is wrapped in `RateLimitedBackend`, the default estimator’s `eth_gasPrice` fallback only runs if the wrapper implements `SuggestGasPrice` and forwards it to the inner client; otherwise pre-EIP-1559 estimation fails after `SuggestGasTipCap` errors.
 
-    **Fix:** Update `gorsk/ethclient/estimator.go` and `gorsk/ethclient/txmgr.go` to use `SuggestGasTipCap`:
+    **Fix (layered):**
+
+    1. **`op-service/txmgr/estimator.go` — `DefaultGasPriceEstimatorFn`:** On pre-EIP-1559 headers (`BaseFee == nil`), if the backend implements optional `SuggestGasPrice` (`eth_gasPrice`), return `(tip=0, baseFee=gasPrice, blobBaseFee=nil)` so behavior matches the intended 2× headroom for fee-cap style math; documents nil/blob handling for chains without EIP-4844.
+
+    2. **`op-service/txmgr/ratelimit.go` — `RateLimitedBackend`:** Implements `SuggestGasPrice` and delegates to the inner backend so rate-limited L1 RPCs still support the pre-EIP-1559 fallback.
+
+    3. **`gorsk/ethclient/estimator.go` — `RSKGasPriceEstimatorFn` (used from `cmd/rollup-node/main.go`):** Prefer `SuggestGasPrice` / `eth_gasPrice` when available; otherwise fall back to `SuggestGasTipCap` (gorsk maps that to `eth_gasPrice`). Returns **tip = gasPrice**, **baseFee = 0**, **blobBaseFee = 0** so `gasFeeCap = gasPrice` and, with `UseLegacyTx`, **legacy `gasPrice` matches the node suggestion** (no 2× multiplier). Wrappers **`RSKGasPriceEstimatorFnWithMinimum`** and **`RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice`** enforce network or policy floors on the effective legacy price.
 
     ```go
-    // SuggestGasTipCap maps to eth_gasPrice for RSK clients
-    gasPrice, err := backend.SuggestGasTipCap(ctx)
+    // rollup-node wires GasPriceEstimatorFn to gorsk’s RSK-specific estimator, e.g.:
+    // GasPriceEstimatorFn: ethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(minWei)
     ```
 
 [^13]: **RSK Testnet Block Gas Limit Too Low**
@@ -324,7 +330,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 
 [^15]: **OP Stack Upgrades Blocked at Ecotone**
 
-    All post-Bedrock OP Stack upgrades (Regolith through Isthmus) are disabled by setting their activation timestamps to `math.MaxUint64` in `rollup.json` and `genesis.json`. The upgrades must be activated in strict order, and Ecotone — the fourth upgrade after Bedrock — is incompatible with RSK because it requires EIP-4844 (blob data) support on L1.
+    All post-Bedrock OP Stack upgrades (Regolith through Interop on the mainline schedule) are disabled by setting their activation timestamps to `math.MaxUint64` in `rollup.json` and `genesis.json`. The upgrades must be activated in strict order, and Ecotone — the fork after Delta — is incompatible with RSK because it requires EIP-4844 (blob data) support on L1.
 
     **Root Cause:** Ecotone changes the L1 fee model to use `BlobBaseFee` and `BlobBaseFeeScalar`, and switches the `L1Block` deposit transaction to `setL1BlockValuesEcotone()`. RSK has no `baseFeePerGas`, no `blobBaseFee`, no beacon chain, and no blob transaction support.
 
@@ -433,6 +439,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 ### optimism/op-service/txmgr/
 
 - `cli.go` - Adds `UseLegacyTx` flag for L1 chains without EIP-1559 (e.g. RSK)
+- `estimator.go` - `DefaultGasPriceEstimatorFn`: EIP-1559 path when header has `BaseFee`; pre-EIP-1559 fallback via optional `SuggestGasPrice` (`eth_gasPrice`); tolerant nil `BlobBaseFee` for non-4844 L1s
 - `ratelimit.go` - `RateLimitedBackend` implements `SuggestGasPrice` and delegates to the inner client so `DefaultGasPriceEstimatorFn` can fall back to `eth_gasPrice` on pre-EIP-1559 L1 when L1 RPC rate limiting is enabled
 - `txmgr.go` - Legacy (type 0) transaction creation when `UseLegacyTx` is true, used by op-batcher and op-proposer on RSK
 
@@ -475,7 +482,19 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 
 ### cmd/rollup-node/
 
-- `main.go` - ConfigPersistence fix, batcher integration, miner config, throttling disabled, `RPCKindBasic` for RSK, `L1TrustRPC`, `SkipSyncStartCheck`, RSK gas price estimator
+- `main.go` - ConfigPersistence fix, batcher integration, miner config, throttling disabled, `RPCKindBasic` for RSK, `L1TrustRPC`, `SkipSyncStartCheck`, wires `gorsk` `RSKGasPriceEstimatorFn` (with minimum legacy floor) for L1 `txmgr`
+
+### Repository root
+
+- `go.mod` - Direct `gorsk` require so `rollup-node` can import RSK gas estimators from `gorsk/ethclient`
+
+### cmd/drain-roles/ (NEW)
+
+- `main.go` - Role-draining utility with RSK testnet default L1 RPC and minimum gas price handling
+
+### cmd/forced-exit/ (NEW)
+
+- `main.go`, `l2node.go` - Forced-exit helper with RSK testnet default L1 RPC and legacy L1 transactor options
 
 ### cmd/bridge-test/ (NEW)
 
@@ -511,7 +530,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 
 - `ethclient/client.go` - RSK-compatible Ethereum client (`SuggestGasTipCap` maps to `eth_gasPrice`)
 - `ethclient/types.go` - RSK block header types
-- `ethclient/estimator.go` - RSK gas price estimator for `txmgr.ETHBackend`
+- `ethclient/estimator.go` - `RSKGasPriceEstimatorFn` uses `SuggestGasPrice` when available (`eth_gasPrice` on standard `ethclient`); tip/baseFee layout so legacy `UseLegacyTx` gas price matches RPC without 2× multiplier; minimum wrappers for network floors
 - `ethclient/txmgr.go` - RSK gas price estimator for deployer transactions
 - `rskblocks/` - RSK block, transaction, and receipt types; Unitrie root computation
 - `rsktrie/` - RSK Unitrie (binary trie) implementation
@@ -568,23 +587,27 @@ The rollup currently runs on **Bedrock only**. All post-Bedrock OP Stack upgrade
 ### Activation Order
 
 ```text
-Bedrock → Regolith → Canyon → Delta → Ecotone → Fjord → Granite → Holocene → Isthmus
+Bedrock → Regolith → Canyon → Delta → Ecotone → Fjord → Granite → Holocene → Isthmus → Jovian → Interop
 ```
 
 Each upgrade's timestamp must be ≤ the next upgrade's timestamp. You cannot skip an upgrade or activate a later one without all predecessors.
 
 ### Per-Upgrade Compatibility Assessment
 
-| Upgrade | Compatible? | Blocking Reason |
+**Convention:** For each row, **RSK** is judged as if **every earlier fork in the order above is already active** on the rollup. (So Canyon assumes Regolith; Delta assumes Regolith+Canyon; Ecotone assumes through Delta; and so on.)
+
+| Upgrade | Compatible? | RSK (prior forks assumed active) |
 | --- | --- | --- |
-| Regolith | Likely yes | L2-only derivation fixes (deposit gas accounting, skip empty seq windows). No new L1 requirements. |
-| Canyon | Likely yes | L2 execution changes (Shanghai EIPs on L2, EIP-1559 denominator change). Adds empty `Withdrawals` list to L2 blocks. No new L1 requirements. |
-| Delta | Likely yes | Enables span batches for more efficient L2 data packing. Batcher/derivation change only; no new L1 requirements. |
-| **Ecotone** | **No** | Changes L1 fee model to use **blob base fee** (`BlobBaseFee` from EIP-4844). The `L1Block.setL1BlockValuesEcotone()` deposit tx includes `BlobBaseFee` and `BlobBaseFeeScalar`. RSK has no EIP-4844 support and no blob base fee. Also enables blob DA for the batcher, which RSK cannot support. |
-| Fjord | No | Requires Ecotone. Adds brotli compression and RLP size limits. Would be compatible on its own merits but is blocked by Ecotone dependency. |
-| Granite | No | Requires Fjord. Reduces channel timeout, hardens derivation. Would be compatible on its own merits but is blocked by the Ecotone → Fjord chain. |
-| Holocene | No | Requires Granite. Adds strict batch ordering and configurable EIP-1559 params. Blocked by predecessor chain. |
-| Isthmus | No | Requires Holocene. Adds interop features and operator fee parameters. Blocked by predecessor chain. |
+| Regolith | Likely yes | Bedrock-only below. L2 derivation/deposit fixes only; no new L1 primitives beyond what the RSK port already handles. |
+| Canyon | Likely yes | With Regolith: L2 Shanghai-style rules, EIP-1559 denominator tweak, empty `Withdrawals` list on L2 blocks. Still no new L1 blob/1559 requirements; validate RSK `op-geth` against Canyon L2 header/state rules. |
+| Delta | Likely yes | With Regolith+Canyon: span-batch wire format + derivation; still calldata-style batch posting from L1’s point of view. No EIP-4844 on L1. |
+| **Ecotone** | **No** | With Regolith–Delta: switches L1 cost model and `L1Block` deposit to **Ecotone / EIP-4844** (`BlobBaseFee`, scalars, blob DA path). RSK L1 still lacks blob gas, blob txs, and meaningful `blobBaseFee`; fee accounting and `setL1BlockValuesEcotone()` do not match chain reality. |
+| Fjord | No (unreachable) | With through Ecotone: adds Brotli compression + RLP size limits. Nothing here is an extra RSK-L1 primitive vs Ecotone, but **this row is unreachable** on RSK because Ecotone cannot activate. |
+| Granite | No (unreachable) | With through Fjord: shorter channel timeout + derivation hardening. Same **unreachable** caveat (Ecotone gate). |
+| Holocene | No (unreachable) | With through Granite: strict batch ordering + configurable L2 EIP-1559 params. **Unreachable** via stock schedule on RSK. |
+| Isthmus | No (unreachable) | With through Holocene: operator fee, L2 header/state expectations (e.g. withdrawals root), interop-oriented pieces. **Unreachable** via stock schedule on RSK. |
+| Jovian | No (unreachable) | With through Isthmus: L2 execution/header alignment (e.g. `BlobGasUsed` / `extraData` / GasPriceOracle Jovian path). Assumes the full post-Ecotone L2 stack. **Unreachable** via stock schedule on RSK. |
+| Interop | No (unreachable) | With through Jovian: Superchain interop (cross-chain messaging, interop portal contracts). **Unreachable** via stock schedule on RSK. |
 
 ### Key Blocker: Ecotone (EIP-4844 / Blob Data)
 

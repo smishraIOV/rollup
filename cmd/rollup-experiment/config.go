@@ -301,8 +301,14 @@ type SimulationConfig struct {
 
 // SimpleTxTOML defines simple transaction traffic parameters.
 // Both rate and value support the full curve syntax (constant, array, random, jitter).
+//
+// RateRuns, when non-empty, triggers one experiment run per value (multiplied by
+// the batcher/chain sweep). Each run uses a constant simple_tx rate equal to that
+// value. Incompatible with adaptive, random, jitter, or multi-point rate curves;
+// use rate = 0 or omit rate when RateRuns is set.
 type SimpleTxTOML struct {
 	Rate         CurveValue `toml:"rate"`
+	RateRuns     []float64  `toml:"rate_runs"`
 	Value        CurveValue `toml:"value"`
 	CalldataSize int        `toml:"calldata_size"`
 }
@@ -641,6 +647,14 @@ type BatcherRunConfig struct {
 	BlockTime uint64
 }
 
+// ExperimentRun pairs batcher/chain knobs with an optional per-run simple_tx rate.
+// When SimpleTxRate is nil, the resolved simulation TxRate curve is used.
+// When non-nil, that run uses a constant simple tx rate of *SimpleTxRate tx/s.
+type ExperimentRun struct {
+	Batcher      BatcherRunConfig
+	SimpleTxRate *float64
+}
+
 // ExpandSweep computes the cartesian product of all batcher and chain sweep
 // values, producing one BatcherRunConfig per experiment run. Runs are sorted
 // with block_time as the outermost dimension to minimise rollup-node restarts.
@@ -690,6 +704,27 @@ func ExpandSweep(b BatcherKnobs, c ChainKnobs) []BatcherRunConfig {
 		}
 	}
 	return runs
+}
+
+// ExpandExperimentRuns combines the batcher/chain sweep with optional simple_tx
+// rate_runs. When rateRuns is empty, returns one ExperimentRun per batcher config
+// (SimpleTxRate nil). When rateRuns is non-empty, returns the cartesian product
+// batchers × rateRuns with each SimpleTxRate set to the corresponding value.
+func ExpandExperimentRuns(batchers []BatcherRunConfig, rateRuns []float64) []ExperimentRun {
+	if len(rateRuns) == 0 {
+		out := make([]ExperimentRun, len(batchers))
+		for i, b := range batchers {
+			out[i] = ExperimentRun{Batcher: b, SimpleTxRate: nil}
+		}
+		return out
+	}
+	out := make([]ExperimentRun, 0, len(batchers)*len(rateRuns))
+	for _, b := range batchers {
+		for i := range rateRuns {
+			out = append(out, ExperimentRun{Batcher: b, SimpleTxRate: &rateRuns[i]})
+		}
+	}
+	return out
 }
 
 // ExpandBatcherSweep is a backward-compatible wrapper that expands only batcher
@@ -899,6 +934,17 @@ type ResolvedSimConfig struct {
 	ERC20ContractL2    string
 }
 
+// WithSimpleTxRate returns a shallow copy of the config with a constant simple_tx
+// rate and adaptive rate mode disabled. Used for rate_runs experiment expansion.
+func (s *ResolvedSimConfig) WithSimpleTxRate(rate float64) *ResolvedSimConfig {
+	out := *s
+	out.TxRate = NewConstantCurve(rate)
+	out.TxRateAdaptive = false
+	out.TxRateTargetPending = 0
+	out.TxRateMaxRate = 0
+	return &out
+}
+
 // ResolveSimulation parses the simulation config into resolved form.
 func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 	rawSpecs := sim.Length.Raw
@@ -940,6 +986,33 @@ func ResolveSimulation(sim SimulationConfig) (*ResolvedSimConfig, error) {
 		if txRateMaxRate <= 0 {
 			txRateMaxRate = adaptiveDefaultMaxRate
 		}
+	}
+
+	if len(sim.SimpleTx.RateRuns) > 0 {
+		if sim.SimpleTx.Rate.IsAdaptive() {
+			return nil, fmt.Errorf(`simulation.simple_tx: "rate_runs" cannot be used with adaptive rate ("max" / adaptive = true)`)
+		}
+		if sim.SimpleTx.Rate.Random {
+			return nil, fmt.Errorf(`simulation.simple_tx: "rate_runs" cannot be used with random rate`)
+		}
+		if sim.SimpleTx.Rate.Jitter > 0 {
+			return nil, fmt.Errorf(`simulation.simple_tx: "rate_runs" cannot be used with jitter`)
+		}
+		if len(sim.SimpleTx.Rate.Values) > 1 {
+			return nil, fmt.Errorf(`simulation.simple_tx: "rate_runs" cannot be combined with a multi-point rate array`)
+		}
+		if len(sim.SimpleTx.Rate.Values) == 1 && sim.SimpleTx.Rate.Values[0] != 0 {
+			return nil, fmt.Errorf(`simulation.simple_tx: when "rate_runs" is set, leave "rate" unset or 0 (got %g); use only rate_runs for per-run rates`, sim.SimpleTx.Rate.Values[0])
+		}
+		for _, r := range sim.SimpleTx.RateRuns {
+			if r < 0 {
+				return nil, fmt.Errorf(`simulation.simple_tx: rate_runs values must be >= 0, got %g`, r)
+			}
+		}
+		txRate = NewConstantCurve(sim.SimpleTx.RateRuns[0])
+		txRateAdaptive = false
+		txRateTargetPending = 0
+		txRateMaxRate = 0
 	}
 
 	erc20TxRate := sim.ERC20Tx.Rate.ToCurve()

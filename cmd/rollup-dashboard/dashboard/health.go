@@ -337,7 +337,7 @@ func (hc *HealthCollector) pollBatcherMetrics() {
 		hc.health.s.BatcherUp = true
 	}
 
-	if v, ok := result.get("pending_blocks_count"); ok {
+	if v, ok := result.batcherPendingBlocksCount(); ok {
 		hc.health.s.BatcherPendingBlocks = v
 	}
 	if v, ok := result.get("pending_blocks_bytes_current"); ok {

@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/big"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -305,6 +306,8 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 	var latestWithdrawRBTCRate, latestWithdrawRBTCValue float64
 	var latestWithdrawERC20Rate, latestWithdrawERC20Value float64
 
+	var combinedWriter *csv.Writer
+
 	// emitSample builds an ExperimentSample from the latest state and writes it to CSV.
 	emitSample := func(mv map[string]float64) {
 		elapsed := time.Since(startTime)
@@ -372,10 +375,18 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 		}
 		sample.FromMetricValues(mv)
 
-		if err := csvWriter.Write(sample.ToCSVRow()); err != nil {
+		row := sample.ToCSVRow()
+		if err := csvWriter.Write(row); err != nil {
 			r.logger.Error("Failed to write CSV row", "err", err)
 		}
 		csvWriter.Flush()
+		if combinedWriter != nil {
+			if err := combinedWriter.Write(row); err != nil {
+				r.logger.Error("Failed to append combined.csv row", "err", err)
+			} else {
+				combinedWriter.Flush()
+			}
+		}
 		rowCount++
 
 		// Send sample to live analysis TUI if active.
@@ -399,6 +410,24 @@ func (r *Runner) Run(ctx context.Context) (*RunResult, error) {
 			}
 			r.logger.Info("Experiment progress", logArgs...)
 		}
+	}
+
+	combinedPath := filepath.Join(r.outputDir, "combined.csv")
+	combinedFile, needCombinedHeader, errCombined := openCombinedCSVForIncrementalAppend(combinedPath)
+	if errCombined != nil {
+		r.logger.Warn("combined.csv incremental append disabled", "path", combinedPath, "err", errCombined)
+	} else {
+		combinedWriter = csv.NewWriter(combinedFile)
+		if needCombinedHeader {
+			if err := combinedWriter.Write(ExperimentSampleCSVHeader()); err != nil {
+				r.logger.Warn("combined.csv header write failed", "err", err)
+			}
+			combinedWriter.Flush()
+		}
+		defer func() {
+			combinedWriter.Flush()
+			combinedFile.Close()
+		}()
 	}
 
 	// L1 block notification channel (nil if not in L1 block sample mode).

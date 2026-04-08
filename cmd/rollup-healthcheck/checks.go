@@ -664,7 +664,7 @@ func checkBatcherPipeline(ctx context.Context, cfg *HealthConfig) CheckResult {
 
 	channelTimeouts, _ := result.GetLabeled("channel_total", "stage", "timed_out")
 	txFailed, _ := result.GetLabeled("batcher_tx_total", "stage", "failed")
-	pendingBlocks, _ := result.Get("pending_blocks_count")
+	pendingBlocks, _ := result.BatcherPendingBlocksCount()
 
 	msg := fmt.Sprintf("channel_timeouts=%.0f, tx_failed=%.0f, pending_blocks=%.0f", channelTimeouts, txFailed, pendingBlocks)
 

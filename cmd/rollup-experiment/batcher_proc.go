@@ -29,16 +29,16 @@ const (
 // stops it via the admin RPC before starting the standalone subprocess,
 // and restarts it when the experiment is done.
 type BatcherProcess struct {
-	mu       sync.Mutex
-	cmd      *exec.Cmd
-	cancel   context.CancelFunc
-	done     chan struct{} // closed when the subprocess exits
-	tmpTOML  string       // path to the temp TOML config file
-	running  bool
-	logger   *slog.Logger
-	binPath  string   // path to the batcher binary
-	logDir   string   // when non-empty, subprocess output is written here instead of stdout
-	logFile  *os.File // open log file for the current run
+	mu      sync.Mutex
+	cmd     *exec.Cmd
+	cancel  context.CancelFunc
+	done    chan struct{} // closed when the subprocess exits
+	tmpTOML string        // path to the temp TOML config file
+	running bool
+	logger  *slog.Logger
+	binPath string   // path to the batcher binary
+	logDir  string   // when non-empty, subprocess output is written here instead of stdout
+	logFile *os.File // open log file for the current run
 
 	metricsURL      string // batcher Prometheus metrics URL (parsed for --metrics.addr/port)
 	embeddedRPCURL  string // admin RPC URL for the embedded batcher inside rollup-node
@@ -158,21 +158,28 @@ upper_threshold = 0
 	// Parse metrics addr/port from the configured URL.
 	metricsAddr, metricsPort := parseMetricsHostPort(bp.metricsURL)
 
-	// Build command args using the standalone batcher's flag names.
+	// Build command args using upstream op-batcher flag names.
 	args := []string{
-		"--l1-rpc", target.L1RPC,
-		"--l2-rpc", target.L2RPC,
+		"--l1-eth-rpc", target.L1RPC,
+		"--l2-eth-rpc", target.L2RPC,
 		"--rollup-rpc", target.NodeRPC,
 		"--private-key", privateKey,
-		"--max-l1-tx-size", fmt.Sprintf("%d", run.MaxL1TxSize),
+		"--max-l1-tx-size-bytes", fmt.Sprintf("%d", run.MaxL1TxSize),
 		"--max-channel-duration", fmt.Sprintf("%d", run.MaxChannelDuration),
+		"--max-blocks-per-span-batch", fmt.Sprintf("%d", run.MaxBlocksPerSpanBatch),
+		"--max-pending-tx", fmt.Sprintf("%d", run.MaxPendingTx),
+		"--batch-type", fmt.Sprintf("%d", run.BatchType),
+		"--compression-algo", run.CompressionAlgo,
 		"--sub-safety-margin", fmt.Sprintf("%d", run.SubSafetyMargin),
-		"--rpc-addr", "127.0.0.1",
-		"--rpc-port", standaloneBatcherPort,
-		"--rpc-enable-admin",
-		"--metrics-enabled",
-		"--metrics-addr", metricsAddr,
-		"--metrics-port", metricsPort,
+		"--data-availability-type", "calldata",
+		"--rpc.addr", "127.0.0.1",
+		"--rpc.port", standaloneBatcherPort,
+		"--rpc.enable-admin",
+		"--metrics.enabled",
+		"--metrics.addr", metricsAddr,
+		"--metrics.port", metricsPort,
+		"--throttle.unsafe-da-bytes-lower-threshold", "0",
+		"--txmgr.use-legacy-tx",
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

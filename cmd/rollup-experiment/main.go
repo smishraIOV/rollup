@@ -25,6 +25,7 @@ The experiment is configured via a TOML file that defines:
   - target: the running L2 endpoints to connect to
   - simulation: dynamic traffic parameters (rates, accounts, bridge ops)
   - batcher: knobs to sweep across runs (array values = multiple runs)
+  - simulation.simple_tx rate_runs: optional list of tx/s rates, one experiment run per value (× batcher sweep)
   - measurements: which metrics to collect`,
 		Flags: []cli.Flag{
 			&cli.StringFlag{
@@ -66,6 +67,11 @@ The experiment is configured via a TOML file that defines:
 				Value:   "info",
 				EnvVars: []string{"LOG_LEVEL"},
 			},
+			&cli.StringFlag{
+				Name:    "log-file",
+				Usage:   "Write logs to this file instead of stdout",
+				EnvVars: []string{"EXPERIMENT_LOG_FILE"},
+			},
 			&cli.BoolFlag{
 				Name:  "live",
 				Usage: "Show real-time analysis TUI while the experiment runs",
@@ -96,6 +102,11 @@ The experiment is configured via a TOML file that defines:
 						Value:   "info",
 						EnvVars: []string{"LOG_LEVEL"},
 					},
+					&cli.StringFlag{
+						Name:    "log-file",
+						Usage:   "Write logs to this file instead of stdout",
+						EnvVars: []string{"EXPERIMENT_LOG_FILE"},
+					},
 				},
 				Action: runDrain,
 			},
@@ -117,6 +128,39 @@ The experiment is configured via a TOML file that defines:
 					},
 				},
 				Action: runRemoveRuns,
+			},
+			{
+				Name:  "verify-posts",
+				Usage: "Confirm the number of batcher posts on L1 for each experiment run",
+				Flags: []cli.Flag{
+					&cli.StringFlag{
+						Name:     "dir",
+						Aliases:  []string{"d"},
+						Usage:    "Experiment output directory containing CSV files",
+						Required: true,
+					},
+					&cli.StringFlag{
+						Name:     "workdir",
+						Aliases:  []string{"w"},
+						Usage:    "Rollup workdir containing rollup.json",
+						Required: true,
+					},
+					&cli.StringFlag{
+						Name:     "l1-rpc",
+						Usage:    "L1 RPC endpoint",
+						Required: true,
+					},
+					&cli.IntFlag{
+						Name:  "run",
+						Usage: "Verify only this run ID (default: all runs)",
+					},
+					&cli.StringFlag{
+						Name:  "log-level",
+						Usage: "Log level: debug, info, warn, error",
+						Value: "info",
+					},
+				},
+				Action: runVerifyPosts,
 			},
 		},
 	}
@@ -153,13 +197,24 @@ func runExperiment(cliCtx *cli.Context) error {
 
 	// In live mode, route logs to the TUI action log panel instead of
 	// stdout/stderr to avoid display corruption on the altscreen.
+	// Determine log output destination.
+	logOutput := os.Stdout
+	if logFile := cliCtx.String("log-file"); logFile != "" {
+		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return fmt.Errorf("open log file: %w", err)
+		}
+		defer f.Close()
+		logOutput = f
+	}
+
 	var actionLog *experimentLog
 	var logger *slog.Logger
 	if cliCtx.Bool("live") {
 		actionLog = newExperimentLog(liveCfg.LogBufferSize)
 		logger = slog.New(newTUILogHandler(actionLog, logLevel))
 	} else {
-		logger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+		logger = slog.New(slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: logLevel}))
 	}
 	logger.Info("Loaded experiment config", "path", configPath)
 
@@ -233,6 +288,15 @@ func runExperiment(cliCtx *cli.Context) error {
 
 	if len(batcherRuns) == 0 {
 		return fmt.Errorf("no valid batcher configurations remain after validation; check rollup.json fork schedule")
+	}
+
+	experimentRuns := ExpandExperimentRuns(batcherRuns, cfg.Simulation.SimpleTx.RateRuns)
+	logger.Info("Experiment runs",
+		"count", len(experimentRuns),
+		"simple_tx_rate_runs", len(cfg.Simulation.SimpleTx.RateRuns),
+	)
+	if len(cfg.Simulation.SimpleTx.RateRuns) > 0 {
+		logger.Info("Per-run simple_tx rates", "rate_runs", cfg.Simulation.SimpleTx.RateRuns)
 	}
 
 	// Prepare output directory
@@ -329,7 +393,6 @@ func runExperiment(cliCtx *cli.Context) error {
 
 	// Setup gas limit changer for gas_limit sweep
 	var gasChanger *GasLimitChanger
-	var currentGasLimit uint64
 	if hasGasLimitSweep {
 		gc, err := NewGasLimitChanger(logger, cfg.Target, rollupNodeConfig)
 		if err != nil {
@@ -337,12 +400,10 @@ func runExperiment(cliCtx *cli.Context) error {
 		}
 		gasChanger = gc
 
-		current, err := gc.CurrentGasLimit(context.Background(), cfg.Target.L2RPC)
-		if err != nil {
-			logger.Warn("Could not query current L2 gas limit; will set unconditionally on first run", "err", err)
+		if cur, err := gc.CurrentGasLimit(context.Background(), cfg.Target.L2RPC); err != nil {
+			logger.Warn("Could not query L2 head gas limit at startup", "err", err)
 		} else {
-			currentGasLimit = current
-			logger.Info("Gas limit changer initialized", "current_gas_limit", currentGasLimit)
+			logger.Info("Gas limit changer initialized", "l2_head_gas_limit", cur)
 		}
 	}
 
@@ -394,10 +455,10 @@ func runExperiment(cliCtx *cli.Context) error {
 	// Run experiments
 	var results []*RunResult
 	var lastBlockTime uint64
-	lastGasLimit := currentGasLimit
 	var sequencerPausedHash string // Track if sequencer is paused between runs
 	cleanStart := true             // First run is clean (fresh batcher start)
-	for i, batcherCfg := range batcherRuns {
+	for i, er := range experimentRuns {
+		batcherCfg := er.Batcher
 		// Determine run ID based on strategy
 		var runID int
 		if runStrategy == "min" {
@@ -405,10 +466,14 @@ func runExperiment(cliCtx *cli.Context) error {
 		} else {
 			runID = existingMaxRunID + i + 1
 		}
-		logger.Info("=== Starting experiment run ===",
+		logArgs := []any{
 			"run", runID,
-			"total_runs", len(batcherRuns),
-		)
+			"total_runs", len(experimentRuns),
+		}
+		if er.SimpleTxRate != nil {
+			logArgs = append(logArgs, "simple_tx_rate", *er.SimpleTxRate)
+		}
+		logger.Info("=== Starting experiment run ===", logArgs...)
 
 		// Handle block_time change (requires rollup-node restart)
 		if nodeProc != nil && batcherCfg.BlockTime > 0 && batcherCfg.BlockTime != lastBlockTime {
@@ -428,16 +493,22 @@ func runExperiment(cliCtx *cli.Context) error {
 			lastBlockTime = batcherCfg.BlockTime
 		}
 
-		// Handle gas_limit change (runtime via SystemConfig)
-		if gasChanger != nil && batcherCfg.GasLimit > 0 && batcherCfg.GasLimit != lastGasLimit {
-			logger.Info("Gas limit changed, calling SystemConfig.setGasLimit",
-				"old", lastGasLimit,
-				"new", batcherCfg.GasLimit,
-			)
-			if err := gasChanger.SetGasLimit(ctx, batcherCfg.GasLimit); err != nil {
-				return fmt.Errorf("set gas limit to %d for run %d: %w", batcherCfg.GasLimit, runID, err)
+		// Align L2 gas limit with experiment target (L1 SystemConfig + wait for L2 head)
+		if gasChanger != nil && batcherCfg.GasLimit > 0 {
+			rec, err := gasChanger.EnsureGasLimit(ctx, cfg.Target.L2RPC, batcherCfg.GasLimit)
+			if rec != nil {
+				rec.RunID = runID
+				if err != nil {
+					rec.Error = err.Error()
+				}
+				vpath := filepath.Join(outputDir, "gas_limit_verification.jsonl")
+				if aerr := AppendGasLimitVerificationRecord(vpath, rec); aerr != nil {
+					logger.Warn("Failed to append gas limit verification record", "path", vpath, "err", aerr)
+				}
 			}
-			lastGasLimit = batcherCfg.GasLimit
+			if err != nil {
+				return fmt.Errorf("ensure gas limit %d for run %d: %w", batcherCfg.GasLimit, runID, err)
+			}
 		}
 
 		// Wait for run start conditions (external batcher case: batcher keeps running)
@@ -467,7 +538,11 @@ func runExperiment(cliCtx *cli.Context) error {
 		}
 
 		// Create and run the experiment
-		runner := NewRunner(runID, logger, cfg.Target, simCfg, batcherCfg, outputDir, cleanStart)
+		simForRun := simCfg
+		if er.SimpleTxRate != nil {
+			simForRun = simCfg.WithSimpleTxRate(*er.SimpleTxRate)
+		}
+		runner := NewRunner(runID, logger, cfg.Target, simForRun, batcherCfg, outputDir, cleanStart)
 		if sampleCh != nil {
 			runner.sampleCh = sampleCh
 		}
@@ -491,7 +566,7 @@ func runExperiment(cliCtx *cli.Context) error {
 
 		// Between runs: pause sequencer, fully drain batcher, stop batcher
 		// This ensures Prometheus counters reset and no data carries over
-		if batcherCtrl != nil && i < len(batcherRuns)-1 {
+		if batcherCtrl != nil && i < len(experimentRuns)-1 {
 			// Pause sequencer to prevent new blocks during drain
 			sequencerPaused := false
 			if cfg.Target.NodeRPC != "" {
@@ -531,7 +606,7 @@ func runExperiment(cliCtx *cli.Context) error {
 			if err := batcherCtrl.Stop(); err != nil {
 				logger.Warn("Error stopping batcher", "err", err)
 			}
-			if i < len(batcherRuns)-1 {
+			if i < len(experimentRuns)-1 {
 				logger.Info("Cooling down between runs...", "cooldown", "5s")
 				select {
 				case <-ctx.Done():
@@ -647,7 +722,16 @@ func runDrain(cliCtx *cli.Context) error {
 	case "error":
 		logLevel = slog.LevelError
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
+	logOutput := os.Stdout
+	if logFile := cliCtx.String("log-file"); logFile != "" {
+		f, err := os.OpenFile(logFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+		if err != nil {
+			return fmt.Errorf("open log file: %w", err)
+		}
+		defer f.Close()
+		logOutput = f
+	}
+	logger := slog.New(slog.NewTextHandler(logOutput, &slog.HandlerOptions{Level: logLevel}))
 
 	configPath := cliCtx.String("config")
 	cfg, err := LoadExperimentConfig(configPath)

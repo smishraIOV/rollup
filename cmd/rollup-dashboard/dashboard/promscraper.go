@@ -47,6 +47,18 @@ func (r *promResult) getLabeled(suffix string, labelPairs ...string) (float64, b
 	return 0, false
 }
 
+// batcherPendingBlocksCount returns op-batcher's live pending_blocks_count{stage="added"}
+// value, with the same fallback semantics as monitor.PromScrapeResult.BatcherPendingBlocksCount.
+func (r *promResult) batcherPendingBlocksCount() (float64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if v, ok := r.getLabeled("pending_blocks_count", "stage", "added"); ok {
+		return v, true
+	}
+	return r.get("pending_blocks_count")
+}
+
 func scrapePrometheus(ctx context.Context, url string) (*promResult, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

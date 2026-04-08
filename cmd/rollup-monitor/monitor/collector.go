@@ -884,7 +884,7 @@ func (c *Collector) pollBatcherMetrics() {
 	}
 
 	// Pipeline metrics
-	pendingBlocks, _ := result.Get("pending_blocks_count")
+	pendingBlocks, _ := result.BatcherPendingBlocksCount()
 	pendingBytes, _ := result.Get("pending_blocks_bytes_current")
 	channelTimeouts, _ := result.GetLabeled("channel_total", "stage", "timed_out")
 	txFailed, _ := result.GetLabeled("batcher_tx_total", "stage", "failed")

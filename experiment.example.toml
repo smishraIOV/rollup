@@ -6,8 +6,9 @@
 #
 # The experiment tool:
 #   1. Expands batcher array values into N runs (cartesian product)
-#   2. For each run: starts batcher, drives traffic with dynamic curves, collects metrics
-#   3. Generates enriched CSV + markdown report
+#   2. Optionally expands simulation.simple_tx rate_runs (one run per rate × batcher sweep)
+#   3. For each run: starts batcher, drives traffic with dynamic curves, collects metrics
+#   4. Generates enriched CSV + markdown report
 #
 # === Value types for simulation knobs ===
 #
@@ -36,6 +37,10 @@
 #
 # For batcher knobs, arrays mean "sweep": one experiment run per value
 # (or per combination when multiple batcher knobs are arrays).
+#
+# For simple_tx, rate_runs = [a, b, c] means three separate experiment runs
+# (per batcher combo), each at a constant tx/s rate. Omit rate or set rate = 0;
+# do not combine rate_runs with adaptive/random/jitter or multi-point rate arrays.
 
 # ==============================================================================
 # Target: the running L2 infrastructure to connect to
@@ -196,8 +201,17 @@ drain_on_exit = true
 #   Disabled:
 #     rate = 0
 #
+#   Separate runs at different constant rates (not a within-run curve):
+#     rate = 0   # or omit
+#     rate_runs = [10.0, 50.0, 100.0]
+#     # → one experiment run per value, multiplied by the batcher sweep.
+#
 # Default: 0 (disabled)
 rate = 1.0
+
+# Optional: list of simple_tx rates (tx/s), one experiment run per entry.
+# Leave unset when using a normal rate curve. See above.
+# rate_runs = [10.0, 25.0, 50.0]
 
 # Value per transaction in RBTC.
 # 0 sends zero-value self-transfers (cheapest, 21000 gas).

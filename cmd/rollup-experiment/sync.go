@@ -147,14 +147,15 @@ func formatThreshold(value int, disabled bool) string {
 	return fmt.Sprintf("<=%d", value)
 }
 
-// getBatcherPendingBlocks fetches pending_blocks_count from batcher Prometheus metrics.
+// getBatcherPendingBlocks fetches live pending block count from batcher Prometheus metrics
+// (pending_blocks_count{stage="added"}, with fallback for unlabeled exporters).
 func getBatcherPendingBlocks(ctx context.Context, metricsURL string) (int, error) {
 	result, err := monitor.ScrapePrometheus(ctx, metricsURL)
 	if err != nil {
 		return 0, fmt.Errorf("scrape batcher metrics: %w", err)
 	}
 
-	pendingBlocks, ok := result.Get("pending_blocks_count")
+	pendingBlocks, ok := result.BatcherPendingBlocksCount()
 	if !ok {
 		return 0, fmt.Errorf("pending_blocks_count metric not found")
 	}
@@ -170,7 +171,7 @@ func getBatcherDrainMetrics(ctx context.Context, metricsURL string) (pendingBloc
 		return 0, 0, 0, fmt.Errorf("scrape batcher metrics: %w", err)
 	}
 
-	pb, _ := result.Get("pending_blocks_count")
+	pb, _ := result.BatcherPendingBlocksCount()
 	pby, _ := result.Get("pending_blocks_bytes_current")
 	ba, _ := result.Get("blocks_added_count")
 

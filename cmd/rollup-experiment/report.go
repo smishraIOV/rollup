@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/csv"
+	"encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -81,6 +82,10 @@ func GenerateReport(results []*RunResult, outputPath string) error {
 			r.BatcherCfg.MaxL1TxSize, r.BatcherCfg.MaxChannelDuration,
 			r.BatcherCfg.MaxBlocksPerSpanBatch, r.BatcherCfg.MaxPendingTx,
 			r.BatcherCfg.GasLimit, r.BatcherCfg.BlockTime)
+		jsonlPath := filepath.Join(filepath.Dir(outputPath), "gas_limit_verification.jsonl")
+		if summary, ok := formatGasLimitVerificationSummary(jsonlPath, r.RunID); ok {
+			fmt.Fprintf(w, "%s\n\n", summary)
+		}
 		fmt.Fprintf(w, "**Duration:** %s | **Data Points:** %d | **CSV:** `%s`\n\n",
 			r.Duration.Round(time.Second), r.RowCount, r.CSVPath)
 
@@ -149,6 +154,59 @@ func writeCompRow(w *bufio.Writer, label string, results []*RunResult, fn func(*
 		fmt.Fprintf(w, " %s |", fn(r))
 	}
 	fmt.Fprintf(w, "\n")
+}
+
+// formatGasLimitVerificationSummary returns the last JSONL record for runID, if any.
+func formatGasLimitVerificationSummary(jsonlPath string, runID int) (string, bool) {
+	f, err := os.Open(jsonlPath)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	// Default max token size may truncate long lines; raise for safety.
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	var last *GasLimitRunRecord
+	for scanner.Scan() {
+		var rec GasLimitRunRecord
+		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
+			continue
+		}
+		if rec.RunID == runID {
+			r := rec
+			last = &r
+		}
+	}
+	if last == nil {
+		return "", false
+	}
+
+	tx := "none"
+	if last.SetGasLimitTxHash != "" {
+		tx = last.SetGasLimitTxHash
+	}
+	l1After := "n/a"
+	if last.TxSubmitted {
+		l1After = fmt.Sprintf("%d", last.L1GasLimitAfter)
+	}
+	s := fmt.Sprintf("**Gas limit verification:** target=%d, l1_before=%d, l2_before=%d, tx_submitted=%v, set_gas_limit_tx=%s, l1_after=%s, l2_after=%d, l2_block_when_matched=%d, wait=%s",
+		last.TargetGasLimit,
+		last.L1GasLimitBefore,
+		last.L2GasLimitBefore,
+		last.TxSubmitted,
+		tx,
+		l1After,
+		last.L2GasLimitAfter,
+		last.L2BlockWhenMatched,
+		last.WaitDuration,
+	)
+	if last.Error != "" {
+		s += fmt.Sprintf(", error=%q", last.Error)
+	}
+	s += fmt.Sprintf(" (recorded_at=%s)", last.RecordedAt)
+	return s, true
 }
 
 // metricStat holds aggregated statistics for one metric column from a CSV.
@@ -321,6 +379,22 @@ func CombineCSVs(results []*RunResult, outputPath string) error {
 	}
 
 	return nil
+}
+
+// openCombinedCSVForIncrementalAppend opens combined.csv for append. If the file
+// is missing or empty, needHeader is true so the caller should write the CSV
+// header once before appending data rows.
+func openCombinedCSVForIncrementalAppend(path string) (*os.File, bool, error) {
+	info, err := os.Stat(path)
+	needHeader := os.IsNotExist(err) || (err == nil && info.Size() == 0)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, false, err
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return nil, false, err
+	}
+	return f, needHeader, nil
 }
 
 // RunResultFromCSV reconstructs a RunResult from an experiment CSV file.

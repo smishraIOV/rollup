@@ -22,6 +22,7 @@
 // Usage:
 //
 //	forced-exit --workdir /path/to/rollup-workdir --key <hex> --amount 0.01
+//	forced-exit --workdir /path/to/rollup-workdir --key <hex> --all
 //	forced-exit --portal 0x... --dgf 0x... --l1-rpc https://... --l2-rpc http://... --key <hex> --amount 0.01
 //	forced-exit --l2-withdrawal-tx 0x<hash> --workdir ... --l2-rpc http://... --key <hex>
 package main
@@ -64,7 +65,9 @@ func main() {
 		flagL1RPC          = flag.String("l1-rpc", "https://public-node.testnet.rsk.co", "L1 RPC URL")
 		flagL2RPC          = flag.String("l2-rpc", "http://127.0.0.1:8545", "L2 RPC URL (must be accessible for the prove step)")
 		flagKey            = flag.String("key", "", "Private key hex (or $FORCED_EXIT_KEY)")
-		flagAmount         = flag.String("amount", "0.01", "Exit amount in ETH (ignored when --l2-withdrawal-tx is set)")
+		flagAmount         = flag.String("amount", "0.01", "Exit amount in ETH (ignored when --all or --l2-withdrawal-tx is set)")
+		flagAll            = flag.Bool("all", false, "Withdraw the entire L2 balance via forced L1 deposit (overrides --amount). Uses --balance if provided, otherwise queries L2.")
+		flagBalance        = flag.String("balance", "", "Known L2 balance in ETH for --all mode (skips L2 query entirely)")
 		flagTo             = flag.String("to", "", "Target L1 address (default: sender)")
 		flagL2Timeout      = flag.Duration("l2-timeout", 60*time.Second, "Timeout waiting for sequencer to include L2 tx before falling back to L1 forced deposit")
 		flagProveTout      = flag.Duration("prove-timeout", 0, "Timeout waiting for dispute game (0 = unlimited)")
@@ -91,15 +94,6 @@ func main() {
 	from := crypto.PubkeyToAddress(privKey.PublicKey)
 	fmt.Printf("Sender: %s\n", from.Hex())
 
-	// Resolve amount
-	amount, ok := new(big.Float).SetString(*flagAmount)
-	if !ok {
-		log.Fatalf("invalid amount: %s", *flagAmount)
-	}
-	weiF := new(big.Float).Mul(amount, new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
-	amountWei, _ := weiF.Int(nil)
-	fmt.Printf("Amount:  %s ETH (%s wei)\n", *flagAmount, amountWei)
-
 	// Resolve target
 	target := from
 	if *flagTo != "" {
@@ -115,20 +109,59 @@ func main() {
 	fmt.Printf("OptimismPortal:      %s\n", portalAddr.Hex())
 	fmt.Printf("DisputeGameFactory:  %s\n\n", dgfAddr.Hex())
 
-	// Connect clients
+	// Connect L1 client (always needed)
 	l1, err := ethclient.DialContext(ctx, *flagL1RPC)
 	if err != nil {
 		log.Fatalf("dial L1: %v", err)
 	}
 	defer l1.Close()
 
-	l2, err := ethclient.DialContext(ctx, *flagL2RPC)
+	l1ChainID, err := l1.ChainID(ctx)
+	if err != nil {
+		log.Fatalf("L1 chainID: %v", err)
+	}
+	fmt.Printf("L1 chain ID: %s\n", l1ChainID)
+
+	// --- L1-only forced exit: --all with --balance, no L2 needed ---
+	if *flagAll && *flagBalance != "" && *flagL2WithdrawalTx == "" {
+		balFloat, ok := new(big.Float).SetString(*flagBalance)
+		if !ok {
+			log.Fatalf("invalid --balance: %s", *flagBalance)
+		}
+		weiF := new(big.Float).Mul(balFloat, new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
+		balanceWei, _ := weiF.Int(nil)
+		fmt.Printf("Known balance: %s ETH (%s wei)\n", *flagBalance, balanceWei)
+
+		// The forced deposit path sends value on L1, not L2, so no L2 gas reserve needed.
+		// The full balance is sent as msg.value in the L1 depositTransaction call.
+		amountWei := new(big.Int).Set(balanceWei)
+		amountEth := new(big.Float).Quo(new(big.Float).SetInt(amountWei), new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
+		fmt.Printf("Withdrawal amount: %s ETH (%s wei)\n", amountEth.Text('f', 18), amountWei)
+
+		fmt.Printf("\n=== Forced L1 deposit (L1-only, no L2 connection) ===\n")
+		l2TxHash, fErr := forceL1DepositOnly(ctx, l1, privKey, l1ChainID, portalAddr, amountWei, target)
+		if fErr != nil {
+			log.Fatalf("forced L1 deposit: %v", fErr)
+		}
+		fmt.Printf("\n=== L1 deposit confirmed ===\n")
+		fmt.Printf("Derived L2 withdrawal tx hash: %s\n", l2TxHash.Hex())
+		fmt.Printf("\nOnce an L2 RPC is available, resume to prove and finalize:\n")
+		fmt.Printf("  forced-exit --l2-withdrawal-tx %s --workdir %s --key %s\n",
+			l2TxHash.Hex(), *flagWorkdir, "<key>")
+		return
+	}
+
+	// --- Standard flow: needs L2 ---
+	var l2 *ethclient.Client
+	var l2RPC *rpc.Client
+
+	l2, err = ethclient.DialContext(ctx, *flagL2RPC)
 	if err != nil {
 		log.Fatalf("dial L2: %v", err)
 	}
 	defer l2.Close()
 
-	l2RPC, err := rpc.DialContext(ctx, *flagL2RPC)
+	l2RPC, err = rpc.DialContext(ctx, *flagL2RPC)
 	if err != nil {
 		log.Fatalf("dial L2 raw RPC: %v", err)
 	}
@@ -153,11 +186,39 @@ func main() {
 		fmt.Printf("Local op-geth ready at http://127.0.0.1:%d\n", localL2Port)
 	}
 
-	l1ChainID, err := l1.ChainID(ctx)
-	if err != nil {
-		log.Fatalf("L1 chainID: %v", err)
+	// Resolve amount
+	var amountWei *big.Int
+	if *flagAll {
+		balance, balErr := l2.BalanceAt(ctx, from, nil)
+		if balErr != nil {
+			log.Fatalf("query L2 balance: %v", balErr)
+		}
+		head, headErr := l2.HeaderByNumber(ctx, nil)
+		if headErr != nil {
+			log.Fatalf("L2 header for gas estimate: %v", headErr)
+		}
+		baseFee := head.BaseFee
+		if baseFee == nil || baseFee.Sign() == 0 {
+			baseFee = big.NewInt(1_000_000)
+		}
+		gasReserve := new(big.Int).Mul(big.NewInt(150_000), new(big.Int).Mul(baseFee, big.NewInt(3)))
+		amountWei = new(big.Int).Sub(balance, gasReserve)
+		if amountWei.Sign() <= 0 {
+			log.Fatalf("insufficient balance: %s wei, gas reserve: %s wei", balance, gasReserve)
+		}
+		amountEth := new(big.Float).Quo(new(big.Float).SetInt(amountWei), new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
+		fmt.Printf("Balance: %s wei\n", balance)
+		fmt.Printf("Gas reserve: %s wei\n", gasReserve)
+		fmt.Printf("Amount (all - reserve): %s ETH (%s wei)\n", amountEth.Text('f', 18), amountWei)
+	} else {
+		amount, ok := new(big.Float).SetString(*flagAmount)
+		if !ok {
+			log.Fatalf("invalid amount: %s", *flagAmount)
+		}
+		weiF := new(big.Float).Mul(amount, new(big.Float).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)))
+		amountWei, _ = weiF.Int(nil)
+		fmt.Printf("Amount:  %s ETH (%s wei)\n", *flagAmount, amountWei)
 	}
-	fmt.Printf("L1 chain ID: %s\n", l1ChainID)
 
 	// --- Step 1: Initiate withdrawal (or resume from existing tx) ---
 	var l2TxHash common.Hash
@@ -609,6 +670,57 @@ func forceL1Deposit(ctx context.Context, l1, l2 *ethclient.Client, privKey *ecds
 
 // errDepositTimeout is returned when the deposit timeout is reached waiting for L2 inclusion.
 var errDepositTimeout = fmt.Errorf("deposit timeout")
+
+// forceL1DepositOnly submits a forced L1 deposit that initiates a withdrawal of existing
+// L2 funds, without connecting to L2 at all. The deposit tx is force-included on L2 via
+// deposit derivation; it calls L2ToL1MessagePasser with the account's existing L2 balance.
+//
+// No L1 value is sent (msg.value = 0) — the _value parameter in depositTransaction tells
+// the L2 deposit tx to send `amount` from the sender's existing L2 balance to the message
+// passer contract.
+func forceL1DepositOnly(ctx context.Context, l1 *ethclient.Client, privKey *ecdsa.PrivateKey, l1ChainID *big.Int, portalAddr common.Address, amount *big.Int, target common.Address) (common.Hash, error) {
+	initiateABI, err := abi.JSON(strings.NewReader(`[{"inputs":[{"name":"_target","type":"address"},{"name":"_gasLimit","type":"uint256"},{"name":"_data","type":"bytes"}],"name":"initiateWithdrawal","stateMutability":"payable","type":"function"}]`))
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("parse initiateWithdrawal ABI: %w", err)
+	}
+	data, err := initiateABI.Pack("initiateWithdrawal", target, big.NewInt(0), []byte{})
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("pack initiateWithdrawal: %w", err)
+	}
+
+	portal, err := bindings.NewOptimismPortal(portalAddr, l1)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("portal: %w", err)
+	}
+
+	// No L1 value needed — the amount comes from the sender's existing L2 balance.
+	// The _value parameter in depositTransaction sets the L2 tx value, which spends
+	// from the sender's L2 balance (not from L1 msg.value).
+	opts := l1Opts(privKey, l1ChainID)
+	opts.Value = big.NewInt(0)
+
+	fmt.Printf("Submitting forced L1 deposit: withdrawing %s wei of existing L2 balance via OptimismPortal\n", amount)
+	tx, err := portal.DepositTransaction(opts, l2ToL1MessagePasser, amount, 150_000, false, data)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("depositTransaction: %w", err)
+	}
+	fmt.Printf("L1 deposit tx: %s\n", tx.Hash().Hex())
+
+	l1Receipt, err := waitForReceipt(ctx, l1, tx.Hash(), 5*time.Minute)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("wait L1 deposit receipt: %w", err)
+	}
+	if l1Receipt.Status != types.ReceiptStatusSuccessful {
+		return common.Hash{}, fmt.Errorf("L1 deposit reverted at block %d", l1Receipt.BlockNumber.Uint64())
+	}
+	fmt.Printf("L1 deposit confirmed at block #%d\n", l1Receipt.BlockNumber.Uint64())
+
+	l2TxHash, err := depositTxHashFromReceipt(l1Receipt)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("derive L2 deposit tx hash: %w", err)
+	}
+	return l2TxHash, nil
+}
 
 // depositTxHashFromReceipt derives the L2 deposit transaction hash from an L1 receipt
 // containing a TransactionDeposited event from OptimismPortal.

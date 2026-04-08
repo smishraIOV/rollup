@@ -60,6 +60,20 @@ func (r *PromScrapeResult) GetLabeled(suffix string, labelPairs ...string) (floa
 	return 0, false
 }
 
+// BatcherPendingBlocksCount returns the live pending L2 block count from op-batcher's
+// pending_blocks_count gauge. The metric is a vec labeled by pipeline stage; stage=added
+// is updated each time blocks are processed and reflects the current queue depth.
+// Falls back to Get("pending_blocks_count") for exporters without a stage label.
+func (r *PromScrapeResult) BatcherPendingBlocksCount() (float64, bool) {
+	if r == nil {
+		return 0, false
+	}
+	if v, ok := r.GetLabeled("pending_blocks_count", "stage", "added"); ok {
+		return v, true
+	}
+	return r.Get("pending_blocks_count")
+}
+
 // ScrapePrometheus fetches and parses Prometheus text-format metrics from url.
 // It skips comment lines and HELP/TYPE metadata, keeping only sample lines.
 func ScrapePrometheus(ctx context.Context, url string) (*PromScrapeResult, error) {
