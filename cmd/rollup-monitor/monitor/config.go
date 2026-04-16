@@ -92,8 +92,42 @@ type Config struct {
 	ScanKeys           []string      // Private keys for derived account scanning
 	TPSWindowDuration  time.Duration // Duration for rolling TPS window (default 30s)
 
-	Rollup  *RollupConfig
-	L1Addrs L1Contracts
+	Rollup       *RollupConfig
+	L1Addrs      L1Contracts
+	DeployConfig *DeployConfig
+}
+
+// DeployConfig holds fault-proof timing parameters from deploy-config.json.
+type DeployConfig struct {
+	FaultGameMaxClockDuration int `json:"faultGameMaxClockDuration"`
+	FaultGameClockExtension   int `json:"faultGameClockExtension"`
+	FaultGameWithdrawalDelay  int `json:"faultGameWithdrawalDelay"`
+	PreimageOracleChallengePeriod int `json:"preimageOracleChallengePeriod"`
+	ProofMaturityDelaySeconds     int `json:"proofMaturityDelaySeconds"`
+	DisputeGameFinalityDelaySeconds int `json:"disputeGameFinalityDelaySeconds"`
+}
+
+// ResolveClaimTimeout returns how long to wait for the game clock to expire
+// before giving up on resolveClaim. Defaults to 15 minutes if not configured.
+func (d *DeployConfig) ResolveClaimTimeout() time.Duration {
+	if d != nil && d.FaultGameMaxClockDuration > 0 {
+		// 2x the max clock duration as safety margin
+		return time.Duration(d.FaultGameMaxClockDuration*2) * time.Second
+	}
+	return 15 * time.Minute
+}
+
+// FinalizeTimeout returns how long to wait for checkWithdrawal to pass after
+// game resolution. Defaults to 15 minutes if not configured.
+func (d *DeployConfig) FinalizeTimeout() time.Duration {
+	if d != nil {
+		// Sum of all delays plus a safety margin
+		total := d.FaultGameWithdrawalDelay + d.DisputeGameFinalityDelaySeconds + d.ProofMaturityDelaySeconds
+		if total > 0 {
+			return time.Duration(total*2) * time.Second
+		}
+	}
+	return 15 * time.Minute
 }
 
 // String returns a human-readable representation of GeneralConfig with the
@@ -250,6 +284,10 @@ func ResolveConfig(file ConfigFile, flagL1RPC, flagL2RPC, flagNodeRPC, flagWorkD
 		if err == nil {
 			cfg.L1Addrs = addrs
 		}
+		dc, err := LoadDeployConfig(cfg.WorkDir)
+		if err == nil {
+			cfg.DeployConfig = dc
+		}
 	}
 
 	return cfg, nil
@@ -372,6 +410,20 @@ func LoadL1Contracts(workDir string) (L1Contracts, error) {
 		return nil, fmt.Errorf("parse l1.json: %w", err)
 	}
 	return addrs, nil
+}
+
+// LoadDeployConfig reads deploy-config.json from workdir.
+func LoadDeployConfig(workDir string) (*DeployConfig, error) {
+	path := filepath.Join(workDir, "deploy-config.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read deploy-config.json: %w", err)
+	}
+	var dc DeployConfig
+	if err := json.Unmarshal(data, &dc); err != nil {
+		return nil, fmt.Errorf("parse deploy-config.json: %w", err)
+	}
+	return &dc, nil
 }
 
 // SaveConfigField reads the TOML config file, updates a single field identified by

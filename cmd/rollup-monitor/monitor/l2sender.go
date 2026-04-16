@@ -342,9 +342,9 @@ func (s *L1Sender) proveAndFinalize(from common.Address, l2TxHash common.Hash, l
 	s.metrics.AppendLog("[withdraw] step 5/6: waiting for challenge period...")
 
 	// Poll CheckWithdrawal until it succeeds.
-	// Since delays are set to 0, this should pass quickly once the game is resolved.
-	// RSK's eth_call may falsely fail, so we limit retries and proceed to finalize anyway.
-	checkDeadline := time.After(2 * time.Minute)
+	// The withdrawal becomes ready after disputeGameFinalityDelay + proofMaturityDelay
+	// have elapsed since game resolution / proof submission.
+	checkDeadline := time.After(s.cfg.DeployConfig.FinalizeTimeout())
 	checkAttempts := 0
 checkLoop:
 	for {
@@ -352,9 +352,9 @@ checkLoop:
 		case <-s.ctx.Done():
 			return 0, 0, false
 		case <-checkDeadline:
-			s.metrics.AppendLog("[withdraw] checkWithdrawal did not pass within 2m, proceeding to finalize anyway (RSK eth_call may be unreliable)")
+			s.metrics.AppendLog("[withdraw] checkWithdrawal did not pass within %s, proceeding to finalize anyway", s.cfg.DeployConfig.FinalizeTimeout())
 			break checkLoop
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 		}
 		checkAttempts++
 
@@ -364,11 +364,6 @@ checkLoop:
 			break checkLoop
 		}
 		s.metrics.AppendLog("[withdraw] checkWithdrawal attempt %d: %v", checkAttempts, err)
-		// After delays=0 and game resolved, if eth_call keeps failing, proceed anyway
-		if checkAttempts >= 5 {
-			s.metrics.AppendLog("[withdraw] proceeding to finalize despite checkWithdrawal failures (delays=0)")
-			break checkLoop
-		}
 	}
 
 	// ---- Step 6: Finalize withdrawal on L1 ----
@@ -459,7 +454,7 @@ func (s *L1Sender) resolveDisputeGame(l1ChainID *big.Int, gameProxy common.Addre
 	// Retry resolveClaim until it succeeds (game clock may not have expired yet).
 	// Give up after a limited number of consecutive failures to handle stub games
 	// that don't need resolveClaim.
-	resolveClaimDeadline := time.After(10 * time.Minute)
+	resolveClaimDeadline := time.After(s.cfg.DeployConfig.ResolveClaimTimeout())
 	consecutiveFailures := 0
 	for {
 		select {
