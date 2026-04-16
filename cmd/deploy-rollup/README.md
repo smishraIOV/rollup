@@ -19,6 +19,7 @@ This tool deploys the complete OP Stack contract suite in 6 steps:
 - **Build cache**: Skips the contract build step when the contracts directory content hash is unchanged (stored in `contracts-bedrock/.deploy-rollup-build-hash`; delete that file to force a rebuild)
 - **RSK compatible**: Uses `--legacy` and `--slow` flags for all forge commands
 - **CREATE2 factory deployment**: Can deploy the deterministic deployer for private networks
+- **Contract size estimation**: Report deployed bytecode sizes and flag EIP-170 violations
 - **Detailed logging**: Per-step log files and master log
 - **Progress tracking**: Visual progress bar and step status
 
@@ -78,7 +79,9 @@ export DEPLOY_CREATE2=true
 
 ## Command Line Flags
 
-### Required Flags
+### Required Flags (for deployment)
+
+These flags are required when deploying but not when using `--estimate-sizes`.
 
 | Flag | Environment Variable | Description |
 |------|---------------------|-------------|
@@ -99,6 +102,8 @@ export DEPLOY_CREATE2=true
 | `--workdir` | `WORKDIR` | Auto-generated | Working directory for outputs |
 | `--verbose`, `-v` | `VERBOSE` | `false` | Enable verbose output |
 | `--force-redeploy` | `FORCE_REDEPLOY` | `false` | Force redeployment even if contracts exist |
+| `--estimate-sizes` | `ESTIMATE_SIZES` | `false` | Build contracts and report deployed bytecode sizes (does not deploy) |
+| `--gas-limit` | `GAS_LIMIT` | `6800000` | Chain block gas limit for deployment gas estimation (0 to disable) |
 
 ### Role Address Flags
 
@@ -116,6 +121,30 @@ Most role addresses default to the `--eoa-address` value. **Batcher and proposer
 | `--fund-roles` | `FUND_ROLES` | `false` | Fund derived batcher/proposer from deployer key |
 
 When `--fund-roles` is set, the tool sends `--fund-amount` (default `10ether`) to each derived role account before deployment, using the deployer key. Use `rollup-node --master-private-key` at runtime so the node derives the same signing keys.
+
+### Contract Size Estimation
+
+Use `--estimate-sizes` to build contracts and report their deployed bytecode sizes without deploying. This does not require any deployment flags (RPC, private key, etc.).
+
+```bash
+# Check contract sizes with default Foundry profile
+./bin/deploy-rollup --estimate-sizes
+
+# Check with RSK Foundry profile
+./bin/deploy-rollup --estimate-sizes --foundry-profile rsk
+
+# Check against a custom gas limit (e.g. 10M)
+./bin/deploy-rollup --estimate-sizes --gas-limit 10000000
+
+# Disable gas limit check (only check EIP-170)
+./bin/deploy-rollup --estimate-sizes --gas-limit 0
+```
+
+The output shows each contract's deployed bytecode size relative to the EIP-170 limit (24,576 bytes) and a lower-bound deployment gas estimate checked against the chain gas limit (default 6.8M, matching RSK). Contracts above 90% of either limit are flagged with `!`, and those exceeding a limit are marked `EXCEEDS`. The command exits with code 1 if any violation is found, making it suitable for CI checks.
+
+The gas estimate accounts for transaction base cost, CREATE opcode, initcode calldata, and code deposit cost. Actual deployment gas will be higher due to constructor execution.
+
+Contract sizes are also printed automatically after the build step during normal deployments.
 
 ## Output Files
 
@@ -204,6 +233,7 @@ cmd/deploy-rollup/
 ├── steps.go     # Individual deployment step implementations
 ├── forge.go     # Foundry (forge/cast) execution wrapper
 ├── state.go     # Deployment state persistence
+├── sizes.go     # Contract size estimation from forge artifacts
 ├── output.go    # Console output formatting
 ├── tools.go     # Tool availability checks
 └── create2.go   # CREATE2 factory deployment

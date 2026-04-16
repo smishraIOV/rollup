@@ -137,6 +137,12 @@ func (r *Runner) buildContracts(ctx context.Context, logger *StepLogger) error {
 		logger.Printf("Warning: could not write build hash file (continuing): %v\n", err)
 	}
 
+	// Report contract sizes after a successful build
+	artifactsDir := filepath.Join(contractsDir, "forge-artifacts")
+	sizes := readContractSizes(artifactsDir, deployedContracts())
+	printContractSizes(sizes, uint64(r.cfg.GasLimit))
+	logContractSizes(logger, sizes, uint64(r.cfg.GasLimit))
+
 	logger.Printf("Contract build completed successfully\n")
 	return nil
 }
@@ -365,16 +371,16 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 		"f((uint256,uint256,uint256,uint256,uint256,uint256,bytes32,uint256,uint256,uint256,uint256,address,address,address,address,address,bool))",
 		fmt.Sprintf("(%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s,%t)",
 			r.cfg.WithdrawalDelaySeconds,          // withdrawalDelaySeconds
-			126000,                                // minProposalSizeBytes
-			86400,                                 // challengePeriodSeconds (1 day)
+			126000,                            // minProposalSizeBytes
+			r.cfg.ChallengePeriodSeconds,      // challengePeriodSeconds
 			r.cfg.ProofMaturityDelaySeconds,       // proofMaturityDelaySeconds
 			r.cfg.DisputeGameFinalityDelaySeconds, // disputeGameFinalityDelaySeconds
 			8,                                     // mipsVersion (MIPS64)
 			"0x0000000000000000000000000000000000000000000000000000000000000000", // devFeatureBitmap
-			73,     // faultGameV2MaxGameDepth
-			30,     // faultGameV2SplitDepth
-			10800,  // faultGameV2ClockExtension (3 hours)
-			302400, // faultGameV2MaxClockDuration (3.5 days)
+			73,                    // faultGameV2MaxGameDepth
+			30,                    // faultGameV2SplitDepth
+			r.cfg.ClockExtension,  // faultGameV2ClockExtension
+			r.cfg.MaxClockDuration, // faultGameV2MaxClockDuration
 			r.state.Superchain.SuperchainConfigProxy,
 			r.state.Superchain.ProtocolVersionsProxy,
 			r.state.Superchain.SuperchainProxyAdmin,
@@ -510,8 +516,8 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 				"0x0000000000000000000000000000000000000000000000000000000000000001", // disputeAbsolutePrestate (test value)
 				73,                                       // disputeMaxGameDepth
 				30,                                       // disputeSplitDepth
-				10800,                                    // disputeClockExtension (3 hours in seconds)
-				302400,                                   // disputeMaxClockDuration (3.5 days in seconds)
+				r.cfg.ClockExtension,                     // disputeClockExtension
+				r.cfg.MaxClockDuration,                   // disputeMaxClockDuration
 				false,                                    // allowCustomDisputeParameters
 				0,                                        // operatorFeeScalar
 				0,                                        // operatorFeeConstant
@@ -562,6 +568,12 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 		DelayedWETHProxy:             addresses["DelayedWETHPermissionlessGameProxy"],
 	})
 
+	// The OPCM v1 deploy path registers PermissionedDisputeGame in the factory
+	// but does not populate the output struct field. Read it back from the factory.
+	if err := r.resolveDisputeGamesFromFactory(ctx, addresses, logger); err != nil {
+		logger.Printf("Warning: failed to resolve dispute games from factory: %v\n", err)
+	}
+
 	logger.Printf("\nOP Chain deployment complete!\n")
 	logger.Printf("  SystemConfigProxy: %s\n", r.state.OpChain.SystemConfigProxy)
 	logger.Printf("  OptimismPortalProxy: %s\n", r.state.OpChain.OptimismPortalProxy)
@@ -606,8 +618,8 @@ func (r *Runner) deployOPChainSplit(ctx context.Context, logger *StepLogger) err
 				"0x0000000000000000000000000000000000000000000000000000000000000001", // disputeAbsolutePrestate (test value)
 				73,                                       // disputeMaxGameDepth
 				30,                                       // disputeSplitDepth
-				10800,                                    // disputeClockExtension (3 hours in seconds)
-				302400,                                   // disputeMaxClockDuration (3.5 days in seconds)
+				r.cfg.ClockExtension,                     // disputeClockExtension
+				r.cfg.MaxClockDuration,                   // disputeMaxClockDuration
 				false,                                    // allowCustomDisputeParameters
 				0,                                        // operatorFeeScalar
 				0,                                        // operatorFeeConstant
@@ -657,6 +669,12 @@ func (r *Runner) deployOPChainSplit(ctx context.Context, logger *StepLogger) err
 		DelayedWETHPermissionedProxy: addresses["DelayedWETHPermissionedGameProxy"],
 		DelayedWETHProxy:             addresses["DelayedWETHPermissionlessGameProxy"],
 	})
+
+	// The OPCM v1 deploy path registers PermissionedDisputeGame in the factory
+	// but does not populate the output struct field. Read it back from the factory.
+	if err := r.resolveDisputeGamesFromFactory(ctx, addresses, logger); err != nil {
+		logger.Printf("Warning: failed to resolve dispute games from factory: %v\n", err)
+	}
 
 	logger.Printf("\nOP Chain deployment (split mode) complete!\n")
 	logger.Printf("  SystemConfigProxy: %s\n", r.state.OpChain.SystemConfigProxy)
@@ -1084,13 +1102,13 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 		"faultGameAbsolutePrestate":                "0x0000000000000000000000000000000000000000000000000000000000000000",
 		"faultGameMaxDepth":                        73,
 		"faultGameSplitDepth":                      30,
-		"faultGameClockExtension":                  10800,
-		"faultGameMaxClockDuration":                302400,
+		"faultGameClockExtension":                  r.cfg.ClockExtension,
+		"faultGameMaxClockDuration":                r.cfg.MaxClockDuration,
 		"faultGameGenesisBlock":                    0,
 		"faultGameGenesisOutputRoot":               "0x0000000000000000000000000000000000000000000000000000000000000000",
 		"faultGameWithdrawalDelay":                 r.cfg.WithdrawalDelaySeconds,
 		"preimageOracleMinProposalSize":            126000,
-		"preimageOracleChallengePeriod":            86400,
+		"preimageOracleChallengePeriod":            r.cfg.ChallengePeriodSeconds,
 	}
 
 	deployConfigData, err := json.MarshalIndent(deployConfig, "", "  ")
@@ -1132,6 +1150,41 @@ func (r *Runner) extractConfigs(ctx context.Context, logger *StepLogger) error {
 	}
 
 	logger.Printf("L1 chain config written to: %s\n", l1ChainConfigPath)
+
+	return nil
+}
+
+// resolveDisputeGamesFromFactory reads PermissionedDisputeGame back from the
+// DisputeGameFactory on-chain. The OPCM v1 deploy path registers game
+// implementations in the factory but does not return them in the output struct,
+// so the script returns zero addresses. We query the factory directly and update
+// the deployment state accordingly.
+func (r *Runner) resolveDisputeGamesFromFactory(ctx context.Context, addresses map[string]string, logger *StepLogger) error {
+	factoryAddr := r.state.OpChain.DisputeGameFactoryProxy
+	if factoryAddr == "" {
+		return fmt.Errorf("DisputeGameFactoryProxy not set in state")
+	}
+
+	// gameImpls(uint32) returns address — game type 1 is PERMISSIONED_CANNON
+	cmd := exec.CommandContext(ctx, "cast", "call",
+		"--rpc-url", r.cfg.RPCURL,
+		factoryAddr,
+		"gameImpls(uint32)(address)",
+		"1",
+	)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("cast call gameImpls(1) failed: %w", err)
+	}
+	addr := strings.TrimSpace(string(out))
+
+	if addr != "" && addr != "0x0000000000000000000000000000000000000000" {
+		logger.Printf("Resolved PermissionedDisputeGame from factory: %s\n", addr)
+		r.state.OpChain.PermissionedDisputeGame = addr
+		addresses["PermissionedDisputeGame"] = addr
+	} else {
+		logger.Printf("No PermissionedDisputeGame registered in factory\n")
+	}
 
 	return nil
 }

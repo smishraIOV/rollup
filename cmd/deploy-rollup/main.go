@@ -31,34 +31,29 @@ Features:
   - Logging: Per-step logs and master log file`,
 		Flags: []cli.Flag{
 			&cli.IntFlag{
-				Name:     "l1-chain-id",
-				Usage:    "L1 chain ID",
-				Required: true,
-				EnvVars:  []string{"L1_CHAIN_ID"},
+				Name:    "l1-chain-id",
+				Usage:   "L1 chain ID",
+				EnvVars: []string{"L1_CHAIN_ID"},
 			},
 			&cli.IntFlag{
-				Name:     "l2-chain-id",
-				Usage:    "L2 chain ID",
-				Required: true,
-				EnvVars:  []string{"L2_CHAIN_ID"},
+				Name:    "l2-chain-id",
+				Usage:   "L2 chain ID",
+				EnvVars: []string{"L2_CHAIN_ID"},
 			},
 			&cli.StringFlag{
-				Name:     "rpc-url",
-				Usage:    "L1 RPC URL (must start with http:// or https://)",
-				Required: true,
-				EnvVars:  []string{"RPC_URL"},
+				Name:    "rpc-url",
+				Usage:   "L1 RPC URL (must start with http:// or https://)",
+				EnvVars: []string{"RPC_URL"},
 			},
 			&cli.StringFlag{
-				Name:     "private-key",
-				Usage:    "Private key for deployment (with or without 0x prefix)",
-				Required: true,
-				EnvVars:  []string{"PRIVATE_KEY"},
+				Name:    "private-key",
+				Usage:   "Private key for deployment (with or without 0x prefix)",
+				EnvVars: []string{"PRIVATE_KEY"},
 			},
 			&cli.StringFlag{
-				Name:     "eoa-address",
-				Usage:    "EOA address for ownership roles",
-				Required: true,
-				EnvVars:  []string{"EOA_ADDRESS"},
+				Name:    "eoa-address",
+				Usage:   "EOA address for ownership roles",
+				EnvVars: []string{"EOA_ADDRESS"},
 			},
 			&cli.BoolFlag{
 				Name:    "deploy-create2",
@@ -167,7 +162,7 @@ Features:
 			},
 			&cli.BoolFlag{
 				Name:    "skip-fault-proofs",
-				Usage:   "Skip deploying large fault proof contracts for RSK compatibility (auto-enabled for L1 chain 31)",
+				Usage:   "Skip deploying large fault proof contracts for RSK compatibility",
 				Value:   false,
 				EnvVars: []string{"SKIP_FAULT_PROOFS"},
 			},
@@ -176,6 +171,18 @@ Features:
 				Usage:   "Deploy PermissionedDisputeGameStub to an existing chain (requires existing workdir with l1.json)",
 				Value:   false,
 				EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
+			},
+			&cli.BoolFlag{
+				Name:    "estimate-sizes",
+				Usage:   "Build contracts and report deployed bytecode sizes (does not deploy)",
+				Value:   false,
+				EnvVars: []string{"ESTIMATE_SIZES"},
+			},
+			&cli.IntFlag{
+				Name:    "gas-limit",
+				Usage:   "Chain block gas limit for deployment gas estimation (0 to disable gas check)",
+				Value:   6_800_000,
+				EnvVars: []string{"GAS_LIMIT"},
 			},
 			&cli.IntFlag{
 				Name:    "proof-maturity-delay",
@@ -192,6 +199,21 @@ Features:
 				Usage:   "Withdrawal delay in seconds for DelayedWETH (default: 0 for RSK testnet, 604800 otherwise)",
 				EnvVars: []string{"WITHDRAWAL_DELAY"},
 			},
+			&cli.IntFlag{
+				Name:    "max-clock-duration",
+				Usage:   "Dispute game max clock duration in seconds (default: 300 for RSK testnet, 302400 otherwise)",
+				EnvVars: []string{"MAX_CLOCK_DURATION"},
+			},
+			&cli.IntFlag{
+				Name:    "clock-extension",
+				Usage:   "Dispute game clock extension in seconds (default: 60 for RSK testnet, 10800 otherwise)",
+				EnvVars: []string{"CLOCK_EXTENSION"},
+			},
+			&cli.IntFlag{
+				Name:    "challenge-period",
+				Usage:   "PreimageOracle challenge period in seconds (default: 120 for RSK testnet, 86400 otherwise)",
+				EnvVars: []string{"CHALLENGE_PERIOD"},
+			},
 		},
 		Action: runDeploy,
 	}
@@ -203,6 +225,10 @@ Features:
 }
 
 func runDeploy(cliCtx *cli.Context) error {
+	if cliCtx.Bool("estimate-sizes") {
+		return runEstimateSizes(cliCtx)
+	}
+
 	// Create context with cancellation
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

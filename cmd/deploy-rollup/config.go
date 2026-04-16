@@ -58,18 +58,41 @@ type Config struct {
 	UseSplitDeploy    bool   // Use split deployment for RSK compatibility
 	SkipFaultProofs   bool   // Skip deploying large fault proof contracts (RSK compatibility)
 	DeployDisputeGame bool   // Deploy dispute game stub to existing chain
+	GasLimit          int    // Chain block gas limit for deployment gas estimation
 
 	// Fault-proof withdrawal delays (seconds). -1 means "use auto" (0 for testnet, mainnet defaults otherwise).
 	ProofMaturityDelaySeconds       int
 	DisputeGameFinalityDelaySeconds int
 	WithdrawalDelaySeconds          int
 
+	// Dispute game clock parameters (seconds).
+	MaxClockDuration       int
+	ClockExtension         int
+	ChallengePeriodSeconds int
+
 	// Internal
 	masterLogFile *os.File
 }
 
+// validateDeployFlags checks that flags required for deployment are set.
+// These were previously marked Required on the flag definitions but are now
+// optional so that --estimate-sizes can run without them.
+func validateDeployFlags(cliCtx *cli.Context) error {
+	required := []string{"l1-chain-id", "l2-chain-id", "rpc-url", "private-key", "eoa-address"}
+	for _, name := range required {
+		if !cliCtx.IsSet(name) {
+			return fmt.Errorf("required flag %q not set", name)
+		}
+	}
+	return nil
+}
+
 // NewConfigFromCLI creates a Config from CLI context
 func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
+	if err := validateDeployFlags(cliCtx); err != nil {
+		return nil, err
+	}
+
 	// Get workspace folder - find the rollup root by looking for go.mod
 	workspaceFolder, err := findWorkspaceRoot()
 	if err != nil {
@@ -156,10 +179,15 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		UseSplitDeploy:    cliCtx.Bool("use-split-deploy"),
 		SkipFaultProofs:   cliCtx.Bool("skip-fault-proofs"),
 		DeployDisputeGame: cliCtx.Bool("deploy-dispute-game"),
+		GasLimit:          cliCtx.Int("gas-limit"),
 
 		ProofMaturityDelaySeconds:       cliCtx.Int("proof-maturity-delay"),
 		DisputeGameFinalityDelaySeconds: cliCtx.Int("dispute-game-finality-delay"),
 		WithdrawalDelaySeconds:          cliCtx.Int("withdrawal-delay"),
+
+		MaxClockDuration:       cliCtx.Int("max-clock-duration"),
+		ClockExtension:         cliCtx.Int("clock-extension"),
+		ChallengePeriodSeconds: cliCtx.Int("challenge-period"),
 	}
 
 	// Auto-detect RSK testnet (chain ID 31) and set appropriate defaults
@@ -169,9 +197,6 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		}
 		if !cliCtx.IsSet("use-split-deploy") {
 			cfg.UseSplitDeploy = true
-		}
-		if !cliCtx.IsSet("skip-fault-proofs") {
-			cfg.SkipFaultProofs = true
 		}
 		// RSK testnet accounts have limited balances; use conservative
 		// funding defaults so the deployer keeps enough for gas.
@@ -184,13 +209,22 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		// Testnet: near-instant withdrawal finalization unless explicitly overridden.
 		// Minimum is 1 because the Solidity scripts reject 0 as "not set".
 		if !cliCtx.IsSet("proof-maturity-delay") {
-			cfg.ProofMaturityDelaySeconds = 1
+			cfg.ProofMaturityDelaySeconds = 60
 		}
 		if !cliCtx.IsSet("dispute-game-finality-delay") {
-			cfg.DisputeGameFinalityDelaySeconds = 1
+			cfg.DisputeGameFinalityDelaySeconds = 60
 		}
 		if !cliCtx.IsSet("withdrawal-delay") {
-			cfg.WithdrawalDelaySeconds = 1
+			cfg.WithdrawalDelaySeconds = 60
+		}
+		if !cliCtx.IsSet("max-clock-duration") {
+			cfg.MaxClockDuration = 300 // 5 minutes
+		}
+		if !cliCtx.IsSet("clock-extension") {
+			cfg.ClockExtension = 60 // 1 minute
+		}
+		if !cliCtx.IsSet("challenge-period") {
+			cfg.ChallengePeriodSeconds = 120 // 2 minutes
 		}
 	} else {
 		// Non-testnet: use mainnet-safe defaults unless explicitly overridden
@@ -203,6 +237,30 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		if !cliCtx.IsSet("withdrawal-delay") {
 			cfg.WithdrawalDelaySeconds = 604800 // 7 days
 		}
+		if !cliCtx.IsSet("max-clock-duration") {
+			cfg.MaxClockDuration = 302400 // 3.5 days
+		}
+		if !cliCtx.IsSet("clock-extension") {
+			cfg.ClockExtension = 10800 // 3 hours
+		}
+		if !cliCtx.IsSet("challenge-period") {
+			cfg.ChallengePeriodSeconds = 86400 // 1 day
+		}
+	}
+
+	// Validate: maxClockDuration must be >= max(clockExtension*2, clockExtension+challengePeriod).
+	// FaultDisputeGame.initialize() enforces this and reverts with InvalidClockExtension otherwise.
+	splitDepthExt := cfg.ClockExtension * 2
+	maxGameDepthExt := cfg.ClockExtension + cfg.ChallengePeriodSeconds
+	maxExt := splitDepthExt
+	if maxGameDepthExt > maxExt {
+		maxExt = maxGameDepthExt
+	}
+	if cfg.MaxClockDuration < maxExt {
+		return nil, fmt.Errorf(
+			"max-clock-duration (%d) must be >= max(clock-extension*2, clock-extension+challenge-period) = %d",
+			cfg.MaxClockDuration, maxExt,
+		)
 	}
 
 	return cfg, nil
