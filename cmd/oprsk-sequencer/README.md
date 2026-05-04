@@ -29,7 +29,7 @@ Before running the rollup-node, you need:
 Point `--workdir` at a deployment output directory to auto-discover `rollup.json`, `genesis.json`, `l1-chainconfig.json`, `op-geth-data`, and `deployment_state.json`:
 
 ```bash
-go run ./cmd/rollup-node/... \
+go run ./cmd/oprsk-sequencer/... \
   --l1-rpc=http://localhost:4444 \
   --workdir=./deployment
 ```
@@ -39,7 +39,7 @@ go run ./cmd/rollup-node/... \
 Run a node that follows the L2 chain by deriving from L1:
 
 ```bash
-go run ./cmd/rollup-node/... \
+go run ./cmd/oprsk-sequencer/... \
   --l1-rpc=http://localhost:4444 \
   --workdir=./deployment
 ```
@@ -47,7 +47,7 @@ go run ./cmd/rollup-node/... \
 Or with explicit paths instead of workdir:
 
 ```bash
-go run ./cmd/rollup-node/... \
+go run ./cmd/oprsk-sequencer/... \
   --l1-rpc=http://localhost:4444 \
   --l1-chain-config=./deployment/l1-chainconfig.json \
   --rollup-config=./deployment/rollup.json \
@@ -60,7 +60,7 @@ go run ./cmd/rollup-node/... \
 Run a sequencer that produces new L2 blocks:
 
 ```bash
-go run ./cmd/rollup-node/... \
+go run ./cmd/oprsk-sequencer/... \
   --l1-rpc=http://localhost:4444 \
   --workdir=./deployment \
   --sequencer
@@ -71,7 +71,7 @@ go run ./cmd/rollup-node/... \
 Run a full sequencer with integrated batch submission to L1:
 
 ```bash
-go run ./cmd/rollup-node/... \
+go run ./cmd/oprsk-sequencer/... \
   --l1-rpc=http://localhost:4444 \
   --workdir=./deployment \
   --sequencer \

@@ -12,17 +12,18 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 | 4 | Receipt field validation | High | Fixed[^4] | `op-service/sources/receipts.go` |
 | 5 | Fork time configuration | High | Fixed[^5] | `cmd/deploy-rollup/steps.go` |
 | 6 | Genesis hash mismatch | High | Fixed[^6] | `cmd/deploy-rollup/genesis.go` |
-| 7 | Sequencer nil pointer panic | Medium | Fixed[^7] | `cmd/rollup-node/main.go` |
+| 7 | Sequencer nil pointer panic | Medium | Fixed[^7] | `cmd/oprsk-sequencer/main.go` |
 | 8 | L1 chain detection | Low | Fixed[^8] | `op-service/sources/receipts_rpc.go` |
-| 9 | Batcher throttling unsupported | Medium | Fixed[^9] | `cmd/rollup-node/main.go` |
-| 10 | Miner recommit interval | Medium | Fixed[^10] | `cmd/rollup-node/main.go` |
-| 11 | eth_getBlockReceipts unsupported | Low | Fixed[^11] | `cmd/rollup-node/main.go` |
-| 12 | L1 gas estimation for pre-EIP-1559 / legacy txs | Low | Fixed[^12] | `gorsk/ethclient/estimator.go`, `op-service/txmgr/`, `cmd/rollup-node/main.go` |
+| 9 | Batcher throttling unsupported | Medium | Fixed[^9] | `cmd/oprsk-sequencer/main.go` |
+| 10 | Miner recommit interval | Medium | Fixed[^10] | `cmd/oprsk-sequencer/main.go` |
+| 11 | eth_getBlockReceipts unsupported | Low | Fixed[^11] | `cmd/oprsk-sequencer/main.go` |
+| 12 | L1 gas estimation for pre-EIP-1559 / legacy txs | Low | Fixed[^12] | `gorsk/ethclient/estimator.go`, `op-service/txmgr/`, `cmd/oprsk-sequencer/main.go` |
 | 13 | RSK testnet block gas limit too low | Critical | Fixed[^13] | `cmd/deploy-rollup/config.go` |
 | 14 | OPCM atomic deployment too large | Critical | Fixed[^14] | `cmd/deploy-rollup/steps.go` |
 | 15 | OP Stack upgrades blocked at Ecotone | High | Known Limitation[^15] | `rollup.json` / `genesis.json` |
 | 16 | PermissionedDisputeGame exceeds gas limit | Critical | Fixed[^16] | `src/dispute/PermissionedDisputeGameStub.sol` |
-| 17 | No L1 finality on PoW chain | High | Known Limitation[^17] | `cmd/rollup-node/main.go` |
+| 17 | No L1 finality on PoW chain | High | Known Limitation[^17] | `cmd/oprsk-sequencer/main.go` |
+| 18 | REMASC reward tx breaks cumulative-gas monotonicity | High | Fixed[^18] | `op-service/sources/receipts.go`, `oprsk/l1source/receipts.go` |
 
 ---
 
@@ -201,7 +202,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     **Fix:** The rollup-node configures the L1 RPC as `RPCKindBasic`, which limits receipt fetching to batched `eth_getTransactionReceipt` and never attempts `eth_getBlockReceipts`:
 
     ```go
-    // In cmd/rollup-node/main.go
+    // In cmd/oprsk-sequencer/main.go
     nodeCfg := &config.Config{
         L1: &config.L1EndpointConfig{
             L1RPCKind: sources.RPCKindBasic, // doesn't support eth_getBlockReceipts
@@ -221,7 +222,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 
     2. **`op-service/txmgr/ratelimit.go` — `RateLimitedBackend`:** Implements `SuggestGasPrice` and delegates to the inner backend so rate-limited L1 RPCs still support the pre-EIP-1559 fallback.
 
-    3. **`gorsk/ethclient/estimator.go` — `RSKGasPriceEstimatorFn` (used from `cmd/rollup-node/main.go`):** Prefer `SuggestGasPrice` / `eth_gasPrice` when available; otherwise fall back to `SuggestGasTipCap` (gorsk maps that to `eth_gasPrice`). Returns **tip = gasPrice**, **baseFee = 0**, **blobBaseFee = 0** so `gasFeeCap = gasPrice` and, with `UseLegacyTx`, **legacy `gasPrice` matches the node suggestion** (no 2× multiplier). Wrappers **`RSKGasPriceEstimatorFnWithMinimum`** and **`RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice`** enforce network or policy floors on the effective legacy price.
+    3. **`gorsk/ethclient/estimator.go` — `RSKGasPriceEstimatorFn` (used from `cmd/oprsk-sequencer/main.go`):** Prefer `SuggestGasPrice` / `eth_gasPrice` when available; otherwise fall back to `SuggestGasTipCap` (gorsk maps that to `eth_gasPrice`). Returns **tip = gasPrice**, **baseFee = 0**, **blobBaseFee = 0** so `gasFeeCap = gasPrice` and, with `UseLegacyTx`, **legacy `gasPrice` matches the node suggestion** (no 2× multiplier). Wrappers **`RSKGasPriceEstimatorFnWithMinimum`** and **`RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice`** enforce network or policy floors on the effective legacy price.
 
     ```go
     // rollup-node wires GasPriceEstimatorFn to gorsk’s RSK-specific estimator, e.g.:
@@ -386,7 +387,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     - **L2 unsafe head advances normally.** The sequencer produces blocks and the verifier tracks them.
     - **Reorgs are possible.** RSK blocks can be reorged (PoW), so the derivation pipeline must handle stale L1 references (see `l1_traversal.go` and `l1_traversal_managed.go`).
 
-    **Mitigations in `cmd/rollup-node/main.go`:**
+    **Mitigations in `cmd/oprsk-sequencer/main.go`:**
 
     ```go
     // Confirmation depth — stay behind L1 tip to reduce reorg exposure
@@ -410,6 +411,138 @@ This document lists the blockers encountered when adapting the OP Stack to use R
     **Status:** Known limitation. The rollup operates correctly without L1 finality — derivation, sequencing, deposits, and withdrawals all function. However, L2 blocks are never marked as "finalized" in the OP Stack's three-label model, which affects clients that wait for the `finalized` tag (e.g. `eth_getBlockByNumber("finalized")` on L2 will return genesis). This is not the desired end state.
 
     **Path forward:** A custom finality heuristic should be implemented that treats L1 blocks with N confirmations (e.g. 10+) as "finalized" for the purpose of advancing L2 finality. This would require modifying the L1 head subscription in `op-node/node/node.go` to synthesize `OnL1Finalized` signals based on confirmation depth.
+
+[^18]: **REMASC Reward Tx Breaks Cumulative-Gas Monotonicity**
+
+    RSK appends a per-block REMASC reward transaction (sender `0x0000…0000`) to every block whose receipt has `gasUsed=0` and `cumulativeGasUsed=0`. Optimism's `validateReceiptsWithChainID` enforces `r.GasUsed == r.CumulativeGasUsed - prevCumulativeGasUsed`, which underflows on a uint64 to `2^64 − prevCumulativeGasUsed` when REMASC follows any non-zero-gas tx (i.e. on virtually every multi-tx L1 block).
+
+    Manifests as a hard error during L1 receipt fetch: `receipt 1 has invalid gas used metadata: 0, expected 18446744073709464237`. Triggers a consensus restart loop in op-node and freezes the rollup.
+
+    **Fix:** Skip the `gasUsed`/`cumulativeGasUsed` monotonicity check on RSK chains. The receipts trie root (computed via `gorsk`'s Unitrie) already covers integrity, so dropping the redundant per-receipt check is safe. Also guard the running cumulative-gas update so a non-zero-gas tx after REMASC doesn't underflow the next iteration:
+
+    ```go
+    // op-service/sources/receipts.go (validateReceiptsWithChainID)
+    if !isRSK {
+        if expected := r.CumulativeGasUsed - cumulativeGas; r.GasUsed != expected {
+            return fmt.Errorf("receipt %d has invalid gas used metadata: %d, expected %d", i, r.GasUsed, expected)
+        }
+    }
+    // ...
+    if !isRSK || r.CumulativeGasUsed > cumulativeGas {
+        cumulativeGas = r.CumulativeGasUsed
+    }
+    ```
+
+    The same skip is mirrored in `oprsk/l1source/receipts.go::ValidateRSKReceipts` so the post-Phase-6 wired-in path behaves identically. Patch 0001 (`eth-client-pluggable-validators.patch.NEEDS-REDESIGN`) must include this skip when redesigned.
+
+---
+
+## Phase 5–6 Rebase Follow-Ups
+
+These items surfaced when rebasing `optimism/` to release tag `op-batcher/v1.16.7` and rewiring `cmd/deploy-rollup` against the new contracts, and are deferred outside the rebase refactor itself. They block the live regtest smoke test but do not affect the Go-side correctness of `rsk-op-{node,batcher,proposer}` or `cmd/oprsk-sequencer`, all of which build cleanly and pass their unit tests on the rebased tree.
+
+### F1. OPCM v2 split-deploy — DONE (supersedes Blocker #14)
+
+**Status.** Implemented out-of-tree in `oprsk-contracts/`; live regtest smoke
+test green (8 broadcasts, max 4.3M padded gas, comfortably under the 6.8M
+RSKIP144 sublist cap). Zero new patches against the `optimism/` submodule.
+
+**What changed upstream.** In `op-batcher/v1.16.7`, OPCM v1 is deprecated
+(its output struct fields are kept only for ABI compatibility and are always
+zero) and replaced by OPCM v2. `DeployOPChain.s.sol` collapses the chain
+deploy into a single on-chain call:
+
+```solidity
+IOPContractsManagerV2.ChainContracts memory chainContracts = opcmV2.deploy(config);
+```
+
+Empirically, with `--gas-estimate-multiplier 110`, this single tx requires
+~10.0M gas (10,998,240 padded) — well above RSKj's 6.8M sublist cap.
+
+**Original RSK approach (no longer applicable).** Pre-refactor commit
+`84baf14e51` had hand-split OPCM v1 into 13 forge txs via a `runSplit`
+function in `DeployOPChain.s.sol`. That patch was contracts-only and was
+not captured in `patches/optimism/` during Phase 1, so Phase 5 lost it
+when rebasing. OPCM v2 has been substantially refactored; v1's split is
+not portable.
+
+**New approach: out-of-tree splitter.**
+
+`OPCMv2` is a thin orchestrator built on top of two delegatecall-able helper
+contracts (`OPContractsManagerUtils` and the abstract base
+`OPContractsManagerUtilsCaller`). Inheriting `OPContractsManagerUtilsCaller`
+gives us the full primitives surface (`_loadOrDeployProxy`, `_upgrade`,
+`_makeGameArgs`, `_getGameImpl`, the StorageSetter dance, downgrade-protection
+checks, the L1StandardBridge ChugSplash quirk) at near-zero bytecode cost.
+Only `_loadChainContracts` and `_apply` orchestration is duplicated, mirroring
+upstream line-for-line.
+
+Files:
+
+- `oprsk-contracts/contracts/RSKOPCMSplitter.sol` — 23,563-byte splitter
+  contract (1,013 bytes EIP-170 margin). Exposes `deployStep1_loadProxies`
+  + `step{2..5}_*` for initial deployment, `upgradeStep1_loadExisting`
+  + `step{2..5}_*` for upgrades, and `migrate(...)` as a verbatim
+  delegatecall pass-through to `OPContractsManagerMigrator`.
+- `oprsk-contracts/script/RSKDeployOPChain.s.sol` — Forge driver with
+  `runSplit(input)`. Input ABI is byte-identical to upstream
+  `Types.DeployOPChainInput`. Output struct mirrors `DeployOPChain.Output`,
+  so the existing `cmd/deploy-rollup/forge.go::ExtractOPChainAddressesFromReturns`
+  parses the broadcast JSON unchanged. Emits 8 broadcasts per chain
+  deployment: 1 splitter deploy + 7 stage transactions
+  (`step1a/1b` for the 12 proxies, `step2`, `step3`, `step4a/4b`,
+  `step5_finalize`).
+- `cmd/deploy-rollup` — minimally extended via a `WorkingDir` field on
+  `ForgeScriptInput` and `Config.OPRSKContractsDir()`. The existing
+  `--use-split-deploy` flag continues to drive the `Deploy OP Chain (Split)`
+  step; only the script name + working dir change.
+
+CREATE2 address divergence vs upstream OPCMv2 chains is expected and
+accepted as cosmetic — addresses are still consistent across all RSK
+deployments because the splitter contract is the CREATE2 deployer in
+all cases.
+
+### F1.1. Upgrade + migrate paths split into a sibling contract
+
+The initial design kept `upgrade()` and `migrate()` in the same
+`RSKOPCMSplitter` contract. After splitting stage 1 into 1a/1b (required
+to fit the 12-proxy graph under RSKj's 6.8M cap), the splitter exceeded
+EIP-170's 24,576-byte runtime cap by ~1KB. The upgrade-path code
+(`upgradeStep1_loadExisting`, the dual-mode `_loadProxies`, and the
+~80-LoC `_loadFullConfigForUpgrade`) plus `migrate()` were stripped out
+and reserved for a future sibling `RSKOPCMSplitterUpgrade.sol`. The
+`opcmMigrator` immutable is still wired through the constructor so the
+sibling can read it from a deployed splitter when needed.
+
+Stages 2-5 are shared between deploy and upgrade flows, so the future
+`RSKOPCMSplitterUpgrade` is a mechanical lift — the bodies are
+unchanged, only the pre-stage-2 entry point differs (load existing
+chain instead of deploying a fresh proxy graph).
+
+**Interim deploy-rollup quality-of-life fixes (Phase 6 triage):**
+
+- `forge.go` passes `--gas-estimate-multiplier 110` (down from forge's default 130%) so that *implementation* contract deploys, which individually fit, also stop tripping the 6.8M cap on padded estimates. Worst-case raw estimate is ~6.0M (`OPContractsManagerStandardValidator`); 10% padding leaves ~6.6M comfortably under cap. This unblocks the `Deploy Implementations` step.
+- `steps.go` accepts `OPContractsManagerV2` / `opcmV2` as the OPCM state slot, since OPCM v1 fields are always zero in v1.16.7. `DeployOPChain.s.sol` casts the input opcm directly to `IOPContractsManagerV2`, so the v2 address is the right thing to thread through.
+
+### F2. `carry-on-safedb-restore-safe-head` re-port (deferred at Phase 5)
+
+Captured in `patches/optimism/SERIES.md`. Needs re-port against upstream's refactored `engine_controller.go` (renamed `safeHead → SafeL2Head`, added `superAuthority`, cross-safety levels). Not RSK-blocking; nice-to-have for restart resilience.
+
+### F3. `cmd/deploy-rollup` L2Genesis Input drift — DONE
+
+The `Generate L2 Genesis Allocs` step lives outside the patch series — it
+hand-builds a tuple literal in `cmd/deploy-rollup/forge.go` and feeds it
+to a generated `L2GenesisDump` wrapper script. Upstream's
+`L2Genesis.s.sol::Input` struct drifted between OP Stack versions:
+`deployCrossL2Inbox` was removed, `useInterop` and `devFeatureBitmap`
+(bytes32) were added. The Go side was 31 fields; upstream is 32, so
+`forge` rejected the call with `Function runWithDump(...) is not
+implemented in your script.`
+
+Fixed in `forge.go` (struct, `inputTupleSig`, tuple literal builder)
+and `steps.go` (input population). Devs adding new fields upstream will
+have to keep this in sync; consider regenerating from the Solidity ABI
+in a future cleanup.
 
 ---
 
@@ -480,7 +613,7 @@ This document lists the blockers encountered when adapting the OP Stack to use R
 - `opdeployer.go` - RSK testnet block time (~30s)
 - `create2.go` - RSK Cow account handling
 
-### cmd/rollup-node/
+### cmd/oprsk-sequencer/
 
 - `main.go` - ConfigPersistence fix, batcher integration, miner config, throttling disabled, `RPCKindBasic` for RSK, `L1TrustRPC`, `SkipSyncStartCheck`, wires `gorsk` `RSKGasPriceEstimatorFn` (with minimum legacy floor) for L1 `txmgr`
 

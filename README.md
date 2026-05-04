@@ -54,7 +54,7 @@ git submodule update --init --depth 1
 go build -o bin/deploy-rollup ./cmd/deploy-rollup
 
 # Build rollup-node
-go build -o bin/rollup-node ./cmd/rollup-node
+go build -o bin/rollup-node ./cmd/oprsk-sequencer
 
 # Build monitoring tools (optional)
 go build -o bin/rollup-monitor ./cmd/rollup-monitor

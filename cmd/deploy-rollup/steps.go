@@ -450,7 +450,10 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 	// Map script output field names to our state struct
 	// Script output uses various naming conventions
 	r.state.SetImplementationAddresses(&ImplementationAddresses{
-		OPCM:                          getAddr("OPContractsManager", "opcmAddress", "OPCM"),
+		// In op-batcher/v1.16.7+ the OPCM v1 fields are deprecated (always zero) and
+		// the new manager is OPCM v2. DeployOPChain.s.sol casts _input.opcm directly
+		// to IOPContractsManagerV2, so the v2 address goes into the OPCM slot.
+		OPCM:                          getAddr("OPContractsManagerV2", "opcmV2", "OPContractsManager", "opcmAddress", "OPCM"),
 		OpcmContractsContainerImpl:    getAddr("OPContractsManagerBPImplsContainerImpl", "OpcmContractsContainerImpl"),
 		OpcmGameTypeAdderImpl:         getAddr("OPContractsManagerGameTypeAdderImpl", "OpcmGameTypeAdderImpl"),
 		OpcmDeployerImpl:              getAddr("OPContractsManagerDeployerImpl", "OpcmDeployerImpl"),
@@ -581,8 +584,14 @@ func (r *Runner) deployOPChain(ctx context.Context, logger *StepLogger) error {
 	return nil
 }
 
-// deployOPChainSplit deploys the OP chain contracts using split deployment for RSK gas limit compatibility
-// This uses DeployOPChain.s.sol:runSplit which splits the monolithic deploy() into 13 separate transactions
+// deployOPChainSplit deploys the OP chain contracts using split deployment for
+// RSK gas limit compatibility.
+//
+// The script lives out-of-tree at oprsk-contracts/script/RSKDeployOPChain.s.sol
+// and decomposes OPContractsManagerV2.deploy(config) into a splitter contract
+// deploy + 5 stage transactions, each fitting under RSKj's RSKIP144 6.8M
+// per-tx sublist gas cap. See oprsk-contracts/PLAN.md for the design and
+// RSK_COMPATIBILITY_BLOCKERS.md (F1) for the upstream blocker this resolves.
 func (r *Runner) deployOPChainSplit(ctx context.Context, logger *StepLogger) error {
 	if r.state.Implementations == nil || r.state.Implementations.OPCM == "" {
 		return fmt.Errorf("implementations not deployed yet")
@@ -591,15 +600,19 @@ func (r *Runner) deployOPChainSplit(ctx context.Context, logger *StepLogger) err
 	logger.Printf("Deploying OP Chain contracts (split mode for RSK compatibility)...\n")
 	logger.Printf("OPCM: %s\n", r.state.Implementations.OPCM)
 	logger.Printf("L2 Chain ID: %d\n", r.cfg.L2ChainID)
-	logger.Printf("This will create 13 separate transactions to fit within RSK's 6.8M gas limit\n")
+	logger.Printf("This will create 8 separate transactions (1 splitter deploy + 7 stages)\n")
+	logger.Printf("each fitting under RSKj's RSKIP144 6.8M per-tx sublist gas cap.\n")
 
 	// Salt mixer is L2 chain ID as string
 	saltMixer := fmt.Sprintf("%d", r.cfg.L2ChainID)
 
-	// Run the forge script with runSplit instead of run
+	// Run the out-of-tree RSK driver script. The input ABI matches upstream
+	// `Types.DeployOPChainInput` byte-for-byte so the same SigArgs encoder
+	// works unchanged.
 	result, err := r.forge.RunScript(ctx, ForgeScriptInput{
-		Script: "scripts/deploy/DeployOPChain.s.sol:DeployOPChain",
-		Sig:    "runSplit((address,address,address,address,address,address,uint32,uint32,uint256,address,string,uint64,uint32,bytes32,uint256,uint256,uint64,uint64,bool,uint32,uint64,address,bool))",
+		WorkingDir: r.cfg.OPRSKContractsDir(),
+		Script:     "script/RSKDeployOPChain.s.sol:RSKDeployOPChain",
+		Sig:        "runSplit((address,address,address,address,address,address,uint32,uint32,uint256,address,string,uint64,uint32,bytes32,uint256,uint256,uint64,uint64,bool,uint32,uint64,address,bool))",
 		SigArgs: []string{
 			fmt.Sprintf("(%s,%s,%s,%s,%s,%s,%d,%d,%d,%s,%s,%d,%d,%s,%d,%d,%d,%d,%t,%d,%d,%s,%t)",
 				r.cfg.EOAAddress, // opChainProxyAdminOwner
@@ -727,17 +740,18 @@ func (r *Runner) runL2GenesisScript(ctx context.Context, outputPath string, logg
 		OperatorFeeVaultWithdrawalNetwork:        0,
 		GovernanceTokenOwner:                     r.cfg.EOAAddress,
 		Fork:                                     8, // Holocene
-		DeployCrossL2Inbox:                       false,
 		EnableGovernance:                         false,
 		FundDevAccounts:                          true,
 		UseRevenueShare:                          false,
 		ChainFeesRecipient:                       r.cfg.EOAAddress,
 		L1FeesDepositor:                          r.cfg.EOAAddress,
 		UseCustomGasToken:                        false,
+		UseInterop:                               false,
 		GasPayingTokenName:                       "",
 		GasPayingTokenSymbol:                     "",
 		NativeAssetLiquidityAmount:               0,
 		LiquidityControllerOwner:                 r.cfg.EOAAddress,
+		DevFeatureBitmap:                         "0x0000000000000000000000000000000000000000000000000000000000000000",
 	}
 
 	logger.Printf("Running L2Genesis script...\n")

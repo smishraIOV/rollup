@@ -11,7 +11,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/jurajpiar/rollup/internal/redact"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/redact"
 )
 
 // --- TOML config structs ---

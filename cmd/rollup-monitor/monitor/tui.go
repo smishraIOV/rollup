@@ -13,7 +13,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/jurajpiar/rollup/internal/keyderive"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/keyderive"
 
 	tea "github.com/charmbracelet/bubbletea"
 )

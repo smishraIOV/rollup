@@ -10,6 +10,8 @@ import (
 	"log"
 	"math/big"
 	"net/http"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
@@ -20,13 +22,31 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 )
 
-const (
-	L1RPC              = "http://localhost:4444"
-	L2RPC              = "http://localhost:8545"
-	OptimismPortalAddr = "0xD5E5b6619C9c790C0eF7363be4F5CEB146B0191E"
-	PrivateKeyHex      = "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-	BridgeAmount       = 10000000000000000 // 0.01 RBTC in wei
+// All values overridable via env vars so the binary can be reused across deploys
+// without recompiling.
+var (
+	L1RPC              = envOr("BRIDGE_TEST_L1_RPC", "http://localhost:4444")
+	L2RPC              = envOr("BRIDGE_TEST_L2_RPC", "http://localhost:8545")
+	OptimismPortalAddr = envOr("BRIDGE_TEST_PORTAL", "0xD5E5b6619C9c790C0eF7363be4F5CEB146B0191E")
+	PrivateKeyHex      = envOr("BRIDGE_TEST_PRIVATE_KEY", "ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
+	BridgeAmount       = envOrInt64("BRIDGE_TEST_AMOUNT", 10000000000000000) // 0.01 RBTC default
 )
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envOrInt64(key string, def int64) int64 {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	}
+	return def
+}
 
 func main() {
 	ctx := context.Background()

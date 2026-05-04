@@ -10,11 +10,8 @@
 go.work.sum
 !run_setup.sh
 !.gitignore
-!.gitmodules
-!/op-geth
-!/optimism
-!/rsk-service
-!/rsk-service/**
+!/.github
+!/.github/**
 !/completions
 !/completions/**
 
@@ -22,10 +19,10 @@ go.work.sum
 !/docs
 !/docs/**
 
-!gorsk
+!/rsk
+!/rsk/**
 
-!internal
-!internal/**
+!pre-mpv_refactor_refined.md
 
 # Additionally ignore debug binaries
 __debug_*

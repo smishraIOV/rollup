@@ -146,7 +146,6 @@ type ProposerTOML struct {
 type NodeTOML struct {
 	L1EpochPollInterval *Duration `toml:"l1_epoch_poll_interval"`
 	SafeDBPath          *string   `toml:"safe_db_path"`
-	RollupHalt          *string   `toml:"rollup_halt"`
 
 	L1      *NodeL1TOML     `toml:"l1"`
 	Beacon  *NodeBeaconTOML `toml:"beacon"`
@@ -520,9 +519,6 @@ func (t *NodeTOML) applyToNodeConfig(nodeCfg *config.Config) {
 	}
 	if t.SafeDBPath != nil {
 		nodeCfg.SafeDBPath = *t.SafeDBPath
-	}
-	if t.RollupHalt != nil {
-		nodeCfg.RollupHalt = *t.RollupHalt
 	}
 
 	t.L1.applyTo(nodeCfg)

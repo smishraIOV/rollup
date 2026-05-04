@@ -19,7 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
-	"github.com/jurajpiar/rollup/internal/redact"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/redact"
 )
 
 const weiPerRBTC = 1e18

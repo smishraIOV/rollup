@@ -14,7 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
-	"github.com/jurajpiar/rollup/internal/keyderive"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/keyderive"
 )
 
 // CheckStatus represents the result status of a health check.

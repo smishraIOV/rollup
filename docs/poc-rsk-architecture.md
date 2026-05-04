@@ -244,7 +244,7 @@ RSK is PoW; blocks can be reorged. The traversal retried receipts forever when a
 
 **Adaptation:** Detect hash mismatch after re-fetch by number; signal pipeline reset instead of spinning.
 
-### 6. No L1 finality labels (`cmd/rollup-node/main.go`)
+### 6. No L1 finality labels (`cmd/oprsk-sequencer/main.go`)
 
 RSK has no beacon chain; there are no `safe` or `finalized` L1 labels.
 

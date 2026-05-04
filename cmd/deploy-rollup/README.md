@@ -31,9 +31,17 @@ This tool deploys the complete OP Stack contract suite in 6 steps:
 
 ## Installation
 
+Single-command install (no clone required):
+
 ```bash
-# From the rollup repository root
-go build -o bin/deploy-rollup ./cmd/deploy-rollup
+go install github.com/ethereum-optimism/optimism/rsk/op-deployer/cmd/deploy-rollup@latest
+```
+
+Or from a clone of the optimism fork:
+
+```bash
+go build -o bin/deploy-rollup \
+  ./rsk/op-deployer/cmd/deploy-rollup    # from the optimism repo root
 ```
 
 ## Usage

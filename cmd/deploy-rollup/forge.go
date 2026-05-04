@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jurajpiar/rollup/internal/redact"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/redact"
 )
 
 // ForgeExecutor handles execution of forge scripts
@@ -40,6 +40,11 @@ type ForgeScriptInput struct {
 	SigArgs []string
 	// Environment variables to set
 	Env map[string]string
+	// WorkingDir overrides the forge project root (defaults to the
+	// contracts-bedrock package). Set this to run scripts from out-of-tree
+	// forge packages such as oprsk-contracts/ — when set, Script and the
+	// resulting broadcast/cache directories are resolved relative to it.
+	WorkingDir string
 }
 
 // ForgeScriptResult holds the result of running a forge script
@@ -55,22 +60,37 @@ type ForgeScriptResult struct {
 func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, logger *StepLogger) (*ForgeScriptResult, error) {
 	startTime := time.Now()
 
-	// Build forge command with RSK-specific flags
+	// Build forge command with RSK-specific flags.
+	//
+	// --gas-estimate-multiplier 110: Forge's default 130% padding pushes
+	// individual contract deploys (e.g. OPContractsManagerStandardValidator,
+	// OPContractsManagerV2, OptimismPortal2) above RSKj's RSKIP144 per-tx
+	// sublist gas cap of 6.8M, even though the unpadded estimates fit. 10%
+	// padding keeps the worst-case raw estimate (~6.0M) under 6.8M while
+	// still leaving enough cushion to avoid OOG on the actual broadcast.
 	args := []string{
 		"script",
 		input.Script,
 		"--rpc-url", f.cfg.RPCURL,
 		"--private-key", f.cfg.PrivateKeyWith0x(),
 		"--broadcast",
-		"--legacy", // RSK: Use legacy transaction format (no EIP-1559)
-		"--slow",   // RSK: Synchronous mode - wait for each tx to be mined
-		"-vvvv",    // Verbose output for debugging
+		"--legacy",                       // RSK: Use legacy transaction format (no EIP-1559)
+		"--slow",                         // RSK: Synchronous mode - wait for each tx to be mined
+		"--gas-estimate-multiplier", "110", // RSK: keep padded gas under 6.8M sublist cap
+		"-vvvv",                          // Verbose output for debugging
 	}
 
 	// Add signature and arguments if provided
 	if input.Sig != "" {
 		args = append(args, "--sig", input.Sig)
 		args = append(args, input.SigArgs...)
+	}
+
+	// Resolve the forge project root for this invocation. Out-of-tree
+	// callers (e.g. oprsk-contracts/) override f.contractsDir via WorkingDir.
+	workingDir := f.contractsDir
+	if input.WorkingDir != "" {
+		workingDir = input.WorkingDir
 	}
 
 	// Ensure forge's deployment-sequence cache directory exists.
@@ -80,13 +100,13 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 		scriptBase = scriptBase[:idx]
 	}
 	scriptBase = filepath.Base(scriptBase)
-	cacheDir := filepath.Join(f.contractsDir, "cache", scriptBase, fmt.Sprintf("%d", f.cfg.L1ChainID))
+	cacheDir := filepath.Join(workingDir, "cache", scriptBase, fmt.Sprintf("%d", f.cfg.L1ChainID))
 	if err := os.MkdirAll(cacheDir, 0755); err != nil {
 		logger.Printf("Warning: failed to create cache dir %s: %v\n", cacheDir, err)
 	}
 
 	cmd := exec.CommandContext(ctx, "forge", args...)
-	cmd.Dir = f.contractsDir
+	cmd.Dir = workingDir
 
 	// Set up environment
 	cmd.Env = os.Environ()
@@ -100,7 +120,7 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 	// Log command being executed (with secrets redacted)
 	cmdStr := redact.Command(append([]string{"forge"}, args...))
 	logger.Printf("=== Executing: %s ===\n", cmdStr)
-	logger.Printf("=== Working directory: %s ===\n", f.contractsDir)
+	logger.Printf("=== Working directory: %s ===\n", workingDir)
 	logger.Printf("=== Started at: %s ===\n\n", time.Now().Format(time.RFC3339))
 
 	// Capture both stdout and stderr
@@ -128,8 +148,8 @@ func (f *ForgeExecutor) RunScript(ctx context.Context, input ForgeScriptInput, l
 		Duration: duration,
 	}
 
-	// Find broadcast directory
-	result.BroadcastDir = f.findBroadcastDir(input.Script)
+	// Find broadcast directory (rooted at the script's working dir).
+	result.BroadcastDir = f.findBroadcastDirIn(workingDir, input.Script)
 
 	logger.Printf("\n=== Completed in %.1fs (success=%v) ===\n", duration.Seconds(), result.Success)
 
@@ -162,17 +182,18 @@ type L2GenesisInput struct {
 	OperatorFeeVaultWithdrawalNetwork        uint64 `json:"operatorFeeVaultWithdrawalNetwork"`
 	GovernanceTokenOwner                     string `json:"governanceTokenOwner"`
 	Fork                                     uint64 `json:"fork"`
-	DeployCrossL2Inbox                       bool   `json:"deployCrossL2Inbox"`
 	EnableGovernance                         bool   `json:"enableGovernance"`
 	FundDevAccounts                          bool   `json:"fundDevAccounts"`
 	UseRevenueShare                          bool   `json:"useRevenueShare"`
 	ChainFeesRecipient                       string `json:"chainFeesRecipient"`
 	L1FeesDepositor                          string `json:"l1FeesDepositor"`
 	UseCustomGasToken                        bool   `json:"useCustomGasToken"`
+	UseInterop                               bool   `json:"useInterop"`
 	GasPayingTokenName                       string `json:"gasPayingTokenName"`
 	GasPayingTokenSymbol                     string `json:"gasPayingTokenSymbol"`
 	NativeAssetLiquidityAmount               uint64 `json:"nativeAssetLiquidityAmount"`
 	LiquidityControllerOwner                 string `json:"liquidityControllerOwner"`
+	DevFeatureBitmap                         string `json:"devFeatureBitmap"` // bytes32 hex string (e.g. "0x000...000")
 }
 
 // RunL2GenesisScript runs the L2Genesis script to generate L2 genesis allocations.
@@ -209,9 +230,14 @@ contract L2GenesisDump is L2Genesis {
 	// ---- Build the tuple literal for forge ----
 	// forge script --sig parses each positional arg according to its type.
 	// Tuples must be in human-readable format: (val1,val2,...), NOT ABI-encoded hex.
-	const inputTupleSig = "(uint256,uint256,address,address,address,address,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,bool,bool,bool,bool,address,address,bool,string,string,uint256,address)"
+	const inputTupleSig = "(uint256,uint256,address,address,address,address,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,bool,bool,bool,address,address,bool,bool,string,string,uint256,address,bytes32)"
 
-	tupleLiteral := fmt.Sprintf(`(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%t,%s,%s,%t,"%s","%s",%d,%s)`,
+	devFeatureBitmap := input.DevFeatureBitmap
+	if devFeatureBitmap == "" {
+		devFeatureBitmap = "0x0000000000000000000000000000000000000000000000000000000000000000"
+	}
+
+	tupleLiteral := fmt.Sprintf(`(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%s,%s,%t,%t,"%s","%s",%d,%s,%s)`,
 		input.L1ChainID,
 		input.L2ChainID,
 		input.L1CrossDomainMessengerProxy,
@@ -232,17 +258,18 @@ contract L2GenesisDump is L2Genesis {
 		input.OperatorFeeVaultWithdrawalNetwork,
 		input.GovernanceTokenOwner,
 		input.Fork,
-		input.DeployCrossL2Inbox,
 		input.EnableGovernance,
 		input.FundDevAccounts,
 		input.UseRevenueShare,
 		input.ChainFeesRecipient,
 		input.L1FeesDepositor,
 		input.UseCustomGasToken,
+		input.UseInterop,
 		input.GasPayingTokenName,
 		input.GasPayingTokenSymbol,
 		input.NativeAssetLiquidityAmount,
 		input.LiquidityControllerOwner,
+		devFeatureBitmap,
 	)
 
 	// ---- Build forge command ----
@@ -293,21 +320,22 @@ contract L2GenesisDump is L2Genesis {
 	return result, nil
 }
 
-// findBroadcastDir finds the broadcast directory for a script
+// findBroadcastDir finds the broadcast directory for a script in the default
+// contracts-bedrock package.
 func (f *ForgeExecutor) findBroadcastDir(scriptPath string) string {
-	// Extract script file name from path
-	// e.g., "scripts/deploy/DeploySuperchain.s.sol:DeploySuperchain" -> "DeploySuperchain.s.sol"
-	scriptName := scriptPath
+	return f.findBroadcastDirIn(f.contractsDir, scriptPath)
+}
 
-	// Remove contract name suffix if present (e.g., ":DeploySuperchain")
+// findBroadcastDirIn finds the broadcast directory for a script under an
+// explicit forge project root (used by out-of-tree scripts such as the
+// oprsk-contracts/ runSplit driver).
+func (f *ForgeExecutor) findBroadcastDirIn(projectRoot, scriptPath string) string {
+	scriptName := scriptPath
 	if idx := strings.Index(scriptName, ":"); idx != -1 {
 		scriptName = scriptName[:idx]
 	}
-
-	// Get just the filename
 	scriptName = filepath.Base(scriptName)
-
-	return filepath.Join(f.cfg.BroadcastDir(), scriptName, fmt.Sprintf("%d", f.cfg.L1ChainID))
+	return filepath.Join(projectRoot, "broadcast", scriptName, fmt.Sprintf("%d", f.cfg.L1ChainID))
 }
 
 // ParseBroadcastJSON parses the latest broadcast JSON to extract deployed addresses.

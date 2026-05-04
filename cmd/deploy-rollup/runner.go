@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/jurajpiar/rollup/internal/redact"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/redact"
 )
 
 // Runner orchestrates the deployment process

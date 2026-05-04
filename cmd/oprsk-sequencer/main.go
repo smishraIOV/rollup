@@ -31,20 +31,17 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/urfave/cli/v2"
 
-	"github.com/jurajpiar/rollup/internal/keyderive"
-	rskethclient "gorsk/ethclient"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/keyderive"
+	oprsknodecfg "github.com/jurajpiar/rollup/rsk/nodecfg"
 
 	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
-	batcherconfig "github.com/ethereum-optimism/optimism/op-batcher/config"
 	"github.com/ethereum-optimism/optimism/op-batcher/flags"
 	"github.com/ethereum-optimism/optimism/op-node/config"
 	"github.com/ethereum-optimism/optimism/op-node/metrics"
 	opnode "github.com/ethereum-optimism/optimism/op-node/node"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
-	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/interop"
-	opsync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
 	ps "github.com/ethereum-optimism/optimism/op-proposer/proposer"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	opeth "github.com/ethereum-optimism/optimism/op-service/eth"
@@ -52,8 +49,6 @@ import (
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
-	"github.com/ethereum-optimism/optimism/op-service/sources"
-	"github.com/ethereum-optimism/optimism/op-service/txmgr"
 )
 
 func main() {
@@ -967,7 +962,7 @@ func initializeOpGeth(datadir string, genesis *core.Genesis) error {
 
 	// Initialize genesis block
 	var overrides core.ChainOverrides
-	_, hash, compatErr, err := core.SetupGenesisBlockWithOverride(chaindb, triedb, genesis, &overrides)
+	_, hash, compatErr, err := core.SetupGenesisBlockWithOverride(chaindb, triedb, genesis, &overrides, nil)
 	if err != nil {
 		return fmt.Errorf("failed to write genesis block: %w", err)
 	}
@@ -1162,27 +1157,29 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 		return nil, fmt.Errorf("failed to get L1 chain config: %w", err)
 	}
 
-	// Create op-node config with RSK defaults
+	if l1Beacon == "" {
+		log.Info("L1 Beacon API not provided, using dummy endpoint (PoW chain, will be ignored)")
+	}
+
+	// Wrap the L1 endpoint with the patch-0001 hook installer so the RSK
+	// adapters (oprsk/l1source) are wired into op-service/sources at L1Setup
+	// time. The L1 chain id from rollup config selects the chain-aware path.
+	var l1ChainID uint64
+	if rollupCfg.L1ChainID != nil {
+		l1ChainID = rollupCfg.L1ChainID.Uint64()
+	}
 	nodeCfg := &config.Config{
-		L1: &config.L1EndpointConfig{
-			L1NodeAddr:       l1RPC,
-			L1TrustRPC:       true,                 // RSK default: trust L1 RPC for PoW chains
-			L1RPCKind:        sources.RPCKindBasic, // RSK default: doesn't support eth_getBlockReceipts
-			RateLimit:        0,
-			BatchSize:        20,
-			HttpPollInterval: time.Millisecond * 100,
-			MaxConcurrency:   10,
-			CacheSize:        0,
+		L1: &oprsknodecfg.RSKL1Endpoint{
+			Inner:     oprsknodecfg.L1Endpoint(l1RPC),
+			L1ChainID: l1ChainID,
 		},
 		L2: &config.L2EndpointConfig{
 			L2EngineAddr:      engineEndpoint,
 			L2EngineJWTSecret: jwtSecret,
 		},
-		Driver: driver.Config{
-			VerifierConfDepth:  4, // RSK default: stay 4 L1 blocks (~2 min) behind the tip to avoid reorg-related receipt fetch failures
-			SequencerEnabled:   sequencer,
-			SequencerConfDepth: 2,
-		},
+		Beacon:            oprsknodecfg.L1Beacon(l1Beacon),
+		Driver:            oprsknodecfg.Driver(sequencer),
+		Sync:              oprsknodecfg.Sync(),
 		Rollup:            *rollupCfg,
 		L1ChainConfig:     l1ChainConfig,
 		ConfigPersistence: config.DisabledConfigPersistence{},
@@ -1191,27 +1188,12 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 			ListenPort:  9545,
 			EnableAdmin: true,
 		},
-		Sync: opsync.Config{
-			SyncMode:           opsync.CLSync,
-			SkipSyncStartCheck: true, // RSK default: skip L1-origin sanity checks
-		},
-		L1EpochPollInterval: 0, // RSK default: disabled
+		L1EpochPollInterval: oprsknodecfg.L1EpochPollInterval(),
 		SafeDBPath:          filepath.Join(datadir, "safedb"),
 		InteropConfig:       &interop.Config{},
 		Cancel: func(err error) {
 			log.Warn("op-node requested shutdown", "err", err)
 		},
-	}
-
-	// Set Beacon config with RSK defaults
-	l1BeaconAddr := l1Beacon
-	if l1BeaconAddr == "" {
-		l1BeaconAddr = "http://localhost:0"
-		log.Info("L1 Beacon API not provided, using dummy endpoint (PoW chain, will be ignored)")
-	}
-	nodeCfg.Beacon = &config.L1BeaconEndpointConfig{
-		BeaconAddr:        l1BeaconAddr,
-		BeaconCheckIgnore: true, // RSK default: ignore beacon checks for PoW chains
 	}
 
 	// Apply TOML config overrides (if provided)
@@ -1334,13 +1316,6 @@ func loadL1ChainConfigFromFile(path string, expectedChainID *big.Int) (*params.C
 	return genesis.Config, nil
 }
 
-// rskAlreadyPublishedErrs lists RSK-specific RPC error messages that indicate
-// a transaction is already in the mempool. These map to go-ethereum's
-// txpool.ErrAlreadyKnown ("already known") which uses different wording on RSK.
-var rskAlreadyPublishedErrs = []string{
-	"pending transaction with same hash already exists",
-}
-
 // startBatcher starts the batch submitter service
 func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer, globalLogLevel slog.Level) (*batcher.BatcherService, error) {
 	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
@@ -1378,29 +1353,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 		BatchType:              0,                  // SingularBatch
 		DataAvailabilityType:   flags.CalldataType, // RSK doesn't support blobs
 
-		TxMgrConfig: txmgr.CLIConfig{
-			L1RPCURL:                   l1RPC,
-			PrivateKey:                 privateKey,
-			NumConfirmations:           1,
-			SafeAbortNonceTooLowCount:  3,
-			FeeLimitMultiplier:         5,
-			FeeLimitThresholdGwei:      100.0,
-			MinTipCapGwei:              0,                // RSK uses legacy gas pricing; tip is not meaningful
-			MinBaseFeeGwei:             0,                // Let RSK's eth_gasPrice drive the fee (currently ~0.0076 gwei)
-			RebroadcastInterval:        35 * time.Second, // RSK ~30s blocks; no point rebroadcasting within one block
-			ResubmissionTimeout:        90 * time.Second, // ~3 RSK blocks before bumping fees
-			NetworkTimeout:             25 * time.Second, // RSK nodes respond slower than Ethereum
-			RetryInterval:              5 * time.Second,  // back off between retries to avoid overwhelming L1 RPC
-			MaxRetries:                 10,
-			TxSendTimeout:              0,
-			TxNotInMempoolTimeout:      3 * time.Minute,      // RSK mempool may be slow to reflect new txs
-			ReceiptQueryInterval:       5 * time.Second,      // poll receipts less aggressively
-			GasPriceEstimatorFn:        rskethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(big.NewInt(7_500_000)), // legacy GasPrice = tip+2*baseFee; floor 7.5M wei
-			UseLegacyTx:                true,                 // RSK doesn't support EIP-1559 tx type
-			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
-			L1RPCRateLimit:             2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
-			L1RPCBurst:                 10, // allow short bursts for fee bumps / startup
-		},
+		TxMgrConfig: oprsknodecfg.BatcherTxMgr(l1RPC, privateKey),
 
 		LogConfig: oplog.CLIConfig{
 			Level:  slog.LevelInfo,
@@ -1422,16 +1375,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			EnableAdmin: true,
 		},
 
-		ThrottleConfig: batcher.ThrottleConfig{
-			// Disable throttling - RSK doesn't support miner_setMaxDASize
-			ControllerType:      batcherconfig.StepControllerType,
-			LowerThreshold:      0, // 0 disables throttling
-			UpperThreshold:      0,
-			TxSizeLowerLimit:    0,
-			TxSizeUpperLimit:    0,
-			BlockSizeLowerLimit: 0,
-			BlockSizeUpperLimit: 0,
-		},
+		ThrottleConfig: oprsknodecfg.BatcherThrottle(),
 	}
 
 	// Apply global log level as baseline (per-component [batcher.log] overrides this)
@@ -1506,29 +1450,7 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 		ActiveSequencerCheckDuration: 5 * time.Second,
 		WaitNodeSync:                 false,
 
-		TxMgrConfig: txmgr.CLIConfig{
-			L1RPCURL:                   l1RPC,
-			PrivateKey:                 privateKey,
-			NumConfirmations:           1,
-			SafeAbortNonceTooLowCount:  3,
-			FeeLimitMultiplier:         5,
-			FeeLimitThresholdGwei:      100.0,
-			MinTipCapGwei:              0,                // RSK uses legacy gas pricing
-			MinBaseFeeGwei:             0,                // Let RSK's eth_gasPrice drive the fee
-			RebroadcastInterval:        35 * time.Second, // RSK ~30s blocks; no point rebroadcasting within one block
-			ResubmissionTimeout:        90 * time.Second, // ~3 RSK blocks before bumping fees
-			NetworkTimeout:             25 * time.Second, // RSK nodes respond slower than Ethereum
-			RetryInterval:              5 * time.Second,  // back off between retries to avoid overwhelming L1 RPC
-			MaxRetries:                 10,
-			TxSendTimeout:              0,
-			TxNotInMempoolTimeout:      3 * time.Minute,      // RSK mempool may be slow to reflect new txs
-			ReceiptQueryInterval:       5 * time.Second,      // poll receipts less aggressively
-			GasPriceEstimatorFn:        rskethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(big.NewInt(7_500_000)), // legacy GasPrice = tip+2*baseFee; floor 7.5M wei
-			UseLegacyTx:                true,                 // RSK doesn't support EIP-1559 tx type
-			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
-			L1RPCRateLimit:             2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
-			L1RPCBurst:                 10, // allow short bursts for fee bumps / startup
-		},
+		TxMgrConfig: oprsknodecfg.ProposerTxMgr(l1RPC, privateKey),
 
 		LogConfig: oplog.CLIConfig{
 			Level:  slog.LevelInfo,

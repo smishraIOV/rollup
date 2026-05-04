@@ -12,7 +12,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/jurajpiar/rollup/cmd/rollup-monitor/monitor"
-	"github.com/jurajpiar/rollup/internal/redact"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/redact"
 	"github.com/urfave/cli/v2"
 )
 

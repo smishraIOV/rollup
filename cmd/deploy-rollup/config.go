@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jurajpiar/rollup/internal/keyderive"
-	"github.com/jurajpiar/rollup/internal/redact"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/keyderive"
+	"github.com/jurajpiar/rollup/rsk/opdeployer/redact"
 	"github.com/urfave/cli/v2"
 )
 
@@ -191,7 +191,7 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 	}
 
 	// Auto-detect RSK testnet (chain ID 31) and set appropriate defaults
-	if cfg.L1ChainID == 31 {
+	if cfg.L1ChainID == 31 || cfg.L1ChainID == 33 {
 		if cfg.FoundryProfile == "" {
 			cfg.FoundryProfile = "rsk"
 		}
@@ -266,9 +266,20 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 	return cfg, nil
 }
 
-// ContractsDir returns the path to the contracts-bedrock directory
+// ContractsDir returns the path to the contracts-bedrock directory.
+//
+// WorkspaceFolder is the optimism repo root (this binary lives under
+// rsk/op-deployer/), so contracts paths resolve relative to it without
+// an extra "optimism" segment.
 func (c *Config) ContractsDir() string {
-	return filepath.Join(c.WorkspaceFolder, "optimism", "packages", "contracts-bedrock")
+	return filepath.Join(c.WorkspaceFolder, "packages", "contracts-bedrock")
+}
+
+// OPRSKContractsDir returns the path to the RSK Solidity package
+// (carries the OPCMv2 split-deploy splitter contract + Forge driver
+// script). See packages/contracts-rootstock/PLAN.md.
+func (c *Config) OPRSKContractsDir() string {
+	return filepath.Join(c.WorkspaceFolder, "packages", "contracts-rootstock")
 }
 
 // ContractsBuildHashPath returns the path to the file storing the last successful contracts build hash.
@@ -276,14 +287,14 @@ func (c *Config) ContractsBuildHashPath() string {
 	return filepath.Join(c.ContractsDir(), ".deploy-rollup-build-hash")
 }
 
-// OpNodeDir returns the path to the op-node directory
+// OpNodeDir returns the path to the op-node directory.
 func (c *Config) OpNodeDir() string {
-	return filepath.Join(c.WorkspaceFolder, "optimism", "op-node")
+	return filepath.Join(c.WorkspaceFolder, "op-node")
 }
 
-// OptimismDir returns the path to the optimism directory
+// OptimismDir returns the optimism repo root (== WorkspaceFolder).
 func (c *Config) OptimismDir() string {
-	return filepath.Join(c.WorkspaceFolder, "optimism")
+	return c.WorkspaceFolder
 }
 
 // LogPath returns the path to a log file
@@ -389,56 +400,47 @@ func getOrDefault(value, defaultValue string) string {
 	return value
 }
 
-// findWorkspaceRoot finds the rollup workspace root by looking for go.mod with the rollup module
+// findWorkspaceRoot finds the optimism repo root.
+//
+// This binary lives at optimism/rsk/op-deployer/cmd/deploy-rollup, so the
+// "workspace" we care about is the optimism repo itself: it's where
+// packages/contracts-bedrock and packages/contracts-rootstock are rooted.
 func findWorkspaceRoot() (string, error) {
-	// Try multiple starting points
 	startDirs := []string{}
-
-	// 1. Current working directory
 	if cwd, err := os.Getwd(); err == nil {
 		startDirs = append(startDirs, cwd)
 	}
-
-	// 2. Executable path (useful when running from debugger)
 	if execPath, err := os.Executable(); err == nil {
 		startDirs = append(startDirs, filepath.Dir(execPath))
 	}
-
-	// Try each starting point
 	for _, startDir := range startDirs {
 		if root := walkUpToFindRoot(startDir); root != "" {
 			return root, nil
 		}
 	}
-
-	// Fallback to current working directory
 	return os.Getwd()
 }
 
-// walkUpToFindRoot walks up the directory tree to find the workspace root
+// walkUpToFindRoot walks up the directory tree until it finds the
+// optimism repo root: a directory whose go.mod declares
+// `module github.com/ethereum-optimism/optimism` AND that contains
+// packages/contracts-bedrock. Both checks are required because the
+// optimism module path is also imported by sibling go.mod files
+// inside the repo (testdata fixtures, etc).
 func walkUpToFindRoot(startDir string) string {
 	dir := startDir
-
 	for {
-		// Check for go.mod with rollup module
 		goModPath := filepath.Join(dir, "go.mod")
 		if _, err := os.Stat(goModPath); err == nil {
 			content, err := os.ReadFile(goModPath)
-			if err == nil && strings.Contains(string(content), "github.com/jurajpiar/rollup") {
-				return dir
+			if err == nil && strings.Contains(string(content), "module github.com/ethereum-optimism/optimism\n") {
+				if info, err := os.Stat(filepath.Join(dir, "packages", "contracts-bedrock")); err == nil && info.IsDir() {
+					return dir
+				}
 			}
 		}
-
-		// Check for optimism/op-deployer directory structure
-		deployerPath := filepath.Join(dir, "optimism", "packages", "contracts-bedrock")
-		if info, err := os.Stat(deployerPath); err == nil && info.IsDir() {
-			return dir
-		}
-
-		// Go up one level
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			// Reached filesystem root
 			return ""
 		}
 		dir = parent
