@@ -172,6 +172,11 @@ Features:
 				Value:   false,
 				EnvVars: []string{"DEPLOY_DISPUTE_GAME"},
 			},
+			&cli.StringFlag{
+				Name:    "contracts-root",
+				Usage:   "Path to the patched optimism repo (containing packages/contracts-bedrock). Auto-detected from sibling ../optimism if unset.",
+				EnvVars: []string{"OPTIMISM_DIR", "CONTRACTS_ROOT"},
+			},
 			&cli.BoolFlag{
 				Name:    "estimate-sizes",
 				Usage:   "Build contracts and report deployed bytecode sizes (does not deploy)",

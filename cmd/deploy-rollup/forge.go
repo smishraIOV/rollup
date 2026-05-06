@@ -184,9 +184,6 @@ type L2GenesisInput struct {
 	Fork                                     uint64 `json:"fork"`
 	EnableGovernance                         bool   `json:"enableGovernance"`
 	FundDevAccounts                          bool   `json:"fundDevAccounts"`
-	UseRevenueShare                          bool   `json:"useRevenueShare"`
-	ChainFeesRecipient                       string `json:"chainFeesRecipient"`
-	L1FeesDepositor                          string `json:"l1FeesDepositor"`
 	UseCustomGasToken                        bool   `json:"useCustomGasToken"`
 	UseInterop                               bool   `json:"useInterop"`
 	GasPayingTokenName                       string `json:"gasPayingTokenName"`
@@ -230,14 +227,14 @@ contract L2GenesisDump is L2Genesis {
 	// ---- Build the tuple literal for forge ----
 	// forge script --sig parses each positional arg according to its type.
 	// Tuples must be in human-readable format: (val1,val2,...), NOT ABI-encoded hex.
-	const inputTupleSig = "(uint256,uint256,address,address,address,address,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,bool,bool,bool,address,address,bool,bool,string,string,uint256,address,bytes32)"
+	const inputTupleSig = "(uint256,uint256,address,address,address,address,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,uint256,address,uint256,bool,bool,bool,bool,string,string,uint256,address,bytes32)"
 
 	devFeatureBitmap := input.DevFeatureBitmap
 	if devFeatureBitmap == "" {
 		devFeatureBitmap = "0x0000000000000000000000000000000000000000000000000000000000000000"
 	}
 
-	tupleLiteral := fmt.Sprintf(`(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%s,%s,%t,%t,"%s","%s",%d,%s,%s)`,
+	tupleLiteral := fmt.Sprintf(`(%d,%d,%s,%s,%s,%s,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%d,%s,%d,%t,%t,%t,%t,"%s","%s",%d,%s,%s)`,
 		input.L1ChainID,
 		input.L2ChainID,
 		input.L1CrossDomainMessengerProxy,
@@ -260,9 +257,6 @@ contract L2GenesisDump is L2Genesis {
 		input.Fork,
 		input.EnableGovernance,
 		input.FundDevAccounts,
-		input.UseRevenueShare,
-		input.ChainFeesRecipient,
-		input.L1FeesDepositor,
 		input.UseCustomGasToken,
 		input.UseInterop,
 		input.GasPayingTokenName,

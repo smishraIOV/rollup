@@ -325,12 +325,12 @@ func logContractSizes(logger *StepLogger, sizes []ContractSizeInfo, gasLimit uin
 // runEstimateSizes is the action for --estimate-sizes mode.
 // It reports contract sizes from forge artifacts, only rebuilding when sources have changed.
 func runEstimateSizes(cliCtx *cli.Context) error {
-	workspaceRoot, err := findWorkspaceRoot()
+	optimismRoot, err := findWorkspaceRoot(cliCtx.String("contracts-root"))
 	if err != nil {
 		return fmt.Errorf("failed to find workspace root: %w", err)
 	}
 
-	contractsDir := filepath.Join(workspaceRoot, "optimism", "packages", "contracts-bedrock")
+	contractsDir := filepath.Join(optimismRoot, "packages", "contracts-bedrock")
 	buildHashPath := filepath.Join(contractsDir, buildHashFileName)
 
 	// Check if a rebuild is needed by comparing source hashes

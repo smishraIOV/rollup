@@ -93,8 +93,8 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		return nil, err
 	}
 
-	// Get workspace folder - find the rollup root by looking for go.mod
-	workspaceFolder, err := findWorkspaceRoot()
+	// Get workspace folder - find the optimism root (contracts-bedrock host).
+	workspaceFolder, err := findWorkspaceRoot(cliCtx.String("contracts-root"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to find workspace root: %w", err)
 	}
@@ -400,12 +400,32 @@ func getOrDefault(value, defaultValue string) string {
 	return value
 }
 
-// findWorkspaceRoot finds the optimism repo root.
+// findWorkspaceRoot finds the optimism repo root (the directory that
+// contains packages/contracts-bedrock).
 //
-// This binary lives at optimism/rsk/op-deployer/cmd/deploy-rollup, so the
-// "workspace" we care about is the optimism repo itself: it's where
-// packages/contracts-bedrock and packages/contracts-rootstock are rooted.
-func findWorkspaceRoot() (string, error) {
+// Resolution order:
+//  1. If override is non-empty, validate and return it.
+//  2. Walk up from cwd / the binary path looking for an optimism repo
+//     root directly (go.mod declares module github.com/ethereum-optimism/optimism
+//     AND packages/contracts-bedrock exists).
+//  3. Walk up to the rollup repo root (go.mod declares the rollup module),
+//     then check ./optimism and ../optimism for an optimism repo root.
+//
+// The sibling-clone case (../optimism) is the expected production layout
+// after the optimism submodule was retired; ./optimism is kept for
+// historical layouts.
+func findWorkspaceRoot(override string) (string, error) {
+	if override != "" {
+		if isOptimismRoot(override) {
+			abs, err := filepath.Abs(override)
+			if err != nil {
+				return "", fmt.Errorf("--contracts-root %q: %w", override, err)
+			}
+			return abs, nil
+		}
+		return "", fmt.Errorf("--contracts-root %q does not look like an optimism repo (no packages/contracts-bedrock)", override)
+	}
+
 	startDirs := []string{}
 	if cwd, err := os.Getwd(); err == nil {
 		startDirs = append(startDirs, cwd)
@@ -413,31 +433,66 @@ func findWorkspaceRoot() (string, error) {
 	if execPath, err := os.Executable(); err == nil {
 		startDirs = append(startDirs, filepath.Dir(execPath))
 	}
+
+	// Direct match: cwd is inside an optimism checkout.
 	for _, startDir := range startDirs {
-		if root := walkUpToFindRoot(startDir); root != "" {
+		if root := walkUpToFindOptimismRoot(startDir); root != "" {
 			return root, nil
 		}
 	}
-	return os.Getwd()
-}
 
-// walkUpToFindRoot walks up the directory tree until it finds the
-// optimism repo root: a directory whose go.mod declares
-// `module github.com/ethereum-optimism/optimism` AND that contains
-// packages/contracts-bedrock. Both checks are required because the
-// optimism module path is also imported by sibling go.mod files
-// inside the repo (testdata fixtures, etc).
-func walkUpToFindRoot(startDir string) string {
-	dir := startDir
-	for {
-		goModPath := filepath.Join(dir, "go.mod")
-		if _, err := os.Stat(goModPath); err == nil {
-			content, err := os.ReadFile(goModPath)
-			if err == nil && strings.Contains(string(content), "module github.com/ethereum-optimism/optimism\n") {
-				if info, err := os.Stat(filepath.Join(dir, "packages", "contracts-bedrock")); err == nil && info.IsDir() {
-					return dir
+	// Indirect: cwd is inside the rollup repo; find rollup root, then
+	// look for optimism as a child or sibling.
+	for _, startDir := range startDirs {
+		if rollupRoot := walkUpToFindRollupRoot(startDir); rollupRoot != "" {
+			for _, candidate := range []string{
+				filepath.Join(rollupRoot, "optimism"),       // legacy submodule layout
+				filepath.Join(rollupRoot, "..", "optimism"), // sibling clone (current)
+			} {
+				if isOptimismRoot(candidate) {
+					return filepath.Abs(candidate)
 				}
 			}
+		}
+	}
+
+	return "", fmt.Errorf("could not find optimism repo: pass --contracts-root or clone it as ../optimism")
+}
+
+// isOptimismRoot reports whether dir looks like the patched optimism repo
+// root: contains packages/contracts-bedrock and a go.mod declaring the
+// upstream optimism module path.
+func isOptimismRoot(dir string) bool {
+	if info, err := os.Stat(filepath.Join(dir, "packages", "contracts-bedrock")); err != nil || !info.IsDir() {
+		return false
+	}
+	content, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(content), "module github.com/ethereum-optimism/optimism\n")
+}
+
+func walkUpToFindOptimismRoot(startDir string) string {
+	dir := startDir
+	for {
+		if isOptimismRoot(dir) {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func walkUpToFindRollupRoot(startDir string) string {
+	dir := startDir
+	for {
+		content, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+		if err == nil && strings.Contains(string(content), "module github.com/jurajpiar/rollup\n") {
+			return dir
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {

@@ -742,9 +742,6 @@ func (r *Runner) runL2GenesisScript(ctx context.Context, outputPath string, logg
 		Fork:                                     8, // Holocene
 		EnableGovernance:                         false,
 		FundDevAccounts:                          true,
-		UseRevenueShare:                          false,
-		ChainFeesRecipient:                       r.cfg.EOAAddress,
-		L1FeesDepositor:                          r.cfg.EOAAddress,
 		UseCustomGasToken:                        false,
 		UseInterop:                               false,
 		GasPayingTokenName:                       "",
