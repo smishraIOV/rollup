@@ -25,23 +25,29 @@ This tool deploys the complete OP Stack contract suite in 6 steps:
 
 ## Prerequisites
 
-- Go 1.21+
+- Go (version pinned in `go.mod`)
 - [Foundry](https://book.getfoundry.sh/) (`forge` and `cast` must be in PATH)
-- Access to the Optimism monorepo (included as submodule at `./optimism`)
+- A clone of the patched optimism fork as a sibling of this repo, for the contracts:
+  ```bash
+  git clone git@github.com:jurajpiar/optimism.git ../optimism
+  ```
+  `deploy-rollup` reads forge artifacts from `../optimism/packages/contracts-bedrock/forge-artifacts/`. The `forge build` step inside that tree runs automatically before deploy unless cached.
 
-## Installation
+## Running
 
-Single-command install (no clone required):
+This binary is **not** part of the published release artifacts — it's run from a clone of this repo by an operator at chain-genesis time, not deployed to infra.
 
 ```bash
-go install github.com/ethereum-optimism/optimism/rsk/op-deployer/cmd/deploy-rollup@latest
+git clone git@github.com:jurajpiar/rollup.git
+cd rollup
+go run ./cmd/deploy-rollup [flags...]
 ```
 
-Or from a clone of the optimism fork:
+Or build a local binary if you'd rather run it that way:
 
 ```bash
-go build -o bin/deploy-rollup \
-  ./rsk/op-deployer/cmd/deploy-rollup    # from the optimism repo root
+go build -o bin/deploy-rollup ./cmd/deploy-rollup
+./bin/deploy-rollup [flags...]
 ```
 
 ## Usage
@@ -128,7 +134,7 @@ Most role addresses default to the `--eoa-address` value. **Batcher and proposer
 | `--batcher` | `BATCHER` | Derived | Batcher address |
 | `--fund-roles` | `FUND_ROLES` | `false` | Fund derived batcher/proposer from deployer key |
 
-When `--fund-roles` is set, the tool sends `--fund-amount` (default `10ether`) to each derived role account before deployment, using the deployer key. Use `rollup-node --master-private-key` at runtime so the node derives the same signing keys.
+When `--fund-roles` is set, the tool sends `--fund-amount` (default `10ether`) to each derived role account before deployment, using the deployer key. Use `oprsk-sequencer --master-private-key` at runtime so the node derives the same signing keys.
 
 ### Contract Size Estimation
 
@@ -235,16 +241,18 @@ go build -o bin/deploy-rollup ./cmd/deploy-rollup
 
 ```
 cmd/deploy-rollup/
-├── main.go      # CLI entry point and flag definitions
-├── config.go    # Configuration handling
-├── runner.go    # Main deployment orchestration
-├── steps.go     # Individual deployment step implementations
-├── forge.go     # Foundry (forge/cast) execution wrapper
-├── state.go     # Deployment state persistence
-├── sizes.go     # Contract size estimation from forge artifacts
-├── output.go    # Console output formatting
-├── tools.go     # Tool availability checks
-└── create2.go   # CREATE2 factory deployment
+├── main.go         # CLI entry point and flag definitions
+├── config.go       # Configuration handling
+├── runner.go       # Main deployment orchestration
+├── steps.go        # Individual deployment step implementations
+├── forge.go        # Foundry (forge/cast) execution wrapper
+├── genesis.go      # Genesis JSON generation
+├── opdeployer.go   # OPCM deployment helpers
+├── state.go        # Deployment state persistence
+├── sizes.go        # Contract size estimation from forge artifacts
+├── output.go       # Console output formatting
+├── tools.go        # Tool availability checks
+└── create2.go      # CREATE2 factory deployment
 ```
 
 ## License

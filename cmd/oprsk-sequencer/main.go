@@ -49,12 +49,21 @@ import (
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
+
+	opservice "github.com/ethereum-optimism/optimism/op-service"
+)
+
+var (
+	Version   = "v0.0.0"
+	GitCommit = ""
+	GitDate   = ""
 )
 
 func main() {
 	app := &cli.App{
-		Name:  "rollup-node",
-		Usage: "Run op-geth execution layer and op-node consensus layer as a single rollup node",
+		Name:    "oprsk-sequencer",
+		Version: opservice.FormatVersion(Version, GitCommit, GitDate, ""),
+		Usage:   "Run op-geth execution layer and op-node consensus layer as a single rollup node",
 		Flags: []cli.Flag{
 			&cli.StringFlag{
 				Name:    "l1-rpc",

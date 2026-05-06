@@ -39,7 +39,14 @@ jobs:
         run: |
           mkdir -p dist
           out="dist/${{ matrix.binary }}-${{ matrix.arch.goos }}-${{ matrix.arch.goarch }}"
-          go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/${{ matrix.binary }}
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="dev-${GITHUB_SHA::7}"
+          fi
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.GitCommit=${GITHUB_SHA} -X main.GitDate=${DATE}"
+          go build -trimpath -ldflags="${LDFLAGS}" -o "$out" ./cmd/${{ matrix.binary }}
           (cd dist && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
 
       - uses: actions/upload-artifact@v4
