@@ -31,8 +31,9 @@ import (
 	"github.com/ethereum/go-ethereum/triedb"
 	"github.com/urfave/cli/v2"
 
-	"github.com/jurajpiar/rollup/internal/keyderive"
 	rskethclient "gorsk/ethclient"
+
+	"github.com/jurajpiar/rollup/internal/keyderive"
 
 	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
 	batcherconfig "github.com/ethereum-optimism/optimism/op-batcher/config"
@@ -1362,7 +1363,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 		L2EthRpc:  []string{l2RPC},
 		RollupRpc: []string{rollupRPC},
 
-		MaxChannelDuration:     0,
+		MaxChannelDuration:     10,
 		SubSafetyMargin:        10,
 		PollInterval:           2 * time.Second,
 		MaxPendingTransactions: 1,
@@ -1393,10 +1394,10 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 			RetryInterval:              5 * time.Second,  // back off between retries to avoid overwhelming L1 RPC
 			MaxRetries:                 10,
 			TxSendTimeout:              0,
-			TxNotInMempoolTimeout:      3 * time.Minute,      // RSK mempool may be slow to reflect new txs
-			ReceiptQueryInterval:       5 * time.Second,      // poll receipts less aggressively
+			TxNotInMempoolTimeout:      3 * time.Minute,                                                                     // RSK mempool may be slow to reflect new txs
+			ReceiptQueryInterval:       5 * time.Second,                                                                     // poll receipts less aggressively
 			GasPriceEstimatorFn:        rskethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(big.NewInt(7_500_000)), // legacy GasPrice = tip+2*baseFee; floor 7.5M wei
-			UseLegacyTx:                true,                 // RSK doesn't support EIP-1559 tx type
+			UseLegacyTx:                true,                                                                                // RSK doesn't support EIP-1559 tx type
 			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
 			L1RPCRateLimit:             2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
 			L1RPCBurst:                 10, // allow short bursts for fee bumps / startup
@@ -1521,10 +1522,10 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 			RetryInterval:              5 * time.Second,  // back off between retries to avoid overwhelming L1 RPC
 			MaxRetries:                 10,
 			TxSendTimeout:              0,
-			TxNotInMempoolTimeout:      3 * time.Minute,      // RSK mempool may be slow to reflect new txs
-			ReceiptQueryInterval:       5 * time.Second,      // poll receipts less aggressively
+			TxNotInMempoolTimeout:      3 * time.Minute,                                                                     // RSK mempool may be slow to reflect new txs
+			ReceiptQueryInterval:       5 * time.Second,                                                                     // poll receipts less aggressively
 			GasPriceEstimatorFn:        rskethclient.RSKGasPriceEstimatorFnWithMinimumLegacyGasPrice(big.NewInt(7_500_000)), // legacy GasPrice = tip+2*baseFee; floor 7.5M wei
-			UseLegacyTx:                true,                 // RSK doesn't support EIP-1559 tx type
+			UseLegacyTx:                true,                                                                                // RSK doesn't support EIP-1559 tx type
 			AlreadyPublishedCustomErrs: rskAlreadyPublishedErrs,
 			L1RPCRateLimit:             2,  // 2 req/s sustained; prevents overwhelming RSK L1 nodes
 			L1RPCBurst:                 10, // allow short bursts for fee bumps / startup
