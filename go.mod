@@ -239,4 +239,4 @@ require (
 
 replace github.com/ethereum/go-ethereum => github.com/ethereum-optimism/op-geth v1.101702.2-rc.2
 
-replace github.com/ethereum-optimism/optimism => github.com/jurajpiar/optimism v1.17.1-0.20260506123253-d4869b1aa210
+replace github.com/ethereum-optimism/optimism => github.com/jurajpiar/optimism v1.17.1-0.20260507134257-17cbf391c7bd
