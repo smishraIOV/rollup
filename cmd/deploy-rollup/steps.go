@@ -913,12 +913,6 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 	// Format: 0x00e5b74a... where the last bytes encode the chain ID
 	batchInboxAddress := computeBatchInboxAddress(uint64(r.cfg.L2ChainID))
 
-	// Get protocol versions address
-	protocolVersionsAddress := ""
-	if r.state.Superchain != nil {
-		protocolVersionsAddress = r.state.Superchain.ProtocolVersionsProxy
-	}
-
 	// Create rollup.json with L1 genesis block info and computed L2 genesis hash
 	rollupPath := filepath.Join(r.cfg.WorkDir, "rollup.json")
 	rollup := map[string]interface{}{
@@ -960,7 +954,6 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 		"batch_inbox_address":       batchInboxAddress,
 		"deposit_contract_address":  r.state.OpChain.OptimismPortalProxy,
 		"l1_system_config_address":  r.state.OpChain.SystemConfigProxy,
-		"protocol_versions_address": protocolVersionsAddress,
 		"chain_op_config": map[string]interface{}{
 			"eip1559Elasticity":        6,
 			"eip1559Denominator":       50,
