@@ -495,6 +495,9 @@ func fundRoleAccountsIfNeeded(ctx context.Context, cfg *Config) error {
 	if cfg.Proposer != "" && cfg.Proposer != cfg.EOAAddress {
 		roles = append(roles, roleAccount{"proposer", cfg.Proposer})
 	}
+	if cfg.Challenger != "" && cfg.Challenger != cfg.EOAAddress {
+		roles = append(roles, roleAccount{"challenger", cfg.Challenger})
+	}
 
 	if len(roles) == 0 {
 		printStatus("No separate role accounts to fund (all roles use EOA)")

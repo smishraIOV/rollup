@@ -100,7 +100,7 @@ Features:
 			},
 			&cli.StringFlag{
 				Name:    "challenger",
-				Usage:   "Challenger address (defaults to EOA_ADDRESS)",
+				Usage:   "Challenger address (derived from --private-key if not set, same scheme as --batcher / --proposer)",
 				EnvVars: []string{"CHALLENGER"},
 			},
 			&cli.StringFlag{

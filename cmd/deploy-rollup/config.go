@@ -35,10 +35,14 @@ type Config struct {
 	Proposer                  string
 	Batcher                   string
 
-	// Derived private keys for batcher and proposer (hex, no 0x prefix).
-	// Populated when addresses are derived from the master private key.
-	BatcherPrivateKey  string
-	ProposerPrivateKey string
+	// Derived private keys for batcher, proposer, and challenger (hex, no
+	// 0x prefix). Populated when their addresses are derived from the master
+	// private key (i.e. the operator did not pass an explicit --batcher /
+	// --proposer / --challenger). Used by --fund-roles to seed the derived
+	// accounts before deployment.
+	BatcherPrivateKey    string
+	ProposerPrivateKey   string
+	ChallengerPrivateKey string
 
 	// Paths
 	WorkspaceFolder string
@@ -119,11 +123,14 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		workDir = filepath.Join(workspaceFolder, folderName)
 	}
 
-	// Derive batcher/proposer addresses from the master private key when not
-	// explicitly set. This gives each role its own L1 nonce space.
+	// Derive batcher/proposer/challenger addresses from the master private
+	// key when not explicitly set. This gives each role its own L1 nonce
+	// space and lets the corresponding oprsk-* binary recover the same key
+	// at runtime via the same keccak256 derivation.
 	batcherAddr := cliCtx.String("batcher")
 	proposerAddr := cliCtx.String("proposer")
-	var batcherPrivKey, proposerPrivKey string
+	challengerAddr := cliCtx.String("challenger")
+	var batcherPrivKey, proposerPrivKey, challengerPrivKey string
 
 	if batcherAddr == "" {
 		key, addr, err := keyderive.DeriveKey(privateKey, keyderive.RoleBatcher)
@@ -141,6 +148,14 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		proposerAddr = addr.Hex()
 		proposerPrivKey = key
 	}
+	if challengerAddr == "" {
+		key, addr, err := keyderive.DeriveKey(privateKey, keyderive.RoleChallenger)
+		if err != nil {
+			return nil, fmt.Errorf("failed to derive challenger key: %w", err)
+		}
+		challengerAddr = addr.Hex()
+		challengerPrivKey = key
+	}
 
 	cfg := &Config{
 		L1ChainID:   cliCtx.Int("l1-chain-id"),
@@ -156,12 +171,13 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		ProtocolVersionsOwner:     getOrDefault(cliCtx.String("protocol-versions-owner"), eoaAddress),
 		Guardian:                  getOrDefault(cliCtx.String("guardian"), eoaAddress),
 		UpgradeController:         getOrDefault(cliCtx.String("upgrade-controller"), eoaAddress),
-		Challenger:                getOrDefault(cliCtx.String("challenger"), eoaAddress),
+		Challenger:                challengerAddr,
 		Proposer:                  proposerAddr,
 		Batcher:                   batcherAddr,
 
-		BatcherPrivateKey:  batcherPrivKey,
-		ProposerPrivateKey: proposerPrivKey,
+		BatcherPrivateKey:    batcherPrivKey,
+		ProposerPrivateKey:   proposerPrivKey,
+		ChallengerPrivateKey: challengerPrivKey,
 
 		WorkspaceFolder: workspaceFolder,
 		WorkDir:         workDir,

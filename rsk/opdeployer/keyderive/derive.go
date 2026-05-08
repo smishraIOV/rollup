@@ -17,8 +17,9 @@ import (
 
 // Well-known role names.
 const (
-	RoleBatcher  = "batcher"
-	RoleProposer = "proposer"
+	RoleBatcher    = "batcher"
+	RoleProposer   = "proposer"
+	RoleChallenger = "challenger"
 )
 
 // DeriveKey deterministically derives a child private key for the given role

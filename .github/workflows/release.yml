@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        binary: [oprsk-sequencer, oprsk-batcher, oprsk-proposer]
+        binary: [oprsk-sequencer, oprsk-batcher, oprsk-proposer, oprsk-challenger]
         arch:
           - { runner: ubuntu-24.04,     goos: linux, goarch: amd64 }
           - { runner: ubuntu-24.04-arm, goos: linux, goarch: arm64 }

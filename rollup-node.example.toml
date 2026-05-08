@@ -273,6 +273,77 @@
 
 
 # ==============================================================================
+# Challenger (oprsk-challenger) configuration
+# ==============================================================================
+# Run via: oprsk-challenger --config rollup-node.toml
+# In a permissioned setup the challenger doesn't dispute claims — it just
+# resolves expired games (resolveClaim + resolve) so withdrawals can finalize,
+# and optionally claims back the proposer's bonded WETH (claimCredit).
+[challenger]
+# enabled = false
+
+# WARNING: storing private keys in config files risks secret leaks.
+# Ensure this file has restricted permissions and is NOT committed to version control.
+# Alternatively, set master_private_key above to auto-derive this key.
+# private_key = ""
+
+# How often the challenger sweeps the DGF for games to resolve / bonds to claim.
+# Defaulting to 25s matches a typical RSK L1 block time so we don't hammer the RPC.
+# poll_interval = "25s"
+
+# DisputeGameFactory contract address on L1.
+# Auto-discovered from deployment_state.json in workdir (opChain.disputeGameFactoryProxy)
+# when unset, same as the proposer.
+# dgf_address = ""
+
+# Cap on how many of the most-recent games are inspected per sweep.
+# 0 = scan every game (expensive on long-running chains).
+# max_games_to_check = 100
+
+# When true, calls claimCredit() on resolved games for each address in
+# credit_recipients after disputeGameFinalityDelaySeconds has elapsed.
+# claim_bonds = true
+
+# Addresses to claim bond credit for. Defaults to the proposer address derived
+# from master_private_key (the only role that locks bonds in a permissioned setup).
+# Override only if you have additional bonded addresses to drain.
+# credit_recipients = ["0xabc...", "0xdef..."]
+
+# Challenger transaction manager settings.
+[challenger.txmgr]
+# num_confirmations = 1
+# safe_abort_nonce_too_low_count = 3
+# fee_limit_multiplier = 5
+# fee_limit_threshold_gwei = 100.0
+# min_tip_cap_gwei = 0.0
+# min_base_fee_gwei = 0.0
+# max_tip_cap_gwei = 0.0
+# max_base_fee_gwei = 0.0
+# rebroadcast_interval = "12s"
+# resubmission_timeout = "48s"
+# network_timeout = "10s"
+# retry_interval = "1s"
+
+# Challenger logging settings.
+[challenger.log]
+# level = "info"       # trace, debug, info, warn, error, crit
+# color = true
+# format = "terminal"
+
+# Challenger metrics settings (Prometheus).
+[challenger.metrics]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 7302
+
+# Challenger pprof settings.
+[challenger.pprof]
+# enabled = false
+# listen_addr = "0.0.0.0"
+# listen_port = 6062
+
+
+# ==============================================================================
 # Node (op-node consensus layer) configuration
 # ==============================================================================
 [node]

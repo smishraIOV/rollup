@@ -1,16 +1,18 @@
-// drain-roles sweeps the L1 ETH balance of the batcher and/or proposer accounts
-// back to a target address (defaults to the master account).
+// drain-roles sweeps the L1 ETH balance of the batcher, proposer, and/or
+// challenger accounts back to a target address (defaults to the master
+// account).
 //
 // Keys are either provided explicitly or derived from a master key using the
 // same deterministic derivation used by deploy-rollup and rollup-node:
 //
-//	batcher  = keccak256(masterKeyBytes || "batcher")
-//	proposer = keccak256(masterKeyBytes || "proposer")
+//	batcher    = keccak256(masterKeyBytes || "batcher")
+//	proposer   = keccak256(masterKeyBytes || "proposer")
+//	challenger = keccak256(masterKeyBytes || "challenger")
 //
 // Usage:
 //
 //	drain-roles --master-key <hex> --l1-rpc https://...
-//	drain-roles --batcher-key <hex> --proposer-key <hex> --to 0x... --l1-rpc https://...
+//	drain-roles --batcher-key <hex> --proposer-key <hex> --challenger-key <hex> --to 0x... --l1-rpc https://...
 package main
 
 import (
@@ -36,13 +38,14 @@ const transferGas = 21_000
 
 func main() {
 	var (
-		flagMasterKey   = flag.String("master-key", "", "Master private key hex — batcher and proposer keys are derived from this (or $DRAIN_MASTER_KEY)")
-		flagBatcherKey  = flag.String("batcher-key", "", "Batcher private key hex (overrides derivation; or $DRAIN_BATCHER_KEY)")
-		flagProposerKey = flag.String("proposer-key", "", "Proposer private key hex (overrides derivation; or $DRAIN_PROPOSER_KEY)")
-		flagTo          = flag.String("to", "", "Target address to sweep funds to (default: master key address)")
-		flagL1RPC       = flag.String("l1-rpc", "https://public-node.testnet.rsk.co", "L1 RPC URL")
-		flagDryRun      = flag.Bool("dry-run", false, "Print what would be done without sending any transactions")
-		flagMinLeave    = flag.String("min-leave", "0", "Leave at least this many wei in each account (e.g. for future gas)")
+		flagMasterKey     = flag.String("master-key", "", "Master private key hex — batcher, proposer, and challenger keys are derived from this (or $DRAIN_MASTER_KEY)")
+		flagBatcherKey    = flag.String("batcher-key", "", "Batcher private key hex (overrides derivation; or $DRAIN_BATCHER_KEY)")
+		flagProposerKey   = flag.String("proposer-key", "", "Proposer private key hex (overrides derivation; or $DRAIN_PROPOSER_KEY)")
+		flagChallengerKey = flag.String("challenger-key", "", "Challenger private key hex (overrides derivation; or $DRAIN_CHALLENGER_KEY)")
+		flagTo            = flag.String("to", "", "Target address to sweep funds to (default: master key address)")
+		flagL1RPC         = flag.String("l1-rpc", "https://public-node.testnet.rsk.co", "L1 RPC URL")
+		flagDryRun        = flag.Bool("dry-run", false, "Print what would be done without sending any transactions")
+		flagMinLeave      = flag.String("min-leave", "0", "Leave at least this many wei in each account (e.g. for future gas)")
 	)
 	flag.Parse()
 
@@ -52,9 +55,10 @@ func main() {
 	masterKeyHex := orEnv(*flagMasterKey, "DRAIN_MASTER_KEY")
 	batcherKeyHex := orEnv(*flagBatcherKey, "DRAIN_BATCHER_KEY")
 	proposerKeyHex := orEnv(*flagProposerKey, "DRAIN_PROPOSER_KEY")
+	challengerKeyHex := orEnv(*flagChallengerKey, "DRAIN_CHALLENGER_KEY")
 
-	if masterKeyHex == "" && batcherKeyHex == "" && proposerKeyHex == "" {
-		log.Fatal("--master-key (or at least one of --batcher-key / --proposer-key) is required")
+	if masterKeyHex == "" && batcherKeyHex == "" && proposerKeyHex == "" && challengerKeyHex == "" {
+		log.Fatal("--master-key (or at least one of --batcher-key / --proposer-key / --challenger-key) is required")
 	}
 
 	// Resolve min-leave
@@ -107,6 +111,13 @@ func main() {
 			}
 			proposerKeyHex = pk
 		}
+		if challengerKeyHex == "" {
+			ck, _, err := keyderive.DeriveKey(masterKeyHex, keyderive.RoleChallenger)
+			if err != nil {
+				log.Fatalf("derive challenger key: %v", err)
+			}
+			challengerKeyHex = ck
+		}
 	}
 
 	if batcherKeyHex != "" {
@@ -114,6 +125,9 @@ func main() {
 	}
 	if proposerKeyHex != "" {
 		addKey("proposer", proposerKeyHex)
+	}
+	if challengerKeyHex != "" {
+		addKey("challenger", challengerKeyHex)
 	}
 
 	// Resolve target address
