@@ -1,18 +1,14 @@
 go 1.25.5
 
-use .
+use (
+	.
+	../optimism
+)
 
-// Local-dev override. Uncomment and `git clone` the deps you want to hack
-// on as siblings of this repo to make changes visible without a publish +
-// pin cycle. Re-comment (or delete the clones) when done so builds resolve
-// from the proxy again.
+// Production / fresh-clone shape: just `use .`. Add sibling clones (commit-pin
+// in go.mod still applies as fallback) only while iterating on those deps.
 //
-// use (
-// 	.
-// 	../optimism
-// 	../gorsk
-// 	../op-geth
-// )
+// Sibling clones expected:
 //
 // Sibling clones expected (alongside this repo, not inside it):
 //   git clone git@github.com:jurajpiar/optimism.git ../optimism
