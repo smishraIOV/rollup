@@ -39,12 +39,18 @@ func ProposerTxMgr(l1RPC, privateKey string) optxmgr.CLIConfig {
 }
 
 // ApplyProposerRSK overrides RSK-required fields on a CLIConfig that was
-// built from upstream proposer flags. Use it in cmd/rsk-op-proposer.
+// built from upstream proposer flags. Use it in cmd/oprsk-proposer.
 //
-// AllowNonFinalized is forced to true (RSK has no finality beacon), and the
-// txmgr is patched via applyRSKToTxMgr.
+// AllowNonFinalized is forced to true (RSK has no finality beacon), the
+// txmgr is patched via applyRSKToTxMgr, and a 2-minute ProposalInterval
+// default is filled in when unset — upstream leaves ProposalInterval=0
+// which fails Check() whenever DGFAddress is set, but on RSK the DGF path
+// is the only supported one and 2 minutes matches the long L1 block time.
 func ApplyProposerRSK(cfg *ps.CLIConfig) {
 	cfg.AllowNonFinalized = true
+	if cfg.ProposalInterval == 0 {
+		cfg.ProposalInterval = 2 * time.Minute
+	}
 	applyRSKToTxMgr(&cfg.TxMgrConfig)
 }
 
