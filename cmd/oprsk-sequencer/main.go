@@ -33,6 +33,7 @@ import (
 
 	"github.com/jurajpiar/rollup/rsk/opdeployer/keyderive"
 	oprsknodecfg "github.com/jurajpiar/rollup/rsk/nodecfg"
+	"github.com/jurajpiar/rollup/rsk/oprsktoml"
 
 	"github.com/ethereum-optimism/optimism/op-batcher/batcher"
 	"github.com/ethereum-optimism/optimism/op-batcher/flags"
@@ -296,10 +297,10 @@ func runRollupNode(cliCtx *cli.Context) error {
 	}()
 
 	// Load optional TOML config file
-	var tomlCfg *RollupNodeConfig
+	var tomlCfg *oprsktoml.RollupNodeConfig
 	if configPath := cliCtx.String("config"); configPath != "" {
 		var err error
-		tomlCfg, err = loadConfig(configPath)
+		tomlCfg, err = oprsktoml.LoadConfig(configPath)
 		if err != nil {
 			return fmt.Errorf("failed to load config file: %w", err)
 		}
@@ -310,17 +311,17 @@ func runRollupNode(cliCtx *cli.Context) error {
 	if cliCtx.IsSet("workdir") {
 		cliWorkdir := cliCtx.String("workdir")
 		if tomlCfg == nil {
-			tomlCfg = &RollupNodeConfig{configDir: "."}
+			tomlCfg = &oprsktoml.RollupNodeConfig{ConfigDir: "."}
 		}
 		tomlCfg.Workdir = &cliWorkdir
-		if err := tomlCfg.resolveWorkdir(); err != nil {
+		if err := tomlCfg.ResolveWorkdir(); err != nil {
 			return fmt.Errorf("failed to resolve --workdir: %w", err)
 		}
 		log.Info("Using workdir from CLI flag", "workdir", cliWorkdir)
 	}
 
 	// Setup log-to-file if requested.
-	logToFile := CoreBool(cliCtx.IsSet("log-to-file"), cliCtx.Bool("log-to-file"),
+	logToFile := oprsktoml.CoreBool(cliCtx.IsSet("log-to-file"), cliCtx.Bool("log-to-file"),
 		func() *bool {
 			if tomlCfg != nil {
 				return tomlCfg.LogToFile
@@ -332,7 +333,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 		// Determine the resolved workdir path for the log directory.
 		var resolvedWorkdir string
 		if tomlCfg != nil && tomlCfg.Workdir != nil {
-			resolvedWorkdir = tomlCfg.resolvePath(*tomlCfg.Workdir)
+			resolvedWorkdir = tomlCfg.ResolvePath(*tomlCfg.Workdir)
 		}
 		if resolvedWorkdir == "" {
 			return fmt.Errorf("--log-to-file requires a workdir (set via --workdir flag or workdir in config file)")
@@ -360,13 +361,14 @@ func runRollupNode(cliCtx *cli.Context) error {
 	// to this when not explicitly set.
 	globalLogLevel := slog.LevelInfo
 	if tomlCfg != nil && tomlCfg.LogLevel != nil {
-		globalLogLevel = parseLogLevel(*tomlCfg.LogLevel)
+		globalLogLevel = oprsktoml.ParseLogLevel(*tomlCfg.LogLevel)
 	}
 	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(logWriter, globalLogLevel, true)))
 
 	// Resolve core settings with precedence: CLI > TOML (incl. workdir auto-discovery) > defaults
-	var tomlL1RPC, tomlL1Beacon, tomlL1ChainConfig, tomlRollupConfig, tomlGenesis, tomlDatadir, tomlJWTSecret *string
+	var tomlL1RPC, tomlL1Beacon, tomlL1ChainConfig, tomlRollupConfig, tomlGenesis, tomlDatadir, tomlJWTSecret, tomlL2HTTPAddr *string
 	var tomlSequencer *bool
+	var tomlL2HTTPPort *int
 	if tomlCfg != nil {
 		tomlL1RPC = tomlCfg.L1RPC
 		tomlL1Beacon = tomlCfg.L1Beacon
@@ -376,16 +378,25 @@ func runRollupNode(cliCtx *cli.Context) error {
 		tomlDatadir = tomlCfg.Datadir
 		tomlJWTSecret = tomlCfg.JWTSecret
 		tomlSequencer = tomlCfg.Sequencer
+		if tomlCfg.Execution != nil && tomlCfg.Execution.RPC != nil {
+			tomlL2HTTPAddr = tomlCfg.Execution.RPC.ListenAddr
+			tomlL2HTTPPort = tomlCfg.Execution.RPC.ListenPort
+		}
 	}
 
-	resolvedL1RPC := CoreSetting(cliCtx.IsSet("l1-rpc"), cliCtx.String("l1-rpc"), tomlL1RPC, "")
-	resolvedL1Beacon := CoreSetting(cliCtx.IsSet("l1-beacon"), cliCtx.String("l1-beacon"), tomlL1Beacon, "")
-	resolvedL1ChainConfig := CoreSetting(cliCtx.IsSet("l1-chain-config"), cliCtx.String("l1-chain-config"), tomlL1ChainConfig, "")
-	resolvedRollupConfig := CoreSetting(cliCtx.IsSet("rollup-config"), cliCtx.String("rollup-config"), tomlRollupConfig, "")
-	resolvedGenesis := CoreSetting(cliCtx.IsSet("genesis"), cliCtx.String("genesis"), tomlGenesis, "")
-	resolvedDatadir := CoreSetting(cliCtx.IsSet("datadir"), cliCtx.String("datadir"), tomlDatadir, "")
-	resolvedJWTSecret := CoreSetting(cliCtx.IsSet("jwt-secret"), cliCtx.String("jwt-secret"), tomlJWTSecret, "jwt.txt")
-	resolvedSequencer := CoreBool(cliCtx.IsSet("sequencer"), cliCtx.Bool("sequencer"), tomlSequencer, false)
+	resolvedL1RPC := oprsktoml.CoreSetting(cliCtx.IsSet("l1-rpc"), cliCtx.String("l1-rpc"), tomlL1RPC, "")
+	resolvedL1Beacon := oprsktoml.CoreSetting(cliCtx.IsSet("l1-beacon"), cliCtx.String("l1-beacon"), tomlL1Beacon, "")
+	resolvedL1ChainConfig := oprsktoml.CoreSetting(cliCtx.IsSet("l1-chain-config"), cliCtx.String("l1-chain-config"), tomlL1ChainConfig, "")
+	resolvedRollupConfig := oprsktoml.CoreSetting(cliCtx.IsSet("rollup-config"), cliCtx.String("rollup-config"), tomlRollupConfig, "")
+	resolvedGenesis := oprsktoml.CoreSetting(cliCtx.IsSet("genesis"), cliCtx.String("genesis"), tomlGenesis, "")
+	resolvedDatadir := oprsktoml.CoreSetting(cliCtx.IsSet("datadir"), cliCtx.String("datadir"), tomlDatadir, "")
+	resolvedJWTSecret := oprsktoml.CoreSetting(cliCtx.IsSet("jwt-secret"), cliCtx.String("jwt-secret"), tomlJWTSecret, "jwt.txt")
+	resolvedSequencer := oprsktoml.CoreBool(cliCtx.IsSet("sequencer"), cliCtx.Bool("sequencer"), tomlSequencer, false)
+	resolvedL2HTTPAddr := oprsktoml.CoreSetting(cliCtx.IsSet("l2-http-addr"), cliCtx.String("l2-http-addr"), tomlL2HTTPAddr, "127.0.0.1")
+	resolvedL2HTTPPort := cliCtx.Int("l2-http-port")
+	if !cliCtx.IsSet("l2-http-port") && tomlL2HTTPPort != nil {
+		resolvedL2HTTPPort = *tomlL2HTTPPort
+	}
 
 	// Validate required core settings
 	if resolvedL1RPC == "" {
@@ -402,7 +413,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 	}
 
 	// Resolve batcher/proposer enable flags and private keys
-	withBatcher := CoreBool(cliCtx.IsSet("with-batcher"), cliCtx.Bool("with-batcher"),
+	withBatcher := oprsktoml.CoreBool(cliCtx.IsSet("with-batcher"), cliCtx.Bool("with-batcher"),
 		func() *bool {
 			if tomlCfg != nil && tomlCfg.Batcher != nil {
 				return tomlCfg.Batcher.Enabled
@@ -410,7 +421,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 			return nil
 		}(), false)
 
-	batcherPrivateKey := CoreSetting(cliCtx.IsSet("batcher-private-key"), cliCtx.String("batcher-private-key"),
+	batcherPrivateKey := oprsktoml.CoreSetting(cliCtx.IsSet("batcher-private-key"), cliCtx.String("batcher-private-key"),
 		func() *string {
 			if tomlCfg != nil && tomlCfg.Batcher != nil {
 				return tomlCfg.Batcher.PrivateKey
@@ -418,7 +429,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 			return nil
 		}(), "")
 
-	withProposer := CoreBool(cliCtx.IsSet("with-proposer"), cliCtx.Bool("with-proposer"),
+	withProposer := oprsktoml.CoreBool(cliCtx.IsSet("with-proposer"), cliCtx.Bool("with-proposer"),
 		func() *bool {
 			if tomlCfg != nil && tomlCfg.Proposer != nil {
 				return tomlCfg.Proposer.Enabled
@@ -426,7 +437,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 			return nil
 		}(), false)
 
-	proposerPrivateKey := CoreSetting(cliCtx.IsSet("proposer-private-key"), cliCtx.String("proposer-private-key"),
+	proposerPrivateKey := oprsktoml.CoreSetting(cliCtx.IsSet("proposer-private-key"), cliCtx.String("proposer-private-key"),
 		func() *string {
 			if tomlCfg != nil && tomlCfg.Proposer != nil {
 				return tomlCfg.Proposer.PrivateKey
@@ -434,7 +445,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 			return nil
 		}(), "")
 
-	proposerDGFAddress := CoreSetting(cliCtx.IsSet("dispute-game-factory-address"), cliCtx.String("dispute-game-factory-address"),
+	proposerDGFAddress := oprsktoml.CoreSetting(cliCtx.IsSet("dispute-game-factory-address"), cliCtx.String("dispute-game-factory-address"),
 		func() *string {
 			if tomlCfg != nil && tomlCfg.Proposer != nil {
 				return tomlCfg.Proposer.DGFAddress
@@ -443,7 +454,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 		}(), "")
 
 	// Derive batcher/proposer keys from master key when not explicitly set
-	masterPrivateKey := CoreSetting(cliCtx.IsSet("master-private-key"), cliCtx.String("master-private-key"),
+	masterPrivateKey := oprsktoml.CoreSetting(cliCtx.IsSet("master-private-key"), cliCtx.String("master-private-key"),
 		func() *string {
 			if tomlCfg != nil {
 				return tomlCfg.MasterPrivateKey
@@ -523,11 +534,11 @@ func runRollupNode(cliCtx *cli.Context) error {
 	// Resolve execution layer log level: [execution.log] > log_level > info
 	execLogLevel := globalLogLevel
 	if tomlCfg != nil && tomlCfg.Execution != nil && tomlCfg.Execution.Log != nil && tomlCfg.Execution.Log.Level != nil {
-		execLogLevel = parseLogLevel(*tomlCfg.Execution.Log.Level)
+		execLogLevel = oprsktoml.ParseLogLevel(*tomlCfg.Execution.Log.Level)
 	}
 
 	logStep(fmt.Sprintf("STEP 2/%d: Starting op-geth execution layer...", totalSteps))
-	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis, logWriter, execLogLevel)
+	gethNode, err := startOpGeth(mainCtx, cliCtx, resolvedDatadir, resolvedJWTSecret, genesis, logWriter, execLogLevel, resolvedL2HTTPAddr, resolvedL2HTTPPort)
 	if err != nil {
 		return fmt.Errorf("failed to start op-geth: %w", err)
 	}
@@ -544,12 +555,12 @@ func runRollupNode(cliCtx *cli.Context) error {
 	log.SetDefault(log.NewLogger(log.NewTerminalHandlerWithLevel(logWriter, globalLogLevel, true)))
 
 	logStep(fmt.Sprintf("STEP 3/%d: Waiting for op-geth to be ready...", totalSteps))
-	if err := waitForGethReady(mainCtx, cliCtx); err != nil {
+	if err := waitForGethReady(mainCtx, resolvedL2HTTPAddr, resolvedL2HTTPPort); err != nil {
 		return fmt.Errorf("op-geth failed to become ready: %w", err)
 	}
 
 	// Start execution layer health monitoring (independent of consensus restarts)
-	go monitorExecutionLayer(mainCtx, cancel, cliCtx)
+	go monitorExecutionLayer(mainCtx, cancel, resolvedL2HTTPAddr, resolvedL2HTTPPort)
 
 	jwtPath := resolvedJWTSecret
 	engineEndpoint := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-auth-addr"), cliCtx.Int("l2-auth-port"))
@@ -593,7 +604,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 		consensusLogCfg := oplog.DefaultCLIConfig()
 		consensusLogCfg.Level = globalLogLevel
 		if tomlCfg != nil && tomlCfg.Node != nil && tomlCfg.Node.Log != nil {
-			tomlCfg.Node.Log.applyToLog(&consensusLogCfg)
+			tomlCfg.Node.Log.ApplyToLog(&consensusLogCfg)
 		}
 		baseOpNodeHandler := oplog.NewLogHandler(logWriter, consensusLogCfg)
 		prefixed := &prefixHandler{Handler: baseOpNodeHandler, prefix: "[CONSENSUS]"}
@@ -612,7 +623,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 
 		if iteration == 1 {
 			logStep("✓ Rollup node started successfully!")
-			log.Info("op-geth HTTP RPC", "endpoint", fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port")))
+			log.Info("op-geth HTTP RPC", "endpoint", fmt.Sprintf("http://%s:%d", resolvedL2HTTPAddr, resolvedL2HTTPPort))
 			log.Info("op-geth WebSocket RPC", "endpoint", fmt.Sprintf("ws://%s:%d", cliCtx.String("l2-ws-addr"), cliCtx.Int("l2-ws-port")))
 			log.Info("op-node RPC", "endpoint", fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port")))
 		} else {
@@ -632,7 +643,7 @@ func runRollupNode(cliCtx *cli.Context) error {
 				logStep("Restarting batcher...")
 			}
 
-			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey, logWriter, globalLogLevel)
+			batcherSvc, err = startBatcher(mainCtx, cliCtx, tomlCfg, resolvedL1RPC, batcherPrivateKey, logWriter, globalLogLevel, resolvedL2HTTPAddr, resolvedL2HTTPPort)
 			if err != nil {
 				stopConsensusLayer(nil, nil, opNode)
 				return fmt.Errorf("failed to start batcher: %w", err)
@@ -983,7 +994,7 @@ func initializeOpGeth(datadir string, genesis *core.Genesis) error {
 	return nil
 }
 
-func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis, logWriter io.Writer, logLevel slog.Level) (*node.Node, error) {
+func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret string, genesis *core.Genesis, logWriter io.Writer, logLevel slog.Level, l2HTTPAddr string, l2HTTPPort int) (*node.Node, error) {
 	// Set up op-geth logger with [EXECUTION] prefix and configured level
 	baseHandler := log.NewTerminalHandlerWithLevel(logWriter, logLevel, true)
 	prefixedHandler := &prefixHandler{Handler: baseHandler, prefix: "[EXECUTION]"}
@@ -994,8 +1005,8 @@ func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret st
 	nodeCfg := &node.Config{
 		Name:        "rollup-geth",
 		DataDir:     datadir,
-		HTTPHost:    cliCtx.String("l2-http-addr"),
-		HTTPPort:    cliCtx.Int("l2-http-port"),
+		HTTPHost:    l2HTTPAddr,
+		HTTPPort:    l2HTTPPort,
 		WSHost:      cliCtx.String("l2-ws-addr"),
 		WSPort:      cliCtx.Int("l2-ws-port"),
 		AuthAddr:    cliCtx.String("l2-auth-addr"),
@@ -1041,9 +1052,9 @@ func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret st
 	return stack, nil
 }
 
-func waitForGethReady(ctx context.Context, cliCtx *cli.Context) error {
+func waitForGethReady(ctx context.Context, l2HTTPAddr string, l2HTTPPort int) error {
 	// Try to connect to the RPC endpoint
-	endpoint := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
+	endpoint := fmt.Sprintf("http://%s:%d", l2HTTPAddr, l2HTTPPort)
 
 	for {
 		select {
@@ -1064,10 +1075,8 @@ func waitForGethReady(ctx context.Context, cliCtx *cli.Context) error {
 
 // Add this function after waitForGethReady
 
-func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCtx *cli.Context) {
-	httpAddr := cliCtx.String("l2-http-addr")
-	httpPort := cliCtx.Int("l2-http-port")
-	endpoint := fmt.Sprintf("http://%s:%d", httpAddr, httpPort)
+func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, l2HTTPAddr string, l2HTTPPort int) {
+	endpoint := fmt.Sprintf("http://%s:%d", l2HTTPAddr, l2HTTPPort)
 
 	const (
 		checkInterval = 5 * time.Second
@@ -1076,8 +1085,8 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 	)
 
 	log.Info("Starting execution layer health monitor",
-		"addr", httpAddr,
-		"port", httpPort,
+		"addr", l2HTTPAddr,
+		"port", l2HTTPPort,
 		"endpoint", endpoint,
 		"interval", checkInterval,
 		"max_failures", maxFailures)
@@ -1097,15 +1106,15 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 				checkCancel()
 				consecutiveFailures++
 				log.Warn("Execution layer health check failed",
-					"addr", httpAddr,
-					"port", httpPort,
+					"addr", l2HTTPAddr,
+					"port", l2HTTPPort,
 					"error", err,
 					"consecutive_failures", consecutiveFailures)
 
 				if consecutiveFailures >= maxFailures {
 					log.Error("Execution layer unresponsive, shutting down",
-						"addr", httpAddr,
-						"port", httpPort,
+						"addr", l2HTTPAddr,
+						"port", l2HTTPPort,
 						"failures", consecutiveFailures)
 					cancel()
 					return
@@ -1122,15 +1131,15 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 			if err != nil {
 				consecutiveFailures++
 				log.Warn("Execution layer RPC call failed",
-					"addr", httpAddr,
-					"port", httpPort,
+					"addr", l2HTTPAddr,
+					"port", l2HTTPPort,
 					"error", err,
 					"consecutive_failures", consecutiveFailures)
 
 				if consecutiveFailures >= maxFailures {
 					log.Error("Execution layer unresponsive, shutting down",
-						"addr", httpAddr,
-						"port", httpPort,
+						"addr", l2HTTPAddr,
+						"port", l2HTTPPort,
 						"failures", consecutiveFailures)
 					cancel()
 					return
@@ -1141,8 +1150,8 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 			// Reset on success
 			if consecutiveFailures > 0 {
 				log.Info("Execution layer health restored",
-					"addr", httpAddr,
-					"port", httpPort,
+					"addr", l2HTTPAddr,
+					"port", l2HTTPPort,
 					"block", blockNumber)
 			}
 			consecutiveFailures = 0
@@ -1150,7 +1159,7 @@ func monitorExecutionLayer(ctx context.Context, cancel context.CancelFunc, cliCt
 	}
 }
 
-func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPath string, logHandler slog.Handler, tomlCfg *RollupNodeConfig, l1RPC, l1Beacon, l1ChainConfigPath, rollupConfigPath, datadir string, sequencer bool) (*opnode.OpNode, error) {
+func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPath string, logHandler slog.Handler, tomlCfg *oprsktoml.RollupNodeConfig, l1RPC, l1Beacon, l1ChainConfigPath, rollupConfigPath, datadir string, sequencer bool) (*opnode.OpNode, error) {
 	// Load rollup config
 	rollupCfg, err := loadRollupConfig(rollupConfigPath)
 	if err != nil {
@@ -1207,7 +1216,7 @@ func startOpNode(ctx context.Context, cliCtx *cli.Context, engineEndpoint, jwtPa
 
 	// Apply TOML config overrides (if provided)
 	if tomlCfg != nil {
-		tomlCfg.Node.applyToNodeConfig(nodeCfg)
+		tomlCfg.Node.ApplyToNodeConfig(nodeCfg)
 	}
 
 	// Apply CLI flag overrides (highest precedence)
@@ -1326,8 +1335,8 @@ func loadL1ChainConfigFromFile(path string, expectedChainID *big.Int) (*params.C
 }
 
 // startBatcher starts the batch submitter service
-func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer, globalLogLevel slog.Level) (*batcher.BatcherService, error) {
-	l2RPC := fmt.Sprintf("http://%s:%d", cliCtx.String("l2-http-addr"), cliCtx.Int("l2-http-port"))
+func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *oprsktoml.RollupNodeConfig, l1RPC, privateKey string, logWriter io.Writer, globalLogLevel slog.Level, l2HTTPAddr string, l2HTTPPort int) (*batcher.BatcherService, error) {
+	l2RPC := fmt.Sprintf("http://%s:%d", l2HTTPAddr, l2HTTPPort)
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
 	// Ensure private key has 0x prefix
@@ -1392,7 +1401,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 
 	// Apply TOML config overrides (if provided)
 	if tomlCfg != nil {
-		tomlCfg.Batcher.applyTo(cfg)
+		tomlCfg.Batcher.ApplyTo(cfg)
 	}
 
 	// Apply CLI flag overrides (highest precedence)
@@ -1433,7 +1442,7 @@ func startBatcher(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeC
 }
 
 // startProposer starts the L2 output proposer service.
-func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNodeConfig, l1RPC, privateKey, dgfAddress string, logWriter io.Writer, globalLogLevel slog.Level) (*ps.ProposerService, error) {
+func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *oprsktoml.RollupNodeConfig, l1RPC, privateKey, dgfAddress string, logWriter io.Writer, globalLogLevel slog.Level) (*ps.ProposerService, error) {
 	rollupRPC := fmt.Sprintf("http://%s:%d", cliCtx.String("op-node-rpc-addr"), cliCtx.Int("op-node-rpc-port"))
 
 	// Ensure private key has 0x prefix
@@ -1487,7 +1496,7 @@ func startProposer(ctx context.Context, cliCtx *cli.Context, tomlCfg *RollupNode
 
 	// Apply TOML config overrides (if provided)
 	if tomlCfg != nil {
-		tomlCfg.Proposer.applyTo(cfg)
+		tomlCfg.Proposer.ApplyTo(cfg)
 	}
 
 	// Apply CLI flag overrides (highest precedence)

@@ -1,4 +1,4 @@
-package main
+package oprsktoml
 
 import (
 	"encoding/json"
@@ -70,14 +70,15 @@ type RollupNodeConfig struct {
 	// deploy-rollup so operators only need to manage a single secret.
 	MasterPrivateKey *string `toml:"master_private_key"`
 
-	Batcher   *BatcherTOML   `toml:"batcher"`
-	Proposer  *ProposerTOML  `toml:"proposer"`
-	Node      *NodeTOML      `toml:"node"`
-	Execution *ExecutionTOML `toml:"execution"`
+	Batcher    *BatcherTOML    `toml:"batcher"`
+	Proposer   *ProposerTOML   `toml:"proposer"`
+	Challenger *ChallengerTOML `toml:"challenger"`
+	Node       *NodeTOML       `toml:"node"`
+	Execution  *ExecutionTOML  `toml:"execution"`
 
-	// configDir is the directory containing the TOML config file,
+	// ConfigDir is the directory containing the TOML config file,
 	// used for resolving relative paths. Set by loadConfig.
-	configDir string
+	ConfigDir string
 }
 
 // --- Batcher TOML ---
@@ -141,6 +142,49 @@ type ProposerTOML struct {
 	RPC     *RPCTOML     `toml:"rpc"`
 }
 
+// --- Challenger TOML ---
+//
+// Note: oprsk-challenger is a focused "game resolver" service for permissioned
+// dispute games (game type 1). It is NOT a port of upstream op-challenger;
+// most of upstream's fault-proof / Cannon machinery is not applicable to a
+// permissioned setup where only the proposer can move on a game. The job is
+// to call resolveClaim+resolve once a game's clock has expired and (optionally)
+// claimCredit on resolved games to release the proposer's bond.
+
+type ChallengerTOML struct {
+	Enabled    *bool   `toml:"enabled"`
+	PrivateKey *string `toml:"private_key"`
+
+	// PollInterval governs how often the challenger sweeps the DGF for
+	// games to resolve / bonds to claim. Defaulting to 25s matches a
+	// typical RSK L1 block time so we don't hammer the RPC.
+	PollInterval *Duration `toml:"poll_interval"`
+
+	// DGFAddress is the DisputeGameFactory proxy on L1. Auto-discovered
+	// from <workdir>/deployment_state.json when unset, same as proposer.
+	DGFAddress *string `toml:"dgf_address"`
+
+	// MaxGamesToCheck caps how many of the most recent games are scanned
+	// per poll. Defaults to 100. Set to 0 to scan every game (expensive).
+	MaxGamesToCheck *uint64 `toml:"max_games_to_check"`
+
+	// ClaimBonds, when true, calls claimCredit() on resolved games for each
+	// of CreditRecipients after disputeGameFinalityDelaySeconds has elapsed.
+	// Defaults to true.
+	ClaimBonds *bool `toml:"claim_bonds"`
+
+	// CreditRecipients is the list of addresses to claim bond credit for.
+	// In a permissioned setup the proposer is the only bond-locker, so when
+	// unset this defaults to the address derived from the master key under
+	// the proposer role (see oprsk-challenger's applyTOMLDefaults).
+	CreditRecipients []string `toml:"credit_recipients"`
+
+	TxMgr   *TxMgrTOML   `toml:"txmgr"`
+	Log     *LogTOML     `toml:"log"`
+	Metrics *MetricsTOML `toml:"metrics"`
+	Pprof   *PprofTOML   `toml:"pprof"`
+}
+
 // --- Node (op-node) TOML ---
 
 type NodeTOML struct {
@@ -191,6 +235,10 @@ type NodeSyncTOML struct {
 
 type ExecutionTOML struct {
 	Log *LogTOML `toml:"log"`
+	// RPC configures op-geth's HTTP JSON-RPC server. The sequencer binds
+	// op-geth's HTTP listener to ListenAddr:ListenPort; oprsk-batcher dials
+	// the same addr:port to fetch L2 block bodies (--l2-eth-rpc).
+	RPC *RPCTOML `toml:"rpc"`
 }
 
 // --- Shared sub-configs ---
@@ -240,7 +288,7 @@ type RPCTOML struct {
 
 // loadConfig parses a TOML configuration file and returns the parsed config.
 // Relative paths in the config are resolved from the config file's directory.
-func loadConfig(path string) (*RollupNodeConfig, error) {
+func LoadConfig(path string) (*RollupNodeConfig, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve config path: %w", err)
@@ -256,10 +304,10 @@ func loadConfig(path string) (*RollupNodeConfig, error) {
 		return nil, fmt.Errorf("failed to parse config file: %w", err)
 	}
 
-	cfg.configDir = filepath.Dir(absPath)
+	cfg.ConfigDir = filepath.Dir(absPath)
 
 	// Resolve workdir-based defaults
-	if err := cfg.resolveWorkdir(); err != nil {
+	if err := cfg.ResolveWorkdir(); err != nil {
 		return nil, fmt.Errorf("failed to resolve workdir: %w", err)
 	}
 
@@ -273,28 +321,31 @@ func loadConfig(path string) (*RollupNodeConfig, error) {
 	if cfg.Proposer != nil && cfg.Proposer.PrivateKey != nil {
 		log.Warn("Proposer private key loaded from config file -- ensure this file is not committed to version control")
 	}
+	if cfg.Challenger != nil && cfg.Challenger.PrivateKey != nil {
+		log.Warn("Challenger private key loaded from config file -- ensure this file is not committed to version control")
+	}
 
 	return &cfg, nil
 }
 
-// resolvePath resolves a path relative to the config file's directory.
+// ResolvePath resolves a path relative to the config file's directory.
 // Absolute paths are returned as-is.
-func (c *RollupNodeConfig) resolvePath(p string) string {
+func (c *RollupNodeConfig) ResolvePath(p string) string {
 	if filepath.IsAbs(p) {
 		return p
 	}
-	return filepath.Join(c.configDir, p)
+	return filepath.Join(c.ConfigDir, p)
 }
 
-// resolveWorkdir fills in default paths from the workdir when they are not
+// ResolveWorkdir fills in default paths from the workdir when they are not
 // explicitly set in the TOML. It also reads deployment_state.json for the
 // proposer's DGF address if not explicitly configured.
-func (c *RollupNodeConfig) resolveWorkdir() error {
+func (c *RollupNodeConfig) ResolveWorkdir() error {
 	if c.Workdir == nil {
 		return nil
 	}
 
-	workdir := c.resolvePath(*c.Workdir)
+	workdir := c.ResolvePath(*c.Workdir)
 
 	// Auto-discover standard deployment artifacts
 	setIfNil := func(field **string, path string) {
@@ -303,8 +354,8 @@ func (c *RollupNodeConfig) resolveWorkdir() error {
 				*field = &path
 			}
 		} else {
-			// Resolve the explicit value relative to configDir
-			resolved := c.resolvePath(**field)
+			// Resolve the explicit value relative to ConfigDir
+			resolved := c.ResolvePath(**field)
 			*field = &resolved
 		}
 	}
@@ -317,21 +368,29 @@ func (c *RollupNodeConfig) resolveWorkdir() error {
 		defaultDatadir := filepath.Join(workdir, "op-geth-data")
 		c.Datadir = &defaultDatadir
 	} else {
-		resolved := c.resolvePath(*c.Datadir)
+		resolved := c.ResolvePath(*c.Datadir)
 		c.Datadir = &resolved
 	}
 
-	// Resolve other path fields relative to configDir
+	// Resolve other path fields relative to ConfigDir
 	if c.JWTSecret != nil {
-		resolved := c.resolvePath(*c.JWTSecret)
+		resolved := c.ResolvePath(*c.JWTSecret)
 		c.JWTSecret = &resolved
 	}
 
-	// Auto-discover DGF address from deployment_state.json
-	if c.Proposer != nil && (c.Proposer.DGFAddress == nil || *c.Proposer.DGFAddress == "") {
-		dgfAddr := readDGFFromDeploymentState(filepath.Join(workdir, "deployment_state.json"))
+	// Auto-discover DGF address from deployment_state.json for both the
+	// proposer (which submits outputs through it) and the challenger (which
+	// resolves games and claims bonds against it).
+	if (c.Proposer != nil && (c.Proposer.DGFAddress == nil || *c.Proposer.DGFAddress == "")) ||
+		(c.Challenger != nil && (c.Challenger.DGFAddress == nil || *c.Challenger.DGFAddress == "")) {
+		dgfAddr := ReadDGFFromDeploymentState(filepath.Join(workdir, "deployment_state.json"))
 		if dgfAddr != "" {
-			c.Proposer.DGFAddress = &dgfAddr
+			if c.Proposer != nil && (c.Proposer.DGFAddress == nil || *c.Proposer.DGFAddress == "") {
+				c.Proposer.DGFAddress = &dgfAddr
+			}
+			if c.Challenger != nil && (c.Challenger.DGFAddress == nil || *c.Challenger.DGFAddress == "") {
+				c.Challenger.DGFAddress = &dgfAddr
+			}
 			log.Info("Auto-discovered DisputeGameFactory address from deployment_state.json", "address", dgfAddr)
 		}
 	}
@@ -346,8 +405,8 @@ type deploymentStateJSON struct {
 	} `json:"opChain"`
 }
 
-// readDGFFromDeploymentState reads the DisputeGameFactoryProxy address from a deployment_state.json file.
-func readDGFFromDeploymentState(path string) string {
+// ReadDGFFromDeploymentState reads the DisputeGameFactoryProxy address from a deployment_state.json file.
+func ReadDGFFromDeploymentState(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return ""
@@ -387,7 +446,7 @@ func CoreBool(cliIsSet bool, cliValue bool, tomlValue *bool, fallback bool) bool
 // --- Apply methods ---
 // These overlay non-nil TOML values onto the hardcoded config structs.
 
-func (t *BatcherTOML) applyTo(cfg *batcher.CLIConfig) {
+func (t *BatcherTOML) ApplyTo(cfg *batcher.CLIConfig) {
 	if t == nil {
 		return
 	}
@@ -438,15 +497,15 @@ func (t *BatcherTOML) applyTo(cfg *batcher.CLIConfig) {
 		cfg.DataAvailabilityType = batcherflags.DataAvailabilityType(*t.DataAvailabilityType)
 	}
 
-	t.TxMgr.applyTo(&cfg.TxMgrConfig)
-	t.Log.applyToLog(&cfg.LogConfig)
-	t.Metrics.applyToMetrics(&cfg.MetricsConfig)
-	t.Pprof.applyToPprof(&cfg.PprofConfig)
-	t.RPC.applyToRPC(&cfg.RPC)
-	t.Throttle.applyTo(&cfg.ThrottleConfig)
+	t.TxMgr.ApplyTo(&cfg.TxMgrConfig)
+	t.Log.ApplyToLog(&cfg.LogConfig)
+	t.Metrics.ApplyToMetrics(&cfg.MetricsConfig)
+	t.Pprof.ApplyToPprof(&cfg.PprofConfig)
+	t.RPC.ApplyToRPC(&cfg.RPC)
+	t.Throttle.ApplyTo(&cfg.ThrottleConfig)
 }
 
-func (t *ThrottleTOML) applyTo(cfg *batcher.ThrottleConfig) {
+func (t *ThrottleTOML) ApplyTo(cfg *batcher.ThrottleConfig) {
 	if t == nil {
 		return
 	}
@@ -473,7 +532,7 @@ func (t *ThrottleTOML) applyTo(cfg *batcher.ThrottleConfig) {
 	}
 }
 
-func (t *ProposerTOML) applyTo(cfg *ps.CLIConfig) {
+func (t *ProposerTOML) ApplyTo(cfg *ps.CLIConfig) {
 	if t == nil {
 		return
 	}
@@ -500,16 +559,16 @@ func (t *ProposerTOML) applyTo(cfg *ps.CLIConfig) {
 		cfg.DisputeGameType = *t.DisputeGameType
 	}
 
-	t.TxMgr.applyTo(&cfg.TxMgrConfig)
-	t.Log.applyToLog(&cfg.LogConfig)
-	t.Metrics.applyToMetrics(&cfg.MetricsConfig)
-	t.Pprof.applyToPprof(&cfg.PprofConfig)
-	t.RPC.applyToRPC(&cfg.RPCConfig)
+	t.TxMgr.ApplyTo(&cfg.TxMgrConfig)
+	t.Log.ApplyToLog(&cfg.LogConfig)
+	t.Metrics.ApplyToMetrics(&cfg.MetricsConfig)
+	t.Pprof.ApplyToPprof(&cfg.PprofConfig)
+	t.RPC.ApplyToRPC(&cfg.RPCConfig)
 }
 
-// applyToNodeConfig applies TOML overrides to the op-node config.
+// ApplyToNodeConfig applies TOML overrides to the op-node config.
 // It only touches fields that can be serialized; function fields like Cancel are left untouched.
-func (t *NodeTOML) applyToNodeConfig(nodeCfg *config.Config) {
+func (t *NodeTOML) ApplyToNodeConfig(nodeCfg *config.Config) {
 	if t == nil {
 		return
 	}
@@ -521,16 +580,16 @@ func (t *NodeTOML) applyToNodeConfig(nodeCfg *config.Config) {
 		nodeCfg.SafeDBPath = *t.SafeDBPath
 	}
 
-	t.L1.applyTo(nodeCfg)
-	t.Beacon.applyTo(nodeCfg)
-	t.Driver.applyTo(nodeCfg)
-	t.Sync.applyTo(nodeCfg)
-	t.RPC.applyToRPC(&nodeCfg.RPC)
-	t.Metrics.applyToMetrics(&nodeCfg.Metrics)
-	t.Pprof.applyToPprof(&nodeCfg.Pprof)
+	t.L1.ApplyTo(nodeCfg)
+	t.Beacon.ApplyTo(nodeCfg)
+	t.Driver.ApplyTo(nodeCfg)
+	t.Sync.ApplyTo(nodeCfg)
+	t.RPC.ApplyToRPC(&nodeCfg.RPC)
+	t.Metrics.ApplyToMetrics(&nodeCfg.Metrics)
+	t.Pprof.ApplyToPprof(&nodeCfg.Pprof)
 }
 
-func (t *NodeL1TOML) applyTo(nodeCfg *config.Config) {
+func (t *NodeL1TOML) ApplyTo(nodeCfg *config.Config) {
 	if t == nil {
 		return
 	}
@@ -561,7 +620,7 @@ func (t *NodeL1TOML) applyTo(nodeCfg *config.Config) {
 	}
 }
 
-func (t *NodeBeaconTOML) applyTo(nodeCfg *config.Config) {
+func (t *NodeBeaconTOML) ApplyTo(nodeCfg *config.Config) {
 	if t == nil {
 		return
 	}
@@ -577,7 +636,7 @@ func (t *NodeBeaconTOML) applyTo(nodeCfg *config.Config) {
 	}
 }
 
-func (t *NodeDriverTOML) applyTo(nodeCfg *config.Config) {
+func (t *NodeDriverTOML) ApplyTo(nodeCfg *config.Config) {
 	if t == nil {
 		return
 	}
@@ -609,7 +668,7 @@ func (t *NodeDriverTOML) applyTo(nodeCfg *config.Config) {
 	}
 }
 
-func (t *NodeSyncTOML) applyTo(nodeCfg *config.Config) {
+func (t *NodeSyncTOML) ApplyTo(nodeCfg *config.Config) {
 	if t == nil {
 		return
 	}
@@ -626,7 +685,7 @@ func (t *NodeSyncTOML) applyTo(nodeCfg *config.Config) {
 
 // --- Shared apply helpers ---
 
-func (t *TxMgrTOML) applyTo(cfg *txmgr.CLIConfig) {
+func (t *TxMgrTOML) ApplyTo(cfg *txmgr.CLIConfig) {
 	if t == nil {
 		return
 	}
@@ -680,12 +739,12 @@ func (t *TxMgrTOML) applyTo(cfg *txmgr.CLIConfig) {
 	}
 }
 
-func (t *LogTOML) applyToLog(cfg *oplog.CLIConfig) {
+func (t *LogTOML) ApplyToLog(cfg *oplog.CLIConfig) {
 	if t == nil {
 		return
 	}
 	if t.Level != nil {
-		cfg.Level = parseLogLevel(*t.Level)
+		cfg.Level = ParseLogLevel(*t.Level)
 	}
 	if t.Color != nil {
 		cfg.Color = *t.Color
@@ -695,7 +754,7 @@ func (t *LogTOML) applyToLog(cfg *oplog.CLIConfig) {
 	}
 }
 
-func (t *MetricsTOML) applyToMetrics(cfg *opmetrics.CLIConfig) {
+func (t *MetricsTOML) ApplyToMetrics(cfg *opmetrics.CLIConfig) {
 	if t == nil {
 		return
 	}
@@ -710,7 +769,7 @@ func (t *MetricsTOML) applyToMetrics(cfg *opmetrics.CLIConfig) {
 	}
 }
 
-func (t *PprofTOML) applyToPprof(cfg *oppprof.CLIConfig) {
+func (t *PprofTOML) ApplyToPprof(cfg *oppprof.CLIConfig) {
 	if t == nil {
 		return
 	}
@@ -725,7 +784,7 @@ func (t *PprofTOML) applyToPprof(cfg *oppprof.CLIConfig) {
 	}
 }
 
-func (t *RPCTOML) applyToRPC(cfg *oprpc.CLIConfig) {
+func (t *RPCTOML) ApplyToRPC(cfg *oprpc.CLIConfig) {
 	if t == nil {
 		return
 	}
@@ -740,7 +799,7 @@ func (t *RPCTOML) applyToRPC(cfg *oprpc.CLIConfig) {
 	}
 }
 
-func parseLogLevel(s string) slog.Level {
+func ParseLogLevel(s string) slog.Level {
 	switch s {
 	case "trace":
 		return slog.LevelDebug - 4
