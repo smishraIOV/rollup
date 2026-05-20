@@ -371,15 +371,15 @@ func (r *Runner) deployImplementations(ctx context.Context, logger *StepLogger) 
 		"f((uint256,uint256,uint256,uint256,uint256,uint256,bytes32,uint256,uint256,uint256,uint256,address,address,address,address,address,bool))",
 		fmt.Sprintf("(%d,%d,%d,%d,%d,%d,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s,%t)",
 			r.cfg.WithdrawalDelaySeconds,          // withdrawalDelaySeconds
-			126000,                            // minProposalSizeBytes
-			r.cfg.ChallengePeriodSeconds,      // challengePeriodSeconds
+			126000,                                // minProposalSizeBytes
+			r.cfg.ChallengePeriodSeconds,          // challengePeriodSeconds
 			r.cfg.ProofMaturityDelaySeconds,       // proofMaturityDelaySeconds
 			r.cfg.DisputeGameFinalityDelaySeconds, // disputeGameFinalityDelaySeconds
 			8,                                     // mipsVersion (MIPS64)
 			"0x0000000000000000000000000000000000000000000000000000000000000000", // devFeatureBitmap
-			73,                    // faultGameV2MaxGameDepth
-			30,                    // faultGameV2SplitDepth
-			r.cfg.ClockExtension,  // faultGameV2ClockExtension
+			73,                     // faultGameV2MaxGameDepth
+			30,                     // faultGameV2SplitDepth
+			r.cfg.ClockExtension,   // faultGameV2ClockExtension
 			r.cfg.MaxClockDuration, // faultGameV2MaxClockDuration
 			r.state.Superchain.SuperchainConfigProxy,
 			r.state.Superchain.ProtocolVersionsProxy,
@@ -813,6 +813,15 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 		}
 	}
 
+	// Fork activation uses L2 block timestamps (genesis = L1 anchor time), not wall clock.
+	l1Timestamp := int64(0)
+	if l1Block.Timestamp != "" && l1Block.Timestamp != "0x0" {
+		if _, err := fmt.Sscanf(l1Block.Timestamp, "0x%x", &l1Timestamp); err != nil {
+			logger.Printf("Warning: Failed to parse L1 timestamp: %v\n", err)
+		}
+	}
+	mockForkActivationTime := uint64(l1Timestamp)
+
 	// Create genesis.json with proper L2 allocs
 	genesisPath := filepath.Join(r.cfg.WorkDir, "genesis.json")
 	genesis := map[string]interface{}{
@@ -832,17 +841,17 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 			"arrowGlacierBlock":       0,
 			"grayGlacierBlock":        0,
 			"mergeNetsplitBlock":      0,
-			"shanghaiTime":            uint64(18446744073709551615),
-			"cancunTime":              uint64(18446744073709551615),
-			"pragueTime":              uint64(18446744073709551615),
+			"shanghaiTime":            mockForkActivationTime,
+			"cancunTime":              mockForkActivationTime,
+			"pragueTime":              mockForkActivationTime,
 			"bedrockBlock":            0,
-			"regolithTime":            uint64(18446744073709551615),
-			"canyonTime":              uint64(18446744073709551615),
-			"ecotoneTime":             uint64(18446744073709551615),
-			"fjordTime":               uint64(18446744073709551615),
-			"graniteTime":             uint64(18446744073709551615),
-			"holoceneTime":            uint64(18446744073709551615),
-			"isthmusTime":             uint64(18446744073709551615),
+			"regolithTime":            mockForkActivationTime,
+			"canyonTime":              mockForkActivationTime,
+			"ecotoneTime":             mockForkActivationTime,
+			"fjordTime":               mockForkActivationTime,
+			"graniteTime":             mockForkActivationTime,
+			"holoceneTime":            mockForkActivationTime,
+			"isthmusTime":             mockForkActivationTime,
 			"terminalTotalDifficulty": 0,
 			"depositContractAddress":  "0x0000000000000000000000000000000000000000",
 			"optimism": map[string]interface{}{
@@ -890,14 +899,6 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 		}
 	}
 
-	// Parse L1 timestamp from hex
-	l1Timestamp := int64(0)
-	if l1Block.Timestamp != "" && l1Block.Timestamp != "0x0" {
-		if _, err := fmt.Sscanf(l1Block.Timestamp, "0x%x", &l1Timestamp); err != nil {
-			logger.Printf("Warning: Failed to parse L1 timestamp: %v\n", err)
-		}
-	}
-
 	// Compute batch inbox address based on L2 chain ID
 	// Format: 0x00e5b74a... where the last bytes encode the chain ID
 	batchInboxAddress := computeBatchInboxAddress(uint64(r.cfg.L2ChainID))
@@ -938,14 +939,14 @@ func (r *Runner) generateMinimalGenesis(ctx context.Context, logger *StepLogger)
 		"channel_timeout":           300,
 		"l1_chain_id":               r.cfg.L1ChainID,
 		"l2_chain_id":               r.cfg.L2ChainID,
-		"regolith_time":             uint64(18446744073709551615),
-		"canyon_time":               uint64(18446744073709551615),
-		"delta_time":                uint64(18446744073709551615),
-		"ecotone_time":              uint64(18446744073709551615),
-		"fjord_time":                uint64(18446744073709551615),
-		"granite_time":              uint64(18446744073709551615),
-		"holocene_time":             uint64(18446744073709551615),
-		"isthmus_time":              uint64(18446744073709551615),
+		"regolith_time":             mockForkActivationTime,
+		"canyon_time":               mockForkActivationTime,
+		"delta_time":                mockForkActivationTime,
+		"ecotone_time":              mockForkActivationTime,
+		"fjord_time":                mockForkActivationTime,
+		"granite_time":              mockForkActivationTime,
+		"holocene_time":             mockForkActivationTime,
+		"isthmus_time":              mockForkActivationTime,
 		"batch_inbox_address":       batchInboxAddress,
 		"deposit_contract_address":  r.state.OpChain.OptimismPortalProxy,
 		"l1_system_config_address":  r.state.OpChain.SystemConfigProxy,

@@ -191,7 +191,7 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 	}
 
 	// Auto-detect RSK testnet (chain ID 31) and set appropriate defaults
-	if cfg.L1ChainID == 31 {
+	if cfg.L1ChainID == 31 || cfg.L1ChainID == 33 {
 		if cfg.FoundryProfile == "" {
 			cfg.FoundryProfile = "rsk"
 		}
@@ -201,10 +201,10 @@ func NewConfigFromCLI(cliCtx *cli.Context) (*Config, error) {
 		// RSK testnet accounts have limited balances; use conservative
 		// funding defaults so the deployer keeps enough for gas.
 		if !cliCtx.IsSet("fund-amount") {
-			cfg.FundAmount = "0.01ether"
+			cfg.FundAmount = "0.001ether"
 		}
 		if !cliCtx.IsSet("min-balance") {
-			cfg.MinBalance = "0.01ether"
+			cfg.MinBalance = "0.001ether"
 		}
 		// Testnet: near-instant withdrawal finalization unless explicitly overridden.
 		// Minimum is 1 because the Solidity scripts reject 0 as "not set".

@@ -58,6 +58,7 @@ go build -o bin/rollup-node ./cmd/rollup-node
 
 # Build monitoring tools (optional)
 go build -o bin/rollup-monitor ./cmd/rollup-monitor
+go build -o bin/withdraw-l1 ./cmd/withdraw-l1
 go build -o bin/rollup-experiment ./cmd/rollup-experiment
 ```
 
@@ -401,25 +402,22 @@ curl -s -X POST -H "Content-Type: application/json" \
 
 ### Withdrawals (L2 → L1)
 
-Withdrawals move assets from L2 back to L1. The process has two parts:
-
-**Step 1: Initiate withdrawal on L2**
+RBTC withdrawals use **`L2StandardBridge.bridgeETHTo`** on L2, then **`withdraw-l1`** on L1 (prove → resolve dispute game → finalize) while **`rollup-node`** runs with batcher + proposer.
 
 ```bash
-# Send to L2ToL1MessagePasser predeploy
-L2_MESSENGER="0x4200000000000000000000000000000000000016"
+go build -o bin/withdraw-l1 ./cmd/withdraw-l1
 
-cast send $L2_MESSENGER \
-  --value 0.001ether \
-  --rpc-url http://127.0.0.1:8545 \
-  --private-key $PRIVATE_KEY
+./bin/withdraw-l1 complete \
+  --l2-withdrawal-tx 0x<BRIDGE_ETH_TO_TX> \
+  --workdir ./WORKDIR \
+  --l1-rpc http://localhost:4444 \
+  --l2-rpc http://127.0.0.1:8545 \
+  --key $PRIVATE_KEY
 ```
 
-This stores a withdrawal message on L2 that can later be proven and finalized on L1.
+Full walkthrough with a verified example (tx hashes, pitfalls, resume flags): **[shree-notes.md](shree-notes.md)** — section *L2 → L1 RBTC withdrawal (normal path)*.
 
-**Step 2: Finalize on L1**
-
-L1 finalization requires fault proofs infrastructure. See [RSK_COMPATIBILITY_BLOCKERS.md](RSK_COMPATIBILITY_BLOCKERS.md#withdrawal-l2--l1---partial-test) for current status.
+Emergency path (sequencer down): **`cmd/forced-exit`** — not for normal operation.
 
 ### Bridge Test Tool
 
