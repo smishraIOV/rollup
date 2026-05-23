@@ -23,6 +23,9 @@ import (
 	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/catalyst"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/eth/tracers"
+	_ "github.com/ethereum/go-ethereum/eth/tracers/js"
+	_ "github.com/ethereum/go-ethereum/eth/tracers/native"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/miner"
 	"github.com/ethereum/go-ethereum/node"
@@ -1022,6 +1025,10 @@ func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret st
 		stack.Close()
 		return nil, fmt.Errorf("failed to create eth backend: %w", err)
 	}
+
+	// Register tracing RPCs (debug_traceCall, debug_traceTransaction, etc.).
+	// Standalone geth does this in cmd/utils.RegisterEthService; rollup-node must too.
+	stack.RegisterAPIs(tracers.APIs(backend.APIBackend))
 
 	// Register catalyst (Engine API)
 	if err := catalyst.Register(stack, backend); err != nil {
