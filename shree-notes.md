@@ -103,10 +103,10 @@ Then start the rollup-node, which will also kick off sequencer, batcher, and pro
 ```bash
 ./bin/rollup-node \
   --l1-rpc=http://localhost:4444 \
-  --l1-chain-config=./33_19_05_2026_200133/l1-chainconfig.json \
-  --rollup-config=./33_19_05_2026_200133/rollup.json \
-  --genesis=./33_19_05_2026_200133/genesis.json \
-  --datadir=./33_19_05_2026_200133/op-geth-data \
+  --l1-chain-config=./33_25_05_2026_200133/l1-chainconfig.json \
+  --rollup-config=./33_25_05_2026_200133/rollup.json \
+  --genesis=./33_25_05_2026_200133/genesis.json \
+  --datadir=./33_25_05_2026_200133/op-geth-data \
   --jwt-secret=./jwt.txt \
   --sequencer \
   --with-batcher \
@@ -115,6 +115,30 @@ Then start the rollup-node, which will also kick off sequencer, batcher, and pro
   --with-proposer \
   --proposer-private-key=88fcad7d65de4bf854b88191df9bf38648545e7e5ea367dff6e025b06a28244d \
   --dispute-game-factory-address=0xdFb33107588bb5f1459294F04D36c93CAD6c837b
+```
+
+### L2 RPC: `debug_traceCall` and `eth_getLogs`
+
+Embedded op-geth in `rollup-node` used to expose the `debug` / `eth` namespaces but not all methods — standalone geth registers extra APIs that rollup-node was missing. Fixed in `cmd/rollup-node/main.go`:
+
+- **Tracing** — `tracers.APIs` + native/JS tracer imports → `debug_traceCall`, `debug_traceTransaction`, etc.
+- **Logs** — `filters.NewFilterAPI` → `eth_getLogs`, `eth_newFilter`, log subscriptions (WS `:8546`)
+
+Rebuild after pulling: `go build -o ./bin/rollup-node ./cmd/rollup-node/`, then restart.
+
+```bash
+# remote trace (node RPC)
+cast rpc debug_traceCall \
+  '{"to":"0x4200000000000000000000000000000000000015","data":"0x54fd4d50"}' \
+  latest '{"tracer":"callTracer"}' \
+  --rpc-url http://127.0.0.1:8545
+
+# local fork trace (cast; no --trace-tracer flag in Foundry 1.5)
+cast call 0x4200000000000000000000000000000000000015 "version()(string)" \
+  --rpc-url http://127.0.0.1:8545 --trace
+
+# logs
+cast logs --from-block 0 --to-block latest --rpc-url http://127.0.0.1:8545
 ```
 
 ### Embedded batcher: `max_channel_duration`

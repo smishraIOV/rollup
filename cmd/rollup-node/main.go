@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum/go-ethereum/eth"
 	"github.com/ethereum/go-ethereum/eth/catalyst"
 	"github.com/ethereum/go-ethereum/eth/ethconfig"
+	"github.com/ethereum/go-ethereum/eth/filters"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	_ "github.com/ethereum/go-ethereum/eth/tracers/js"
 	_ "github.com/ethereum/go-ethereum/eth/tracers/native"
@@ -1029,6 +1030,25 @@ func startOpGeth(ctx context.Context, cliCtx *cli.Context, datadir, jwtSecret st
 	// Register tracing RPCs (debug_traceCall, debug_traceTransaction, etc.).
 	// Standalone geth does this in cmd/utils.RegisterEthService; rollup-node must too.
 	stack.RegisterAPIs(tracers.APIs(backend.APIBackend))
+
+	// Register filter RPCs (eth_getLogs, eth_newFilter, etc.).
+	// Standalone geth does this in cmd/utils.RegisterFilterAPI.
+	logCacheSize := ethCfg.FilterLogCacheSize
+	if logCacheSize == 0 {
+		logCacheSize = ethconfig.Defaults.FilterLogCacheSize
+	}
+	logQueryLimit := ethCfg.LogQueryLimit
+	if logQueryLimit == 0 {
+		logQueryLimit = ethconfig.Defaults.LogQueryLimit
+	}
+	filterSystem := filters.NewFilterSystem(backend.APIBackend, filters.Config{
+		LogCacheSize:  logCacheSize,
+		LogQueryLimit: logQueryLimit,
+	})
+	stack.RegisterAPIs([]rpc.API{{
+		Namespace: "eth",
+		Service:   filters.NewFilterAPI(filterSystem),
+	}})
 
 	// Register catalyst (Engine API)
 	if err := catalyst.Register(stack, backend); err != nil {
